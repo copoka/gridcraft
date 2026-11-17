@@ -2937,3 +2937,29 @@ tests **4147 passed, 2 failed** over 48 result lines, then `test --doc` rc=0 and
 
 The thread is answered and resolved; #3613 has no current open thread, and the four that stay open
 are outdated, as in §30. Pushed to the fork only: no approval, no merge, no CI file, no `main`.
+
+## 34. House rules regenerated from craft-contrib `937c374` / `f750223` — branch and commit ready, unpushed (2026-11-17, 15:52Z)
+
+`craft-rules check` on the branch tree read `core=stale(src dde09ea3)` and `rust=stale(src dde09ea3)`,
+so the two generated blocks were regenerated from the merged canon (RFC-0040 rule 16 in core,
+RFC-0027's `MPL-2.0` paragraph in rust) in a worktree on `/tmp/opencode/gridcraft-hr`:
+
+- base `origin/main` `d60709a1`; branch `chore/house-rules-sync-core16-gridcraft`; commit `b9b71e3a`,
+  `AGENTS.md` only, +14/−6;
+- markers now `core source=937c37449ffc63a2d85f12e09a87c4f43afc2ad1 sha256=bee0ffaf…f930` and
+  `rust source=f7502233f8e0c8e40d75bc4afd717a4232b0bd89 sha256=56ef2b87…e4f2`; the rust block also
+  carries the allowlist entries canon added since `dde09ea3` (`Unicode-3.0`, `Zlib`, `BSL-1.0`,
+  `0BSD`, `Unlicense`, `IJG`, `NCSA`, `CDLA-Permissive-2.0`, `Apache-2.0 WITH LLVM-exception`);
+- the app-local `## Shared libraries` section was removed: it is rule 16 restated, and RFC-0040's
+  Rollout removes redundant copies. This is the same removal §29's branch already carries, so the
+  later merge of the two branches does not conflict there.
+
+Verification, on the branch tree: `scripts/craft-rules.sh check gridcraft` → `core=ok rust=ok`
+(the same command on `origin/main` reads `stale` for both); `git diff --name-only origin/main` is
+`AGENTS.md`. No Rust or UI code changed, so no build, tests or `cargo xtask` ran.
+
+**Not pushed and no PR.** This session's policy denies `git push`, so the fork has no such branch
+(`git ls-remote fork refs/heads/chore/house-rules-sync-core16-gridcraft` is empty) and #3613 is
+untouched: `headRefOid` stays `adb96885`. The owner's two commands, and the ready PR body, are in
+`docs/pr-house-rules-sync.md` and `docs/pr-house-rules-sync-body.md` of the project directory.
+Nothing else moved: no CI file, no `main`, no collaboration code, no rebase of the frozen branch.
