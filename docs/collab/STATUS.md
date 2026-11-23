@@ -2963,3 +2963,29 @@ Verification, on the branch tree: `scripts/craft-rules.sh check gridcraft` → `
 untouched: `headRefOid` stays `adb96885`. The owner's two commands, and the ready PR body, are in
 `docs/pr-house-rules-sync.md` and `docs/pr-house-rules-sync-body.md` of the project directory.
 Nothing else moved: no CI file, no `main`, no collaboration code, no rebase of the frozen branch.
+## 35. `#4433` and `#3613` closed as superseded; the rebase of `#4433` would revert RFC-0072 (2026-11-23, 19:51Z)
+
+`origin/main` is `0f03eedd`, 147 commits above `d60709a1`, the base of `#4433`. A trial rebase of
+`b9b71e3a` conflicts in `AGENTS.md` alone, and the conflict is the whole change: main's file is the
+shared app-agents document since `865f3e3f` — one `craft-agents` block, `source=5b1a2b19…`
+`sha256=41dc0e35…` (RFC-0072) — and holds no `craft-house-rules` blocks. Keeping the branch's side
+would restore the two retired blocks (core `937c374`, rust `f750223`) and drop the shared file: a
+regression, not a sync. What `#4433` carried is superseded by that document (RFC-0040 rule 16 →
+app-agents rule 9; the licence allowlist → rule 26 with `standards/licences.md`). `#4433` is
+closed; its branch stays at `b9b71e3a` in the fork.
+
+`#3613` is closed under ADR-0021 §3 as an app-local protocol: RFC-0020 puts live-session contracts in
+`craft-libs` and text behind the `Texts` API, backends following as adapters. The branch stays in the
+fork as adapter source — 84 files, +19590/−34 against `main`: `crates/collab` (3192),
+`crates/collab-client` (3743), `crates/collab-web` (1336), `apps/gridcraft-collab-server` (5448),
+engine/model/calc hooks (525), `ui-egui` glue (303), `docs/collab` (4248).
+
+Both closed through the API as their author (`PATCH /pulls/N` `state=closed` answers 200), so closure
+does not need write access; merge and approve do. The fork branch `feature/realtime-collaboration`
+now reads this page; code head stays `a9920b42`, gate of §33, and this commit is docs only — on it the
+host `agents` ran `cargo metadata --locked` and `cargo fmt --all -- --check`, both rc=0.
+
+What remains: the gridcraft adapter as its own PR once the craft-libs contracts (`#128`, `#716`,
+`#345`) land; `adapters.md` maps the branch's modules to their surfaces and names the first
+increment. `scripts/craft-rules.sh` reads only `craft-house-rules` markers, so it calls every
+RFC-0072 repository stale — a tool gap for the chair, not a defect here.
