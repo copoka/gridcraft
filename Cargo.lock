@@ -2083,6 +2083,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gridcraft-collab-adapter"
+version = "0.20.0"
+dependencies = [
+ "gridcraft-calc",
+ "gridcraft-core",
+ "gridcraft-formula",
+ "gridcraft-model",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "gridcraft-core"
 version = "0.16.0"
 dependencies = [
