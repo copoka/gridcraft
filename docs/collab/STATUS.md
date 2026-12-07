@@ -2989,3 +2989,27 @@ What remains: the gridcraft adapter as its own PR once the craft-libs contracts 
 `#345`) land; `adapters.md` maps the branch's modules to their surfaces and names the first
 increment. `scripts/craft-rules.sh` reads only `craft-house-rules` markers, so it calls every
 RFC-0072 repository stale — a tool gap for the chair, not a defect here.
+
+## 36. The shared text is synced to craft-contrib `bb36ef2` — PR #5216 (2026-12-07, 17:20Z)
+
+The shared block in `AGENTS.md` read `source=5b1a2b19` while `standards/app-agents.md` had moved
+to `bb36ef2`; `craft-rules check gridcraft` on `main` read `agents=stale(src 5b1a2b19, канон новее:
+bb36ef2)`. Branch `chore/app-agents-bb36ef2` in the fork carries one commit, `db583657`, `AGENTS.md`
+alone, +7/−7: the marker `source=bb36ef21a2c7… sha256=e2fbfb38…` and the six rules that changed —
+1 (`## This repository` adds detail, does not override), 2 (craft-contrib RFC-0000), 4 (releases
+standard), 20 (no script host or encoded command in shipped code), 26 (licence added to
+`licences.md` first), 33 (the listed checks apply to the change). Nothing outside the markers moved,
+and on the branch tree the check reads `agents=ok`.
+
+The push itself hit the account, not the change: `copoka`'s token holds `repo`, `gist` and
+`read:org` and no `workflow` scope, so a branch based on `main` (`a812c942`) is refused on
+`.github/workflows/actions.lock`, and the fork-sync endpoint answers the same 422. The fork's object
+store ends at the Nov 20 import: `11a5711a` is the newest commit a ref may point at, `b7428167` and
+everything after it are absent. The branch therefore sits on `11a5711a` and changes the block alone —
+the PR reads one file, +7/−7, MERGEABLE / UNSTABLE with checks running, and merges as that one file,
+while the branch reads 1632 commits behind `main`.
+
+PR: https://github.com/storytold/gridcraft/pull/5216. Docs only: no code, CI file, licence or `main`.
+Queue (owner, by 2026-12-14): a token with `workflow` scope would let `fork/main` fast-forward and
+every later branch sit on current `main`; until then `11a5711a` is the documented workaround. Next
+per RFC-0020: the gridcraft adapter PR once the contracts (`craft-libs` #160, `#716`, `#345`) land.
