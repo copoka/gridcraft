@@ -555,7 +555,6 @@ fn check_lines_protection(s: &Session, p: &Json, axis: Axis, at: u32, count: u32
     Ok(())
 }
 
-
 /// Shifts what Insert/Delete Cells moves along with the cells: merged areas, conditional
 /// format, validation, table, filter and print-area ranges, notes, links and sparklines.
 pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
@@ -603,7 +602,6 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
         sh.print.print_area = map_range(pa, e);
     }
 }
-
 
 /// Like Excel, Insert/Delete Cells never shifts part of a table: cells shifted up or down must
 /// hold whole table columns, cells shifted left or right whole table rows, and deleting cells

@@ -47,40 +47,20 @@ fn assert_same(tabled: bool, command: &str, params: Json, op: Op) {
 fn insert_rows_moves_one_document() {
     // At the top, so the case stays about the move: the engine also gives an inserted line the
     // following line's format, which the adapter does not (recorded in `docs/collab/adapters.md`).
-    assert_same(
-        true,
-        "home.insertRows",
-        json!({"rows": "1:1"}),
-        Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 0, count: 1 },
-    );
+    assert_same(true, "home.insertRows", json!({"rows": "1:1"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 0, count: 1 });
 }
 
 #[test]
 fn insert_columns_moves_one_document() {
-    assert_same(
-        false,
-        "home.insertColumns",
-        json!({"cols": "A:A"}),
-        Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 0, count: 1 },
-    );
+    assert_same(false, "home.insertColumns", json!({"cols": "A:A"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 0, count: 1 });
 }
 
 #[test]
 fn delete_rows_moves_one_document() {
-    assert_same(
-        true,
-        "home.deleteRows",
-        json!({"rows": "2:2"}),
-        Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 1, count: 1 },
-    );
+    assert_same(true, "home.deleteRows", json!({"rows": "2:2"}), Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 1, count: 1 });
 }
 
 #[test]
 fn delete_columns_moves_one_document() {
-    assert_same(
-        false,
-        "home.deleteColumns",
-        json!({"cols": "B:B"}),
-        Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 1, count: 1 },
-    );
+    assert_same(false, "home.deleteColumns", json!({"cols": "B:B"}), Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 1, count: 1 });
 }
