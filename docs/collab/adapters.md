@@ -148,6 +148,31 @@ does not do, and the cases insert at the top to avoid it) and a table's header-c
 column edit (`tables::sync_headers`, which the cases avoid by running column edits without a table).
 Carrying both into the model is part of the follow-up.
 
+## Upstream `main` `eef35f26` on the integration line (2026-12-08)
+
+The engine half now sits on upstream's rewritten command files. A linear content commit
+(`308bbbda`, `collab/integration`) carries main's tree plus these changes; a merge commit cannot be
+pushed to the fork without the `workflow` scope, because its diff against one of its parents
+changes `.github/workflows` — measured both ways, so `.github` stays at the branch base.
+
+- The removed engine copies (`shift_sheet_features`, `shift_anchor`, `map_range`,
+  `shift_table_columns`, the bodies of `rewrite_all_formulas`/`rewrite_python_refs`) stay removed;
+  the commands call `Sheet::shift_features`, `Table::shift_columns`, `map_range` (the model's
+  `range_after`) and `Workbook::rewrite_refs`. Engine `rewrite_all_formulas_many` applies the model
+  rule once per edit, and `rewrite` also rewrites sparkline and PivotTable source text.
+- The model rule gained what main added since the fork base: conditional-format and validation
+  formulas are re-hosted when a rule's ranges move (`rehost_rule`, with the rule formula shifted
+  relative to the new top-left), and GETPIVOTDATA value cells move with lines inserted or deleted
+  inside their report.
+- `crates/model/src/features.rs` keeps `TableColumn: Default` (used by `Table::shift_columns`), and
+  `crates/model/src/lib.rs` keeps the `shift` module; both are additive to main.
+- The four parity cases still compare a command with the matching `Op::InsertLines`/`Op::DeleteLines`
+  on one document. Line-format inheritance and the table header-cell sync remain engine-side and
+  outside the cases.
+
+The next `main` drift will conflict again in the same four files: the branch has no merge parent,
+so git's merge base stays at `640fbf22`. The standing method is this content commit, not a merge.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is

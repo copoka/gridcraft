@@ -74,7 +74,7 @@ fn move_rule_formula(formula: &str, first: CellRef, to: CellRef) -> String {
 /// shifted only in part into its top-left, takes the cell that moved into its place.
 /// `before` is every range the rule had before the edit (the formulas are written for their
 /// top-left cell, which may lie in a range the edit removed).
-fn rehost_rule(formulas: Vec<&mut String>, before: &[RangeRef], moves: &[(RangeRef, RangeRef)], edit: &Edit) {
+pub fn rehost_rule(formulas: Vec<&mut String>, before: &[RangeRef], moves: &[(RangeRef, RangeRef)], edit: &Edit) {
     let (Some(from), Some(to)) = (RangeRef::top_left(before), RangeRef::top_left(&moves.iter().map(|(_, moved)| *moved).collect::<Vec<_>>())) else {
         return;
     };

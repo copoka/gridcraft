@@ -665,7 +665,7 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
         let before = std::mem::take(&mut cf.ranges);
         let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|r| map_range(*r, e).map(|m| (*r, m))).collect();
         cf.ranges = moves.iter().map(|(_, m)| *m).collect();
-        rehost_rule(cf.rule.relative_formulas_mut(), &before, &moves, e);
+        gridcraft_model::rehost_rule(cf.rule.relative_formulas_mut(), &before, &moves, e);
     }
     for er in sh.edit_ranges.iter_mut() {
         er.ranges = er.ranges.iter().filter_map(|r| map_range(*r, e)).collect();
@@ -676,7 +676,7 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
         let before = std::mem::take(&mut dv.ranges);
         let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|r| map_range(*r, e).map(|m| (*r, m))).collect();
         dv.ranges = moves.iter().map(|(_, m)| *m).collect();
-        rehost_rule(dv.formulas_mut(), &before, &moves, e);
+        gridcraft_model::rehost_rule(dv.formulas_mut(), &before, &moves, e);
     }
     sh.validations.retain(|dv| !dv.ranges.is_empty());
     for t in sh.tables.iter_mut() {
