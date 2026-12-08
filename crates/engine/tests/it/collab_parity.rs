@@ -8,14 +8,16 @@ use gridcraft_model::Workbook;
 use serde_json::{Value as Json, json};
 
 /// A workbook with the constructs a structural edit has to carry: a formula, a merge outside the
-/// table, a floating object, a Python `xl(…)` literal and, when `tabled`, a table. Column cases
-/// leave the table out: the engine also rewrites a table's header cells after an edit
-/// (`tables::sync_headers`), which is engine-side and not part of the model rule.
+/// table, a floating object, a Python `xl(…)` literal and, when `tabled`, a table. The first row
+/// and first column carry a size, so a line inserted after them exercises the model's line-format
+/// inheritance, and a table column case exercises the header-cell naming.
 fn document(tabled: bool) -> Session {
     let mut s = Session::new();
     s.new_workbook();
     s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Qty"], ["East", 3], ["West", 5]]})).unwrap();
     s.execute("cell.set", json!({"cell": "D1", "input": "=SUM(B2:B3)"})).unwrap();
+    s.execute("home.rowHeight", json!({"rows": "1:1", "height": 33})).unwrap();
+    s.execute("home.columnWidth", json!({"cols": "A:A", "width": 71})).unwrap();
     s.execute("home.mergeCells", json!({"range": "C2:C3"})).unwrap();
     if tabled {
         s.execute("insert.table", json!({"range": "A1:B3", "name": "Sales"})).unwrap();
@@ -45,14 +47,16 @@ fn assert_same(tabled: bool, command: &str, params: Json, op: Op) {
 
 #[test]
 fn insert_rows_moves_one_document() {
-    // At the top, so the case stays about the move: the engine also gives an inserted line the
-    // following line's format, which the adapter does not (recorded in `docs/collab/adapters.md`).
-    assert_same(true, "home.insertRows", json!({"rows": "1:1"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 0, count: 1 });
+    // After the formatted first row: the new line inherits its size, which both paths take from
+    // the model rule.
+    assert_same(true, "home.insertRows", json!({"rows": "2:2"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Rows, at: 1, count: 1 });
 }
 
 #[test]
 fn insert_columns_moves_one_document() {
-    assert_same(false, "home.insertColumns", json!({"cols": "A:A"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 0, count: 1 });
+    // Inside the table and after the formatted first column: the new column inherits its width and
+    // gains a named header cell.
+    assert_same(true, "home.insertColumns", json!({"cols": "B:B"}), Op::InsertLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 1, count: 1 });
 }
 
 #[test]
@@ -62,5 +66,5 @@ fn delete_rows_moves_one_document() {
 
 #[test]
 fn delete_columns_moves_one_document() {
-    assert_same(false, "home.deleteColumns", json!({"cols": "B:B"}), Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 1, count: 1 });
+    assert_same(true, "home.deleteColumns", json!({"cols": "B:B"}), Op::DeleteLines { sheet: SheetKey(0), axis: CollabAxis::Cols, at: 1, count: 1 });
 }

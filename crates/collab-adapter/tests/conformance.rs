@@ -753,7 +753,13 @@ fn a_chart_follows_the_lines_it_is_pinned_to() {
 #[test]
 fn a_table_gains_a_column_when_columns_are_inserted_inside_it() {
     let mut workbook = Workbook::new();
-    workbook.sheet_mut(0).expect("a sheet").tables.push(table());
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        sheet.tables.push(table());
+        for (col, name) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            sheet.cells.set(CellRef::new(0, col as u32), Cell::value(Value::text(name)));
+        }
+    }
     let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
     let mut bob = Replica::new("bob", Role::Editor, workbook);
 
@@ -764,6 +770,34 @@ fn a_table_gains_a_column_when_columns_are_inserted_inside_it() {
         assert_eq!(table.range, address("A1:D5"), "the table widens with the inserted column");
         let names: Vec<&str> = table.columns.iter().map(|column| column.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha", "Column4", "Beta", "Gamma"], "the new column is named like the app names it");
+        assert_eq!(replica.value(key(0), "B1"), Some(Value::text("Column4")), "the new column's name is in its header cell");
+        assert_eq!(replica.value(key(0), "C1"), Some(Value::text("Beta")), "the old headers moved with their columns");
+        assert_eq!(replica.value(key(0), "D1"), Some(Value::text("Gamma")));
+    }
+}
+
+#[test]
+fn an_inserted_line_takes_the_format_of_the_line_before() {
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        let grouped = gridcraft_model::LineInfo { size: Some(40.0), custom: true, hidden: true, outline: 2, collapsed: true, ..Default::default() };
+        sheet.rows.insert(0, grouped);
+        sheet.cols.insert(0, gridcraft_model::LineInfo { size: Some(90.0), custom: true, ..Default::default() });
+    }
+    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Editor, workbook);
+
+    commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
+    commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
+
+    for replica in [&ann, &bob] {
+        let sheet = replica.workbook().sheet(0).expect("a sheet");
+        let row = sheet.rows.get(&1).copied().expect("the inserted row carries a format");
+        assert_eq!((row.size, row.custom), (Some(40.0), true), "the inserted row takes the size of the row above");
+        assert_eq!((row.hidden, row.outline, row.collapsed), (false, 0, false), "but not its grouping");
+        let col = sheet.cols.get(&1).copied().expect("the inserted column carries a format");
+        assert_eq!((col.size, col.custom), (Some(90.0), true), "the inserted column takes the width of the column to its left");
     }
 }
 

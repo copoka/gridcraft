@@ -1202,7 +1202,7 @@ fn insert_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
         Axis::Rows => sheet.cells.shift_rows(at, i64::from(count)),
         Axis::Cols => sheet.cells.shift_cols(at, i64::from(count)),
     }
-    sheet.shift_features(axis.adjust(), at, count, true);
+    sheet.insert_lines(axis.adjust(), at, count);
     rewrite_attached(wb, &name, &adjust::Edit::Insert { axis: axis.adjust(), at, count })
 }
 

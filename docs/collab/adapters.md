@@ -140,13 +140,13 @@ branch that edits them conflicts at merge time; carrying it on `#5230` would bre
 is the source and the semantic patch
 `20261208/gridcraft-5230-increment5-on-main.patch` is the main-side starting point.
 
-Four conformance cases build one document with a formula, a merge, a chart and a Python `xl(…)`
-literal (the row cases also carry a table), run the command and the matching change set on two
-copies, and compare the workbooks. Two engine-side behaviours stay outside the rule and outside the
-cases: line-format inheritance (a new line takes the format of the line above, which the adapter
-does not do, and the cases insert at the top to avoid it) and a table's header-cell sync after a
-column edit (`tables::sync_headers`, which the cases avoid by running column edits without a table).
-Carrying both into the model is part of the follow-up.
+Four conformance cases build one document with a formula, a merge, a chart, a Python `xl(…)`
+literal, a sized first row and column, and a table, run the command and the matching change set on
+two copies, and compare the workbooks. Two behaviours that used to be engine-side are now in the
+model rule (`Sheet::insert_lines`): a new line takes the format of the line before it (size and
+style, with `hidden`/`outline`/`collapsed` reset), and a column inserted inside a table writes the
+new column's name into its header cell. A column move still calls `Sheet::shift_features` alone, so
+it inherits and names nothing.
 
 ## Upstream `main` `eef35f26` on the integration line (2026-12-08)
 
@@ -170,9 +170,9 @@ changes `.github/workflows` — measured both ways, so `.github` stays at the br
   inside their report.
 - `crates/model/src/features.rs` keeps `TableColumn: Default` (used by `Table::shift_columns`), and
   `crates/model/src/lib.rs` keeps the `shift` module; both are additive to main.
-- The four parity cases still compare a command with the matching `Op::InsertLines`/`Op::DeleteLines`
-  on one document. Line-format inheritance and the table header-cell sync remain engine-side and
-  outside the cases.
+- The four parity cases compare a command with the matching `Op::InsertLines`/`Op::DeleteLines` on
+  one document, and column cases carry a table: line-format inheritance and the header-cell name of
+  a new table column are part of the model rule, so the two paths agree on them.
 
 The next `main` drift will conflict again in the same four files: the branch has no merge parent,
 so git's merge base stays at `640fbf22`. The standing method is this content commit, not a merge.

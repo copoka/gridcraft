@@ -17,12 +17,12 @@
 
 use std::sync::Arc;
 
-use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{self, Axis, Edit};
 use gridcraft_formula::{Anchor as RefAnchor, Expr, RefKind, Reference, SheetSel};
 
 use crate::python::{BLOCKED, MAX_FORMULA_CHARS, PyCode};
-use crate::{Anchor, AnchorMode, Formula, PivotDataCell, PivotLookup, Sheet, Table, TableColumn, Workbook};
+use crate::{Anchor, AnchorMode, Cell, Formula, LineInfo, PivotDataCell, PivotLookup, Sheet, Table, TableColumn, Workbook};
 
 /// Where a range lands after a structural edit, or `None` when the edit removes it.
 ///
@@ -344,6 +344,60 @@ impl Sheet {
                     pivot.data_index = lookup;
                 }
             }
+        }
+    }
+
+    /// A whole-line insert: [`Sheet::shift_features`] plus what a new line takes on itself — the
+    /// format of the line before it and, for a column inserted inside a table, the new column's
+    /// name in its header cell.
+    ///
+    /// Cells are the caller's job (they are shifted before this call). A column move uses
+    /// [`Sheet::shift_features`] alone: it creates no line, so it inherits and names nothing.
+    pub fn insert_lines(&mut self, axis: Axis, at: u32, count: u32) {
+        self.shift_features(axis, at, count, true);
+        self.inherit_line_format(axis, at, count);
+        if axis == Axis::Cols {
+            self.sync_inserted_table_headers(at, count);
+        }
+    }
+
+    /// New lines take the format of the line before (Excel's "Format Same As Above"). Grouping is
+    /// reset, so an inserted line is neither hidden nor collapsed with the one above it.
+    fn inherit_line_format(&mut self, axis: Axis, at: u32, count: u32) {
+        if at == 0 || count == 0 {
+            return;
+        }
+        let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
+        let prev = if axis == Axis::Rows { self.rows.get(&(at - 1)).copied() } else { self.cols.get(&(at - 1)).copied() };
+        let Some(info) = prev else { return };
+        let end = at.saturating_add(count).min(limit);
+        let lines = if axis == Axis::Rows { &mut self.rows } else { &mut self.cols };
+        for line in at..end {
+            lines.insert(line, LineInfo { hidden: false, outline: 0, collapsed: false, ..info });
+        }
+    }
+
+    /// [`Table::shift_columns`] adds a column for each line inserted inside a table; this writes
+    /// the new column's name into its header cell, as the app did after the edit. The header text
+    /// then already matches the table column, so `tables::sync_headers` leaves it alone.
+    fn sync_inserted_table_headers(&mut self, at: u32, count: u32) {
+        if count == 0 || self.tables.is_empty() {
+            return;
+        }
+        let mut headers: Vec<(CellRef, String)> = Vec::new();
+        for table in &self.tables {
+            if !table.header_row || at <= table.range.start.col || at.saturating_add(count) > table.range.end.col {
+                continue;
+            }
+            let index = (at - table.range.start.col) as usize;
+            for (offset, column) in table.columns.iter().skip(index).take(count as usize).enumerate() {
+                let cell = CellRef::new(table.range.start.row, at + offset as u32);
+                headers.push((cell, column.name.clone()));
+            }
+        }
+        for (cell, name) in headers {
+            let style = self.style_id(cell);
+            self.cells.set(cell, Cell::styled(Value::text(name), style));
         }
     }
 }
