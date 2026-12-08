@@ -3013,3 +3013,24 @@ PR: https://github.com/storytold/gridcraft/pull/5216. Docs only: no code, CI fil
 Queue (owner, by 2026-12-14): a token with `workflow` scope would let `fork/main` fast-forward and
 every later branch sit on current `main`; until then `11a5711a` is the documented workaround. Next
 per RFC-0020: the gridcraft adapter PR once the contracts (`craft-libs` #160, `#716`, `#345`) land.
+
+## 37. The adapter's first review round is closed — 0 threads, head `bf392543` (2026-12-08, 00:50Z)
+
+PR #5230 (`collab/adapter-increment1`) answers all thirteen CodeRabbit threads (five code findings,
+then two and six documentation findings over three rounds). Head `bf392543`, MERGEABLE, 0 unresolved.
+
+- A remote structural set starts a new history like a local one: `apply_remote` clears `undo` when
+  `Applied::structural`, because a rename rewrites formulas but not the references in a snapshot.
+- A step records a peer touch when a foreign set writes its cell, so undo refuses even after the
+  peer writes the actor's value back; a remote write still clears redo (`NothingToRedo`).
+- The comparison ignores a formula's or Python cell's cached value, so a precedent edit is no false
+  conflict. A cell picture travels in the snapshot and in `Op::RestoreCell`, and undo restores it.
+- `validate_range` requires ordered endpoints: a reversed JSON range is `InvalidRange`, not an
+  overflow in `count()`. Five new tests, 16 in the crate, one per finding.
+- Docs: local and remote structural sets; redo cleared by any remote write; `apply_ops` internal;
+  unmerge removes every intersecting range; percent entry and volatile results listed as limits.
+
+Gate: `cargo xtask ci` on `gate/adapter-increment1` (fork PR #3, head `f79d3999` = `bf392543` plus
+the unrelated old-base lint fix) passed all ten steps with the 16 adapter tests (run 47956449240);
+`agents` still refuses the key. Next: increment 2 — structural insert/delete, sheet delete/move and
+the structural-undo image — and a gate run on the head when `agents` answers.
