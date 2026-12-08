@@ -8,8 +8,8 @@ use gridcraft_collab_adapter::{
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, LegendPos, PivotTable, Preserved, PreservedPart, PyCode, Series, Table, TableColumn,
-    TotalsFn, Workbook,
+    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PyCode, Series, Table,
+    TableColumn, TotalsFn, Workbook,
 };
 use std::sync::Arc;
 
@@ -940,4 +940,166 @@ fn a_structural_image_recorded_at_or_after_its_set_is_stale() {
     assert_eq!(bob.apply_remote(&forced), Err(ApplyError::Stale { image: 5, set: 2 }), "an image cannot be a state the set has not reached");
     assert_eq!(bob.version(), 1, "the document did not move");
     assert_eq!(bob.value(key(0), "A1"), Some(Value::Number(1.0)));
+}
+
+// ---------------------------------------------------------------- increment 8: convergence with tables
+
+/// A table `A1:C5` with named headers, four data rows and a sum beside it, the shape a structural
+/// edit has to keep consistent on every client.
+fn table_workbook() -> Workbook {
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        sheet.tables.push(table());
+        for (col, name) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            sheet.cells.set(CellRef::new(0, col as u32), Cell::value(Value::text(name)));
+        }
+        for (offset, (a, b, c)) in [(10.0, 1.0, 100.0), (20.0, 2.0, 200.0), (30.0, 3.0, 300.0), (40.0, 4.0, 400.0)].into_iter().enumerate() {
+            let row = offset as u32 + 1;
+            sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(a)));
+            sheet.cells.set(CellRef::new(row, 1), Cell::value(Value::Number(b)));
+            sheet.cells.set(CellRef::new(row, 2), Cell::value(Value::Number(c)));
+        }
+        sheet.set_cell(
+            at("E1"),
+            Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new("=SUM(A2:A5)"))), style: Default::default(), py: None },
+        );
+    }
+    workbook
+}
+
+/// An in-process ordered session: the server seam the adapter leaves to the transport. One set is
+/// authored on its replica and delivered to the rest, so every peer reads the same order and the
+/// next author starts from the set before it.
+struct Session {
+    peers: Vec<Replica>,
+}
+
+impl Session {
+    fn new<const N: usize>(actors: [&str; N], workbook: Workbook) -> Session {
+        Session { peers: actors.into_iter().map(|actor| Replica::new(actor, Role::Editor, workbook.clone())).collect() }
+    }
+
+    fn index(&self, actor: &str) -> usize {
+        self.peers.iter().position(|peer| peer.actor() == actor).expect("the actor is in the session")
+    }
+
+    fn author(&mut self, actor: &str, ops: Vec<Op>) -> ChangeSet {
+        let index = self.index(actor);
+        let change = self.peers[index].author(ops).expect("the author commits");
+        for peer in self.peers.iter_mut().filter(|peer| peer.actor() != actor) {
+            let applied = peer.apply_remote(&change).expect("the peer applies the ordered set");
+            assert_eq!(applied.version, change.version);
+        }
+        change
+    }
+
+    fn peer_mut(&mut self, actor: &str) -> &mut Replica {
+        let index = self.index(actor);
+        &mut self.peers[index]
+    }
+
+    fn peers(&self) -> impl Iterator<Item = &Replica> {
+        self.peers.iter()
+    }
+
+    fn assert_converged(&self) {
+        let first = self.peers.first().expect("a session has a peer");
+        for peer in self.peers.iter().skip(1) {
+            assert_eq!(peer.version(), first.version(), "{} and {} hold one version", peer.actor(), first.actor());
+            assert_eq!(peer.sheet_keys(), first.sheet_keys(), "{} and {} address the same sheets", peer.actor(), first.actor());
+            assert_eq!(peer.workbook(), first.workbook(), "{} and {} converge", peer.actor(), first.actor());
+        }
+    }
+}
+
+#[test]
+fn three_clients_insert_and_delete_table_lines_and_converge() {
+    let mut session = Session::new(["ann", "bob", "cara"], table_workbook());
+    session.author("ann", vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
+    session.author("bob", vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
+    session.author("cara", vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        let table = &peer.workbook().sheet(0).expect("a sheet").tables[0];
+        assert_eq!(table.range, address("A1:D5"), "the inserted and deleted row cancel, the inserted column widens the table");
+        let names: Vec<&str> = table.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "Column4", "Beta", "Gamma"]);
+        assert_eq!(peer.value(key(0), "A1"), Some(Value::text("Alpha")));
+        assert_eq!(peer.value(key(0), "B1"), Some(Value::text("Column4")), "the new column's name is in its header cell");
+        assert_eq!(peer.value(key(0), "C1"), Some(Value::text("Beta")));
+        assert_eq!(peer.value(key(0), "D1"), Some(Value::text("Gamma")));
+        assert_eq!(peer.value(key(0), "A2"), Some(Value::Number(10.0)), "the first data row is where it started");
+        assert_eq!(peer.value(key(0), "A5"), Some(Value::Number(40.0)));
+        assert_eq!(peer.value(key(0), "F1"), Some(Value::Number(100.0)), "the sum follows the lines and still adds every data row");
+    }
+}
+
+#[test]
+fn three_clients_move_sheets_and_keep_a_table_and_its_references() {
+    let mut session = Session::new(["ann", "bob", "cara"], table_workbook());
+    let data = SheetKey(1);
+    session.author("ann", vec![Op::AddSheet { key: data, name: "Data".into() }]);
+    session.author("bob", vec![cell(1, "A1", "5"), cell(0, "G1", "=Data!A1")]);
+    session.author("ann", vec![Op::MoveSheet { sheet: data, to: 0 }]);
+    session.author("cara", vec![Op::MoveSheet { sheet: key(0), to: 1 }]);
+    session.author("bob", vec![Op::MoveSheet { sheet: data, to: 1 }]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        assert_eq!(peer.sheet_keys(), &[key(0), data][..], "the last move leaves Sheet1 first and Data second");
+        assert_eq!(peer.sheet_name(key(0)), Some("Sheet1"));
+        assert_eq!(peer.value(key(0), "G1"), Some(Value::Number(5.0)), "a move rewrites no reference");
+        assert_eq!(peer.workbook().sheet(0).expect("a sheet").tables[0].range, address("A1:C5"), "the table rides with its sheet, not the key order");
+        assert_eq!(peer.value(key(0), "A2"), Some(Value::Number(10.0)));
+    }
+}
+
+#[test]
+fn a_table_line_delete_wins_over_a_cell_write_and_blocks_its_undo() {
+    let mut session = Session::new(["ann", "bob"], table_workbook());
+    session.author("bob", vec![cell(0, "B3", "captured")]);
+    session.author("ann", vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 2, count: 1 }]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        assert_eq!(peer.value(key(0), "B3"), Some(Value::Number(3.0)), "the row below moved up and the captured text went with its row");
+        assert_eq!(peer.workbook().sheet(0).expect("a sheet").tables[0].range, address("A1:C4"));
+    }
+
+    // A cell write lands after the delete, so ann's recorded image no longer describes the
+    // document: her undo is refused instead of silently dropping bob's later write.
+    session.author("bob", vec![cell(0, "A3", "after")]);
+    assert_eq!(session.peer_mut("ann").undo(), Err(EditError::StructureChanged));
+    session.assert_converged();
+    for peer in session.peers() {
+        assert_eq!(peer.value(key(0), "A3"), Some(Value::text("after")));
+        assert_eq!(peer.value(key(0), "B3"), Some(Value::Number(3.0)));
+    }
+}
+
+#[test]
+fn a_later_structural_edit_clears_an_earlier_structural_undo() {
+    let mut session = Session::new(["ann", "bob", "cara"], table_workbook());
+    session.author("ann", vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 2, count: 1 }]);
+    session.author("bob", vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
+    session.author("cara", vec![Op::DeleteLines { sheet: key(0), axis: Axis::Cols, at: 0, count: 1 }]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        let table = &peer.workbook().sheet(0).expect("a sheet").tables[0];
+        assert_eq!(table.range, address("A1:C6"), "the row insert widens the height, deleting the first column narrows the width");
+        let names: Vec<&str> = table.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, vec!["Beta", "Column4", "Gamma"], "the deleted column leaves the table and the inserted one stays");
+        assert_eq!(peer.value(key(0), "A1"), Some(Value::text("Beta")));
+        assert_eq!(peer.value(key(0), "B1"), Some(Value::text("Column4")));
+        assert_eq!(peer.value(key(0), "C1"), Some(Value::text("Gamma")));
+        assert_eq!(peer.value(key(0), "A3"), Some(Value::Number(1.0)), "the second column's data moved into the deleted column's place");
+        assert_eq!(peer.value(key(0), "C3"), Some(Value::Number(100.0)));
+    }
+
+    // cara's set changed the document's shape, so bob's recorded row image no longer describes
+    // it: his structural undo would restore a table that no longer exists.
+    assert_eq!(session.peer_mut("bob").undo(), Err(EditError::NothingToUndo));
 }
