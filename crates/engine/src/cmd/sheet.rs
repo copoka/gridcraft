@@ -1,5 +1,7 @@
 //! Worksheets and structure: insert/delete rows, columns and cells; sheet tabs.
 
+use std::sync::Arc;
+
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis, Edit};
 pub(crate) use gridcraft_model::range_after as map_range;
