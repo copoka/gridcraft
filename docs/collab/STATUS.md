@@ -339,3 +339,34 @@ Queue: (a) session contracts in `craft-libs` when the revision merges, then per-
 keep `#5230` and the truth branch mergeable and close review threads.
 
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 48. Increment 9: kept drawing anchors follow a line edit (2026-12-08, 23:45Z)
+
+A row/column insert or delete no longer refuses a sheet whose kept content draws form controls or
+embedded objects. `crates/xlsx/src/kept_anchors.rs` snapshots the raw anchors before the edit
+(`snapshot_kept_drawings`) and rewrites them after it (`shift_kept_drawings`): the VML `x:Anchor`
+of each kept `<v:shape>` and its style position, and the DrawingML `from`/`to` markers of kept
+`<controls>`/`<oleObjects>`. Both call `gridcraft_model::shift::shift_object_anchor`, the rule
+modelled objects follow: absolute stays, move-only keeps its pixel size, move-and-size re-fits,
+and a deleted line collapses onto its replacement. The engine's Insert/Delete Rows/Columns
+commands and the adapter call the same helper, so the command and replicated paths move one
+drawing. A malformed anchor still refuses the set.
+
+The adapter refuses a structural undo of such a line edit (`ApplyError::Unsupported`): kept parts
+are local provenance and are not in a `DocumentImage`, so restoring one side would leave the
+drawing at the other side's coordinates. The conformance case runs a kept VML drawing with
+move-and-size, move-only and absolute shapes plus a kept control anchor on two replicas, asserts
+every anchor, and sees the structural undo refused without moving the version.
+
+- Truth branch `fork:collab/integration` = `389f35bf`; this docs section sits on top.
+- Gate: fork PR `copoka/gridcraft#13` (`gate/increment9`) at `389f35bf`: `MERGEABLE`/`CLEAN`, 0
+  unresolved; CI run 48183655522 (33m23s), Nix 48183655411, SonarCloud 48183655692, Packaging lint
+  48183655496 and House rules 48183655499 green.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff --name-only 640fbf22..389f35bf -- .github` is empty.
+
+Queue: (a) carry the kept anchors (or the kept parts) in a `DocumentImage` so the structural undo
+can move them back; (b) session contracts in `craft-libs` when the revision merges, then per-user
+history; (c) keep `#5230` and the truth branch mergeable and close review threads.
+`agents` still refuses the key, so the fork CI remains the gate.
