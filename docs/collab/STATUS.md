@@ -203,3 +203,29 @@ table; (b) the maintainer-side merge applies the engine half on upstream's rewri
 then `#5230` can carry both.
 
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 43. The integration line carries the engine half of increment 6 (2026-12-08, 15:05Z)
+
+`collab/integration`, the fork's truth branch, now contains both halves. Merge commit `3752a703`
+joins the docs head `c78da13f` (`#5230`) and `engine/adapter-increment6` `fbfa41b8`; `merge-tree` of
+the two was already clean (`rc 0`) and the push is accepted because `640fbf22..3752a703` touches no
+`.github` file (the `workflow` scope is still missing). The merge adds the engine Insert/Delete path
+on the model rule, the four `collab_parity` cases with their dev-dependency, and the old-base
+`ref_edit.rs` lint fix; the adapter and model trees are unchanged from `c78da13f`.
+
+- Truth branch: `fork:collab/integration` = `3752a703`. `#5230` is left as is at `c78da13f`
+  (docs-only, MERGEABLE, 0 unresolved), so the upstream PR still merges cleanly against `origin/main`.
+- Gate: fork PR `copoka/gridcraft#10` (`gate/integration-increment6`, head `3752a703`). Nix run
+  48089520711 green; CI run 48089520554 green; SonarCloud 48089520534 green.
+- `origin/main` is now `eef35f26`. `merge-tree` of the merged head against it conflicts in
+  `crates/engine/src/cmd/edit.rs`, `cmd/sheet.rs`, `cmd/edit/paste_special.rs` and
+  `crates/ui-egui/tests/it/ref_edit.rs` — the four files the engine half rewrites, as expected from
+  §41. `c78da13f` itself is still `rc 0` against `origin/main`.
+
+Queue: (a) main-side merge of the engine half onto upstream's rewritten command files (the patch in
+`.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch` is the starting point); (b) the
+two known differences — line-format inheritance and a table's header sync after a column edit — move
+into the model; (c) session contracts in `craft-libs` and per-user history.
+
+`agents` still refuses the key (no `~/.ssh/id_craft_build`, the password path is refused too), so
+the fork CI remains the gate.
