@@ -65,6 +65,18 @@ fn move_rule_formula(formula: &str, first: CellRef, to: CellRef) -> String {
     if has_relative { format!("{eq}{moved}") } else { formula.to_string() }
 }
 
+/// A rule formula's references moved for a structural edit, in the same way a cell formula's are:
+/// text that does not parse, or that the edit leaves alone, keeps its exact text (including a
+/// leading `=`).
+fn rewrite_rule_formula(formula: &mut String, host: &str, target: &str, edit: &Edit) {
+    let Ok(expr) = gridcraft_formula::parse(formula.trim_start_matches('=')) else { return };
+    let before = gridcraft_formula::print(&expr);
+    let after = gridcraft_formula::print(&adjust::adjust(expr, host, target, edit));
+    if after != before {
+        *formula = if formula.starts_with('=') { format!("={after}") } else { after };
+    }
+}
+
 /// A conditional format's or validation's formulas are written for its ranges' top-left cell.
 /// When an edit moves its ranges (`moves`: each range before and after) so the top-left is
 /// another cell, they are re-hosted at that cell where it stood before the edit; rewriting the
@@ -457,6 +469,23 @@ impl Workbook {
                 // adjust.
                 let adjusted = adjust::adjust(expr, "\u{0}", target, edit);
                 defined.formula = gridcraft_formula::print(&adjusted);
+            }
+        }
+        // Conditional format and validation formulas are written for their range's top-left cell;
+        // `shift_features` re-hosted them there before this rewrite, and an edit that moves cells
+        // inside a rule's range moves them as it moves a cell formula.
+        for index in 0..self.sheets.len() {
+            let host = self.sheets.get(index).map(|sheet| sheet.name.clone()).unwrap_or_default();
+            let Some(sheet) = self.sheet_mut(index) else { continue };
+            for format in sheet.cond_formats.iter_mut() {
+                for formula in format.rule.formulas_mut() {
+                    rewrite_rule_formula(formula, &host, target, edit);
+                }
+            }
+            for validation in sheet.validations.iter_mut() {
+                for formula in validation.formulas_mut() {
+                    rewrite_rule_formula(formula, &host, target, edit);
+                }
             }
         }
         self.rewrite_cell_links(|host, expr| adjust::adjust(expr, host, target, edit));
