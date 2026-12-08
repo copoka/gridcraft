@@ -308,3 +308,34 @@ Queue: (a) closed; (b) session contracts in `craft-libs` when the revision merge
 history; (c) convergence tests with tables and structural edits (next local increment).
 
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 47. Increment 8: convergence with tables and structural edits (2026-12-08, 21:35Z)
+
+Four ordered-session cases in `crates/collab-adapter/tests/conformance.rs`, two and three clients on
+a workbook with a table `A1:C5`, named headers, four data rows and `SUM(A2:A5)` beside it:
+
+- three clients insert a table row, insert a table column and delete a row; every peer ends at one
+  workbook, range `A1:D5`, columns `Alpha/Column4/Beta/Gamma`, the new name in its header cell and
+  the sum still `100`;
+- three clients move sheets back and forth; the key order agrees, the table stays on its sheet and
+  `Data!A1` still reads `5`;
+- a cell write ordered before a table row delete goes with the row, and a later write refuses the
+  deleter's structural undo (`StructureChanged`);
+- a later structural edit clears an earlier client's structural undo (`NothingToUndo`).
+
+The cases carry an in-process `Session` for the transport's ordered submission; version assignment
+and replay dedupe remain behind the session contract.
+
+- Truth branch `fork:collab/integration` = `45dc0800` plus this docs section. Gate PR
+  `copoka/gridcraft#12` (`gate/increment8`) at `45dc0800`: `MERGEABLE`/`CLEAN`, 0 unresolved; CI run
+  48160139749 (gate 34m40s), Nix 48160139847, SonarCloud 48160140241, Packaging lint 48160139943
+  and House rules 48160139753 green.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff --name-only 640fbf22..45dc0800 -- .github` is empty, so the branch pushes without the
+  `workflow` scope.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history; (b)
+keep `#5230` and the truth branch mergeable and close review threads.
+
+`agents` still refuses the key, so the fork CI remains the gate.

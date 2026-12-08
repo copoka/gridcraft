@@ -183,6 +183,25 @@ SonarCloud 48116602555, Packaging lint 48116603064 and House rules 48116602630 g
 increment 6 on the integration line; `#5230` stays `c78da13f`, docs-only and `merge-tree` clean
 against `origin/main`.
 
+## Increment 8 in this branch: convergence with tables and structural edits
+
+Four ordered-session cases with two and three clients run against a workbook that holds a table
+`A1:C5`, named headers, four data rows and `SUM(A2:A5)` beside it:
+
+- three clients insert a table row, insert a table column and delete a row; every peer ends at the
+  same workbook, the table range `A1:D5`, the same column names (`Alpha`, `Column4`, `Beta`,
+  `Gamma`), the new name in its header cell and the sum still `100`;
+- three clients move sheets back and forth; the key order agrees on every peer, the table stays on
+  its sheet and a `Data!A1` reference still reads `5`;
+- a cell write ordered before a table row delete goes away with its row, and a later cell write
+  refuses the deleter's structural undo (`StructureChanged`) instead of dropping the write;
+- a later structural edit (delete a table column) clears an earlier client's structural undo
+  (`NothingToUndo`): its recorded image no longer describes the document.
+
+The tests carry an in-process `Session` that authors one set on its replica and delivers it to the
+rest, standing in for the transport's ordered submission; the adapter still has no version
+assignment or replay dedupe of its own.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is
