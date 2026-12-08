@@ -229,3 +229,29 @@ into the model; (c) session contracts in `craft-libs` and per-user history.
 
 `agents` still refuses the key (no `~/.ssh/id_craft_build`, the password path is refused too), so
 the fork CI remains the gate.
+
+## 44. Increment 6 closed on the integration line; the gate is green on the merged head (2026-12-08, 17:18Z)
+
+`collab/integration` (`83a95393`, docs on top of the content merge of `origin/main` `eef35f26`)
+passes the full fork gate. Fork PR `copoka/gridcraft#10` (`gate/integration-increment6`) reports
+`MERGEABLE`/`CLEAN` at that head, 0 unresolved threads, and all five jobs green:
+
+- CI — run 48116602535, all ten steps (25m24s); Nix 48116602510; SonarCloud 48116602555;
+  Packaging lint 48116603064; House rules 48116602630.
+- The engine half is on the line: `home.insertRows`/… and a cut-move call the model rule, and the
+  four `collab_parity` cases pass. `crates/model/src/shift.rs` carries main's rehosted
+  conditional-format and validation formulas, the GETPIVOTDATA shift and
+  `Workbook::rewrite_references` as the single reference walker.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` against `origin/main`
+  `eef35f26` clean (`rc 0`); it stays docs-only.
+- `git diff 640fbf22..83a95393 -- .github` is empty, so the branch stays pushable without the
+  `workflow` scope.
+
+Increment 6 is closed: adapter, model rule and engine command path are on one branch under one gate.
+Queue: (a) line-format inheritance and the table header-cell sync after a column edit move into the
+model, then a column case may carry a table; (b) the main-side merge of the engine half onto
+upstream's rewritten command files (patch
+`.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch`); (c) session contracts in
+`craft-libs` and per-user history.
+
+`agents` still refuses the key, so the fork CI remains the gate.

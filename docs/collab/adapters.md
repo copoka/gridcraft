@@ -177,6 +177,12 @@ changes `.github/workflows` — measured both ways, so `.github` stays at the br
 The next `main` drift will conflict again in the same four files: the branch has no merge parent,
 so git's merge base stays at `640fbf22`. The standing method is this content commit, not a merge.
 
+Gate on that line (2026-12-08, 17:18Z): head `83a95393`, fork PR `copoka/gridcraft#10`
+`MERGEABLE`/`CLEAN`, 0 unresolved; CI run 48116602535 (all ten steps), Nix 48116602510,
+SonarCloud 48116602555, Packaging lint 48116603064 and House rules 48116602630 green. This closes
+increment 6 on the integration line; `#5230` stays `c78da13f`, docs-only and `merge-tree` clean
+against `origin/main`.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is
