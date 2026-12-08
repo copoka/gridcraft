@@ -22,7 +22,7 @@ use gridcraft_formula::adjust::{self, Axis, Edit};
 use gridcraft_formula::{Anchor as RefAnchor, Expr, RefKind, Reference, SheetSel};
 
 use crate::python::{BLOCKED, MAX_FORMULA_CHARS, PyCode};
-use crate::{Anchor, AnchorMode, Formula, Sheet, Table, TableColumn, Workbook};
+use crate::{Anchor, AnchorMode, Formula, PivotDataCell, PivotLookup, Sheet, Table, TableColumn, Workbook};
 
 /// Where a range lands after a structural edit, or `None` when the edit removes it.
 ///
@@ -40,6 +40,95 @@ pub fn range_after(range: RangeRef, edit: &Edit) -> Option<RangeRef> {
         Expr::Ref(reference) => Some(reference.range()),
         _ => None,
     }
+}
+
+/// A formula written for `first`, as seen from `at` (relative references shifted).
+fn formula_at(formula: &str, first: CellRef, at: CellRef) -> String {
+    if first == at {
+        return formula.to_string();
+    }
+    match gridcraft_formula::parse(formula.trim_start_matches('=')) {
+        Ok(expr) => gridcraft_formula::print(&adjust::shift_relative(expr, at.row as i64 - first.row as i64, at.col as i64 - first.col as i64)),
+        Err(_) => formula.to_string(),
+    }
+}
+
+/// Moves the relative references of a rule formula written for `first` so it reads the same cells
+/// from `to`; text without relative references (constants, literal lists) stays as typed.
+fn move_rule_formula(formula: &str, first: CellRef, to: CellRef) -> String {
+    if first == to {
+        return formula.to_string();
+    }
+    let moved = formula_at(formula, first, to);
+    let has_relative = gridcraft_formula::parse(formula.trim_start_matches('=')).is_ok_and(|expr| gridcraft_formula::print(&expr) != moved);
+    let eq = if formula.starts_with('=') { "=" } else { "" };
+    if has_relative { format!("{eq}{moved}") } else { formula.to_string() }
+}
+
+/// A conditional format's or validation's formulas are written for its ranges' top-left cell.
+/// When an edit moves its ranges (`moves`: each range before and after) so the top-left is
+/// another cell, they are re-hosted at that cell where it stood before the edit; rewriting the
+/// workbook's references for the edit then moves them as it moves a formula there. A range
+/// moved whole keeps its cells in step, so its top-left stood where the range's offset says;
+/// one cut short (its first cells deleted), or one whose own cells an insert or delete of cells
+/// shifted only in part into its top-left, takes the cell that moved into its place.
+/// `before` is every range the rule had before the edit (the formulas are written for their
+/// top-left cell, which may lie in a range the edit removed).
+fn rehost_rule(formulas: Vec<&mut String>, before: &[RangeRef], moves: &[(RangeRef, RangeRef)], edit: &Edit) {
+    let (Some(from), Some(to)) = (RangeRef::top_left(before), RangeRef::top_left(&moves.iter().map(|(_, moved)| *moved).collect::<Vec<_>>())) else {
+        return;
+    };
+    let whole = |(range, moved): &(RangeRef, RangeRef)| range.width() == moved.width() && range.height() == moved.height();
+    let back = |cell: CellRef, (range, moved): &(RangeRef, RangeRef)| {
+        CellRef::new(
+            (i64::from(cell.row) - i64::from(moved.start.row) + i64::from(range.start.row)).max(0) as u32,
+            (i64::from(cell.col) - i64::from(moved.start.col) + i64::from(range.start.col)).max(0) as u32,
+        )
+    };
+    let holder = moves.iter().find(|(_, moved)| moved.contains(to));
+    let same_shift = moves.iter().all(whole) && moves.windows(2).all(|pair| match pair {
+        [a, b] => back(to, a) == back(to, b),
+        _ => true,
+    });
+    // Inserting or deleting cells can shift part of a range and keep its size (cells deleted in
+    // its first column only, say): when the cell the shift put at its top-left was one of the
+    // rule's own cells, the formulas follow that cell.
+    let shifted_in = matches!(edit, Edit::InsertCells { .. } | Edit::DeleteCells { .. })
+        .then(|| pre_image(edit, to))
+        .filter(|previous| *previous != to && before.iter().any(|range| range.contains(*previous)));
+    let at = match holder {
+        Some(_) if shifted_in.is_some() => shifted_in.unwrap_or(to),
+        Some(pair) if whole(pair) => back(to, pair),
+        Some(_) => pre_image(edit, to),
+        None if same_shift => moves.first().map_or(to, |pair| back(to, pair)),
+        None => pre_image(edit, to),
+    };
+    if at != from {
+        for formula in formulas {
+            *formula = move_rule_formula(formula, from, at);
+        }
+    }
+}
+
+/// Where the cell that `edit` puts at `cell` stood before it (`cell` itself when nothing moved it).
+fn pre_image(edit: &Edit, cell: CellRef) -> CellRef {
+    let (axis, count) = match *edit {
+        Edit::Insert { axis, count, .. } | Edit::Delete { axis, count, .. } => (axis, count),
+        Edit::InsertCells { axis, range } | Edit::DeleteCells { axis, range } => {
+            (axis, if axis == Axis::Rows { range.height() } else { range.width() })
+        }
+        // A move takes ranges whole, which `rehost_rule` handles by their offset.
+        Edit::Move { .. } | Edit::MoveToSheet { .. } => return cell,
+    };
+    let along = |delta: i64| match axis {
+        Axis::Rows => cell.offset(delta, 0),
+        Axis::Cols => cell.offset(0, delta),
+    };
+    [Some(cell), along(i64::from(count)), along(-i64::from(count))]
+        .into_iter()
+        .flatten()
+        .find(|previous| range_after(RangeRef::cell(*previous), edit).map(|range| range.start) == Some(cell))
+        .unwrap_or(cell)
 }
 
 /// Why a reference rewrite was refused. The edit itself changes nothing: a caller applies the
@@ -158,7 +247,10 @@ impl Sheet {
         }
         self.merges = self.merges.iter().filter_map(|range| map_range(*range)).filter(|range| !range.is_single()).collect();
         for format in self.cond_formats.iter_mut() {
-            format.ranges = format.ranges.iter().filter_map(|range| map_range(*range)).collect();
+            let before = std::mem::take(&mut format.ranges);
+            let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|range| map_range(*range).map(|moved| (*range, moved))).collect();
+            format.ranges = moves.iter().map(|(_, moved)| *moved).collect();
+            rehost_rule(format.rule.relative_formulas_mut(), &before, &moves, &edit);
         }
         for range in self.edit_ranges.iter_mut() {
             range.ranges = range.ranges.iter().filter_map(|range| map_range(*range)).collect();
@@ -166,7 +258,10 @@ impl Sheet {
         self.edit_ranges.retain(|range| !range.ranges.is_empty());
         self.cond_formats.retain(|format| !format.ranges.is_empty());
         for validation in self.validations.iter_mut() {
-            validation.ranges = validation.ranges.iter().filter_map(|range| map_range(*range)).collect();
+            let before = std::mem::take(&mut validation.ranges);
+            let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|range| map_range(*range).map(|moved| (*range, moved))).collect();
+            validation.ranges = moves.iter().map(|(_, moved)| *moved).collect();
+            rehost_rule(validation.formulas_mut(), &before, &moves, &edit);
         }
         self.validations.retain(|validation| !validation.ranges.is_empty());
         for table in self.tables.iter_mut() {
@@ -219,7 +314,35 @@ impl Sheet {
                 Axis::Rows => CellRef::new(at, pivot.anchor.col),
                 Axis::Cols => CellRef::new(pivot.anchor.row, at),
             });
-            pivot.last_range = pivot.last_range.and_then(map_range);
+            let old = pivot.last_range;
+            pivot.last_range = old.and_then(map_range);
+            // GETPIVOTDATA's value cells are stored as offsets from the report's top-left cell, so
+            // lines inserted or deleted inside the report move them as well. The moved cells go into
+            // a new index (the shared one stays with the undo snapshots); a value cell deleted with
+            // its line drops out, so it is #REF! rather than read from whatever took its place.
+            let index = pivot.data_index.clone();
+            if let (Some(old), Some(new), Some(cells)) = (old, pivot.last_range, index.cells()) {
+                let (low, high) = if axis == Axis::Rows { (old.start.row, old.end.row) } else { (old.start.col, old.end.col) };
+                let inside = at <= high && if insert { at > low } else { at.saturating_add(count) > low };
+                if inside {
+                    let moved: Vec<PivotDataCell> = cells
+                        .iter()
+                        .filter_map(|cell| {
+                            let to = map_cell(CellRef::new(old.start.row.checked_add(cell.row)?, old.start.col.checked_add(cell.col)?))?;
+                            Some(PivotDataCell {
+                                row: to.row.checked_sub(new.start.row)?,
+                                col: to.col.checked_sub(new.start.col)?,
+                                ..cell.clone()
+                            })
+                        })
+                        .collect();
+                    let lookup = PivotLookup::default();
+                    if !moved.is_empty() {
+                        lookup.set_cells(moved);
+                    }
+                    pivot.data_index = lookup;
+                }
+            }
         }
     }
 
