@@ -8,8 +8,8 @@ use gridcraft_collab_adapter::{
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PyCode, Series, Table,
-    TableColumn, TotalsFn, Workbook,
+    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PreservedXml, PyCode, Series,
+    Table, TableColumn, TotalsFn, Workbook,
 };
 use std::sync::Arc;
 
@@ -879,7 +879,19 @@ fn a_python_rewrite_that_would_not_fit_refuses_the_whole_set() {
 }
 
 #[test]
-fn a_sheet_with_kept_controls_refuses_a_line_edit() {
+fn a_line_edit_moves_the_kept_vml_and_control_anchors() {
+    let vml = concat!(
+        "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">",
+        r#"<v:shape id="_x0000_s1025" style="position:absolute;margin-left:7.50pt;margin-top:60.00pt;width:96.00pt;height:80.00pt"><x:ClientData ObjectType="Checkbox"><x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor></x:ClientData></v:shape>"#,
+        r#"<v:shape id="_x0000_s1026" style="position:absolute;margin-left:7.50pt;margin-top:60.00pt;width:96.00pt;height:80.00pt"><x:ClientData ObjectType="Checkbox"><x:SizeWithCells/><x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor></x:ClientData></v:shape>"#,
+        r#"<v:shape id="_x0000_s1027" style="position:absolute;margin-left:7.50pt;margin-top:120.00pt;width:96.00pt;height:40.00pt"><x:ClientData ObjectType="Checkbox"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>1, 0, 7, 0, 3, 0, 9, 0</x:Anchor></x:ClientData></v:shape>"#,
+        "</xml>",
+    );
+    let controls = concat!(
+        "<controls xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\">",
+        r#"<control shapeId="1325" r:id="rId5" name="Check Box 1"><controlPr><anchor moveWithCells="1" sizeWithCells="1"><from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></from><to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></to></anchor></controlPr></control>"#,
+        "</controls>",
+    );
     let mut workbook = Workbook::new();
     {
         let sheet = workbook.sheet_mut(0).expect("a sheet");
@@ -887,19 +899,40 @@ fn a_sheet_with_kept_controls_refuses_a_line_edit() {
             vml: Some(PreservedPart {
                 name: "xl/drawings/vmlDrawing1.vml".into(),
                 content_type: "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
-                data: Vec::new().into(),
+                data: vml.as_bytes().to_vec().into(),
                 rels: vec![],
                 dxfs: vec![],
                 num_fmts: vec![],
             }),
+            elements: vec![PreservedXml { slot: "controls".into(), xml: controls.into() }],
             ..Default::default()
         }));
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Editor, workbook);
 
-    let refused = ann.author(vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 1 }]);
-    assert!(matches!(refused, Err(EditError::Apply(ApplyError::Unsupported(_)))), "raw VML anchors cannot follow a line edit");
-    assert_eq!(ann.version(), 0);
+    let change =
+        ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
+    bob.apply_remote(&change).expect("the peer applies and moves its own kept anchors");
+
+    for replica in [&ann, &bob] {
+        let sheet = replica.workbook().sheet(0).expect("a sheet");
+        let kept = sheet.preserved.as_ref().expect("the kept drawing stays");
+        let text = std::str::from_utf8(&kept.vml.as_ref().expect("a VML drawing").data).expect("UTF-8");
+        assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 9, 0</x:Anchor>"), "move-and-size grows with the inserted row");
+        assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor>"), "move-only keeps its size");
+        assert!(text.contains("<x:Anchor>1, 0, 7, 0, 3, 0, 9, 0</x:Anchor>"), "an absolute anchor stays");
+        let controls = &kept.elements[0].xml;
+        assert!(controls.contains("<xdr:row>8</xdr:row>"), "the kept control's anchor moves with the row");
+        assert!(controls.contains("<xdr:row>10</xdr:row>"));
+    }
+
+    let refused = ann.undo();
+    assert!(
+        matches!(refused, Err(EditError::Apply(ApplyError::Unsupported(_)))),
+        "an image does not carry the kept drawing, so its structural undo is refused"
+    );
+    assert_eq!(ann.version(), 1, "the refused undo did not move the document");
 }
 
 #[test]

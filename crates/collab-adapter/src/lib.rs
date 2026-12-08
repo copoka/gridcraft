@@ -10,12 +10,13 @@
 //! This is the fifth increment: cell writes, merges and unmerges, sheet rename/add/delete/move,
 //! row/column insertion and deletion, ephemeral presence, the relay's authoritative role check, a
 //! `.xlsx` commit and reconnect catch-up, and the structural limits closed or refused by name.
-//! A line edit moves floating objects, PivotTables, table columns and Python `xl("…")` literals
-//! through the same model rule the app's commands use, so the collaborative path and the command
-//! path produce one document. What cannot be carried faithfully is refused: kept form controls and
-//! embedded objects (their anchors live in raw file XML) and a Python rewrite that would not fit a
-//! cell raise [`ApplyError::Unsupported`], and a structural image recorded at or after the set that
-//! carries it raises [`ApplyError::Stale`].
+//! A line edit moves floating objects, PivotTables, table columns, Python `xl("…")` literals and
+//! the raw anchors of kept form controls and embedded objects through the same model rule the
+//! app's commands use, so the collaborative path and the command path produce one document. What
+//! cannot be carried faithfully is refused: a Python rewrite that would not fit a cell and a
+//! structural undo of a line edit on a sheet with kept drawing anchors (those parts are not in a
+//! document image) raise [`ApplyError::Unsupported`], and a structural image recorded at or after
+//! the set that carries it raises [`ApplyError::Stale`].
 //!
 //! A structural set is undoable through a document image: the engine cannot invert a deleted row
 //! cell by cell, so a structural step records the workbook before and after it and restores the
@@ -659,7 +660,7 @@ pub struct Replica {
 #[derive(Clone, Debug)]
 enum Step {
     Cells(Vec<CellState>),
-    Structure { before: Box<DocumentImage>, after: Box<DocumentImage> },
+    Structure { before: Box<DocumentImage>, after: Box<DocumentImage>, line_sheets: Vec<SheetKey> },
 }
 
 impl Step {
@@ -791,7 +792,14 @@ impl Replica {
             // and references in other sheets have already been rewritten.
             let before = before.unwrap_or_else(|| self.doc.image());
             let after = self.doc.image();
-            self.undo.push(Step::Structure { before: Box::new(before), after: Box::new(after) });
+            let line_sheets = ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::InsertLines { sheet, .. } | Op::DeleteLines { sheet, .. } => Some(*sheet),
+                    _ => None,
+                })
+                .collect();
+            self.undo.push(Step::Structure { before: Box::new(before), after: Box::new(after), line_sheets });
         } else if undoable {
             let states = snapshots
                 .into_iter()
@@ -928,6 +936,16 @@ impl Replica {
         }
     }
 
+    /// Whether a line edit touched a sheet that keeps raw drawing anchors: a structural undo of
+    /// that step would leave the kept drawing at the other side's coordinates.
+    fn kept_drawing_moved(&self, sheet: SheetKey) -> bool {
+        self.doc
+            .index(sheet)
+            .and_then(|index| self.doc.wb.sheet(index))
+            .and_then(|sheet| sheet.preserved.as_ref())
+            .is_some_and(|kept| kept.has_anchored_drawings())
+    }
+
     /// The operations that take the document from one side of `step` to the other: `undo` targets
     /// the recorded `before` state, redo the `after` one.
     fn inverse(&self, step: &Step, undo: bool) -> Result<Vec<Op>, EditError> {
@@ -949,7 +967,17 @@ impl Replica {
                 }
                 Ok(ops)
             }
-            Step::Structure { before, after } => {
+            Step::Structure { before, after, line_sheets } => {
+                // A line edit moved the raw anchors in the sheet's kept drawing, and those parts
+                // are local provenance an image does not carry: restoring one side would leave the
+                // drawing at the other side's coordinates. The edit itself is fine; only its
+                // structural undo is refused.
+                if line_sheets.iter().any(|sheet| self.kept_drawing_moved(*sheet)) {
+                    return Err(EditError::Apply(ApplyError::Unsupported(
+                        "a structural undo cannot move the sheet's kept form controls and embedded objects back: their anchors are not part of the document image"
+                            .to_string(),
+                    )));
+                }
                 let (expected, target) = if undo { (after, before) } else { (before, after) };
                 if !same_image(&self.doc.image(), expected) {
                     return Err(EditError::StructureChanged);
@@ -1196,13 +1224,15 @@ fn insert_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
     }
     let index = sheet_index(keys, key)?;
     let name = wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?.name.clone();
-    check_kept_drawings(wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?)?;
+    let kept = gridcraft_xlsx::snapshot_kept_drawings(wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?)
+        .map_err(|error| ApplyError::Unsupported(error.to_string()))?;
     let sheet = wb.sheet_mut(index).ok_or(ApplyError::UnknownSheet(key))?;
     match axis {
         Axis::Rows => sheet.cells.shift_rows(at, i64::from(count)),
         Axis::Cols => sheet.cells.shift_cols(at, i64::from(count)),
     }
     sheet.insert_lines(axis.adjust(), at, count);
+    gridcraft_xlsx::shift_kept_drawings(sheet, kept, axis.adjust(), at, count, true).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
     rewrite_attached(wb, &name, &adjust::Edit::Insert { axis: axis.adjust(), at, count })
 }
 
@@ -1221,7 +1251,8 @@ fn delete_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
     let count = count.min(limit - at);
     let index = sheet_index(keys, key)?;
     let name = wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?.name.clone();
-    check_kept_drawings(wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?)?;
+    let kept = gridcraft_xlsx::snapshot_kept_drawings(wb.sheet(index).ok_or(ApplyError::UnknownSheet(key))?)
+        .map_err(|error| ApplyError::Unsupported(error.to_string()))?;
     let sheet = wb.sheet_mut(index).ok_or(ApplyError::UnknownSheet(key))?;
     let block = match axis {
         Axis::Rows => RangeRef::rows(at, at.saturating_add(count - 1)),
@@ -1233,6 +1264,7 @@ fn delete_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
         Axis::Cols => sheet.cells.shift_cols(at.saturating_add(count), -i64::from(count)),
     }
     sheet.shift_features(axis.adjust(), at, count, false);
+    gridcraft_xlsx::shift_kept_drawings(sheet, kept, axis.adjust(), at, count, false).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
     rewrite_attached(wb, &name, &adjust::Edit::Delete { axis: axis.adjust(), at, count })
 }
 
@@ -1344,18 +1376,6 @@ fn keep_local_provenance(restored: &mut Workbook, restored_keys: &[SheetKey], lo
         sheet.file_id = local_sheet.file_id;
         sheet.preserved = local_sheet.preserved.clone();
     }
-}
-
-/// Refuses a line edit on a sheet whose kept file content draws form controls or embedded objects:
-/// their positions live in a raw legacy VML drawing the model cannot move, and leaving it behind
-/// would save them at the old coordinates.
-fn check_kept_drawings(sheet: &Sheet) -> Result<(), ApplyError> {
-    if sheet.preserved.as_ref().is_some_and(|kept| kept.has_anchored_drawings()) {
-        return Err(ApplyError::Unsupported(
-            "the sheet keeps form controls or embedded objects whose anchors live in raw file XML, and a line edit cannot move them".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Rewrites the references a line edit moves: every formula, name, chart series, control link,

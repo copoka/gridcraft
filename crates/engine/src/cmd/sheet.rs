@@ -122,6 +122,10 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        let kept = match cx.wb.sheet(sheet) {
+            Some(sh) => gridcraft_xlsx::snapshot_kept_drawings(sh).map_err(|error| EngineError::Other(error.to_string()))?,
+            None => Default::default(),
+        };
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
@@ -136,6 +140,7 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             // The rule also gives the new line the format of the line before and names a table's
             // new header cells.
             sh.insert_lines(axis, at, count);
+            gridcraft_xlsx::shift_kept_drawings(sh, kept, axis, at, count, true).map_err(|error| EngineError::Other(error.to_string()))?;
         }
         rewrite(cx, &name, &Edit::Insert { axis, at, count })?;
         cx.structural = true;
@@ -202,7 +207,9 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             }
             // Last area first, so the earlier ones keep their positions.
             for &(at, count) in &areas {
+                let kept = gridcraft_xlsx::snapshot_kept_drawings(sh).map_err(|error| EngineError::Other(error.to_string()))?;
                 sh.shift_features(axis, at, count, false);
+                gridcraft_xlsx::shift_kept_drawings(sh, kept, axis, at, count, false).map_err(|error| EngineError::Other(error.to_string()))?;
             }
         }
         let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();

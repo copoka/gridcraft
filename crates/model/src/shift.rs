@@ -12,8 +12,9 @@
 //! The engine's Insert/Delete Rows and Columns commands and the live-collaboration adapter both
 //! need exactly that rule, and they live on different layers. The rule therefore stays here,
 //! below both: a command path and a replicated change set move the same objects by the same
-//! amounts. A construct that cannot be moved faithfully is not silently left behind; callers ask
-//! [`Preserved::has_anchored_drawings`] and refuse the edit (see `docs/collab/adapters.md`).
+//! amounts. The file-format crate moves the raw anchors of kept drawing content with the same
+//! [`shift_object_anchor`] rule (see `docs/collab/adapters.md`); [`Preserved::has_anchored_drawings`]
+//! remains the test for whether a document image can invert such a line edit.
 
 use std::sync::Arc;
 
@@ -195,6 +196,31 @@ fn shift_anchor(sheet: &Sheet, anchor: Anchor, corner: (u32, u32, f32, f32), axi
         height: (yn - y1).max(0.0) as f32,
         mode: anchor.mode,
     }
+}
+
+/// The bottom-right line and offset of a floating object's anchor, measured on the sheet as it is
+/// before a line edit. Pair with [`shift_object_anchor`] after the edit.
+pub fn object_anchor_corner(sheet: &Sheet, anchor: &Anchor) -> (u32, u32, f32, f32) {
+    anchor_corner(sheet, anchor)
+}
+
+/// Moves one floating object's [`Anchor`] for `count` rows/columns inserted (`insert`) or deleted
+/// at `at`. `sheet` is the document after the edit and `corner` is the pre-edit
+/// [`object_anchor_corner`]. This is the rule [`Sheet::shift_features`] applies to the objects the
+/// model holds; the file-format crate uses it for the raw anchors of kept drawing content.
+pub fn shift_object_anchor(sheet: &Sheet, anchor: Anchor, corner: (u32, u32, f32, f32), axis: Axis, at: u32, count: u32, insert: bool) -> Anchor {
+    let map_line = |v: u32| -> Option<u32> {
+        if insert {
+            if v >= at { v.checked_add(count) } else { Some(v) }
+        } else if v < at {
+            Some(v)
+        } else if v >= at.saturating_add(count) {
+            Some(v - count)
+        } else {
+            None
+        }
+    };
+    shift_anchor(sheet, anchor, corner, axis, at, &map_line)
 }
 
 /// Bottom-right line of an anchor (the `to` marker of a two-cell anchor) and the offset of that
@@ -565,10 +591,11 @@ impl Workbook {
 }
 
 impl crate::Preserved {
-    /// Whether the sheet keeps drawing content whose anchors live in raw XML a structural edit
-    /// cannot move: form controls and OLE objects kept as a legacy VML drawing or their own sheet
-    /// elements. Kept printer settings, header and footer pictures and query tables are not
-    /// positional and do not block an edit.
+    /// Whether the sheet keeps drawing content whose anchors live in raw legacy XML: form controls
+    /// and OLE objects kept as a VML drawing or their own sheet elements. A line edit moves them
+    /// through the file-format crate, but the parts are not in a document image, so a structural
+    /// undo of that edit cannot put them back. Kept printer settings, header and footer pictures
+    /// and query tables are not positional and do not block an undo.
     pub fn has_anchored_drawings(&self) -> bool {
         self.vml.is_some() || self.elements.iter().any(|element| matches!(element.slot.as_str(), "controls" | "oleObjects"))
     }

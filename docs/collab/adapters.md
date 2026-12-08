@@ -111,9 +111,9 @@ the command path onto the model rule is the next follow-up against upstream's ne
 
 Two refusals keep a set honest, and neither leaves the document moved:
 
-- `ApplyError::Unsupported` — a line edit on a sheet whose kept file content draws form controls
-  or embedded objects (their anchors live in raw legacy VML the model cannot move), and a Python
-  rewrite whose new code would not fit one cell. The whole set is refused.
+- `ApplyError::Unsupported` — a Python rewrite whose new code would not fit one cell (the whole
+  set is refused), and a structural undo of a line edit on a sheet that keeps raw drawing anchors
+  (see increment 9; the edit itself goes through, only the image cannot invert it).
 - `ApplyError::Stale` — an `Op::RestoreStructure` image whose recorded `version` is at or after the
   set that carries it. An image can only be a state the document has already been through, so a
   peer cannot teleport the session into an arbitrary workbook.
@@ -121,8 +121,7 @@ Two refusals keep a set honest, and neither leaves the document moved:
 Scale in increment 5: a chart under move-and-size, move-only and absolute anchors on two replicas,
 with its series rewritten; a table gaining a column; a pivot's anchor, last-written area and
 source; a Python literal growing, and a lost reference blocking its cell; a rewrite that would not
-fit; a sheet with kept controls; a structural undo that keeps the receiver's file id and kept
-parts; and a stale image refused.
+fit; a structural undo that keeps the receiver's file id and kept parts; and a stale image refused.
 
 ## Increment 6 in this branch: the engine half on the model rule
 
@@ -202,6 +201,33 @@ The tests carry an in-process `Session` that authors one set on its replica and 
 rest, standing in for the transport's ordered submission; the adapter still has no version
 assignment or replay dedupe of its own.
 
+## Increment 9 in this branch: kept drawing anchors follow a line edit
+
+A line edit no longer refuses a sheet whose kept content draws form controls or embedded objects.
+The file-format crate (`gridcraft_xlsx::snapshot_kept_drawings` / `shift_kept_drawings`) reads the
+raw anchors before the edit and writes the moved ones after it:
+
+- a VML `x:Anchor` (left column, left offset, top row, top offset, right column, right offset,
+  bottom row, bottom offset) in each kept `<v:shape>`'s `x:ClientData`, plus the shape's
+  `margin-left`/`margin-top`/`width`/`height` style;
+- the DrawingML `<anchor>` `from`/`to` markers in the kept `<controls>`/`<oleObjects>` elements,
+  with their offsets in EMU.
+
+Both use the modelled-object rule (`gridcraft_model::shift::shift_object_anchor`): an absolute
+anchor stays, a move-only one follows its top-left line and keeps its pixel size, a move-and-size
+one is re-fitted to the lines it lands on, and a line deleted under an edge collapses that edge
+onto its replacement. A malformed anchor refuses the set (`ApplyError::Unsupported`) rather than
+leaving the drawing at stale coordinates.
+
+The kept parts are not in a `DocumentImage`, so a structural undo of such a line edit is refused
+(`ApplyError::Unsupported`) instead of restoring the grid without moving the drawing back. The
+forward edit, its delivery to peers and their own kept anchors all move together; only inverting it
+is out of reach until a kept drawing travels in the image.
+
+Scale in increment 9: a kept VML drawing with move-and-size, move-only and absolute shapes and a
+kept control anchor, delivered to a peer, with every anchor asserted on both replicas; the
+structural undo is refused and the version does not move.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is
@@ -233,5 +259,5 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
 
 1. Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).
 2. Per-user history moves into the session; the room's version assignment and replay dedupe join it.
-3. Lift the kept-VML refusal: shift the raw anchors in the legacy drawing (or model the controls it
-   holds) so a line edit can move them instead of refusing.
+3. Carry the kept drawing anchors (or the kept parts) in a document image so a structural undo of
+   a line edit on such a sheet can move them back; the forward edit already does.

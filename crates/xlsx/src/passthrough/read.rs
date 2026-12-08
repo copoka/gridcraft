@@ -732,7 +732,7 @@ fn with_decls(frag: &str, decls: &[(String, String)]) -> String {
 }
 
 /// Byte ranges of the `<v:shape …>…</v:shape>` (or self-closed) elements in VML text.
-fn shape_spans(vml: &str) -> Vec<(usize, usize)> {
+pub(crate) fn shape_spans(vml: &str) -> Vec<(usize, usize)> {
     let mut spans = vec![];
     let mut from = 0;
     while let Some(i) = vml.get(from..).and_then(|s| s.find("<v:shape")).map(|i| i + from) {
