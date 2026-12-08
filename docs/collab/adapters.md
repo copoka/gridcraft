@@ -159,7 +159,11 @@ changes `.github/workflows` — measured both ways, so `.github` stays at the br
   `shift_table_columns`, the bodies of `rewrite_all_formulas`/`rewrite_python_refs`) stay removed;
   the commands call `Sheet::shift_features`, `Table::shift_columns`, `map_range` (the model's
   `range_after`) and `Workbook::rewrite_refs`. Engine `rewrite_all_formulas_many` applies the model
-  rule once per edit, and `rewrite` also rewrites sparkline and PivotTable source text.
+  rule once per edit; the adapter's `rewrite_attached` is now the same single call.
+- The model rule is built on main's single reference walker, `Workbook::rewrite_references`, and
+  adds what that walker leaves to the caller: the legacy array ranges and the `xl("…")` literals.
+  `Sheet::rewrite_attached_refs` is gone — sparkline and PivotTable sources move in the walker, so
+  no pass adjusts them twice.
 - The model rule gained what main added since the fork base: conditional-format and validation
   formulas are re-hosted when a rule's ranges move (`rehost_rule`, with the rule formula shifted
   relative to the new top-left), and GETPIVOTDATA value cells move with lines inserted or deleted

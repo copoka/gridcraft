@@ -65,18 +65,6 @@ fn move_rule_formula(formula: &str, first: CellRef, to: CellRef) -> String {
     if has_relative { format!("{eq}{moved}") } else { formula.to_string() }
 }
 
-/// A rule formula's references moved for a structural edit, in the same way a cell formula's are:
-/// text that does not parse, or that the edit leaves alone, keeps its exact text (including a
-/// leading `=`).
-fn rewrite_rule_formula(formula: &mut String, host: &str, target: &str, edit: &Edit) {
-    let Ok(expr) = gridcraft_formula::parse(formula.trim_start_matches('=')) else { return };
-    let before = gridcraft_formula::print(&expr);
-    let after = gridcraft_formula::print(&adjust::adjust(expr, host, target, edit));
-    if after != before {
-        *formula = if formula.starts_with('=') { format!("={after}") } else { after };
-    }
-}
-
 /// A conditional format's or validation's formulas are written for its ranges' top-left cell.
 /// When an edit moves its ranges (`moves`: each range before and after) so the top-left is
 /// another cell, they are re-hosted at that cell where it stood before the edit; rewriting the
@@ -98,10 +86,11 @@ pub fn rehost_rule(formulas: Vec<&mut String>, before: &[RangeRef], moves: &[(Ra
         )
     };
     let holder = moves.iter().find(|(_, moved)| moved.contains(to));
-    let same_shift = moves.iter().all(whole) && moves.windows(2).all(|pair| match pair {
-        [a, b] => back(to, a) == back(to, b),
-        _ => true,
-    });
+    let same_shift = moves.iter().all(whole)
+        && moves.windows(2).all(|pair| match pair {
+            [a, b] => back(to, a) == back(to, b),
+            _ => true,
+        });
     // Inserting or deleting cells can shift part of a range and keep its size (cells deleted in
     // its first column only, say): when the cell the shift put at its top-left was one of the
     // rule's own cells, the formulas follow that cell.
@@ -221,8 +210,7 @@ impl Sheet {
     /// formats, merges, conditional formats and their ranges, validations, tables and their
     /// column lists, the autofilter, cell pictures, notes, links, sparklines, floating objects,
     /// PivotTables and the print area. References are rewritten separately
-    /// ([`Workbook::rewrite_refs`] and [`Sheet::rewrite_attached_refs`]), because they can live on
-    /// any sheet.
+    /// ([`Workbook::rewrite_refs`]), because they can live on any sheet.
     pub fn shift_features(&mut self, axis: Axis, at: u32, count: u32, insert: bool) {
         let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
         let map_line = |v: u32| -> Option<u32> {
@@ -341,11 +329,7 @@ impl Sheet {
                         .iter()
                         .filter_map(|cell| {
                             let to = map_cell(CellRef::new(old.start.row.checked_add(cell.row)?, old.start.col.checked_add(cell.col)?))?;
-                            Some(PivotDataCell {
-                                row: to.row.checked_sub(new.start.row)?,
-                                col: to.col.checked_sub(new.start.col)?,
-                                ..cell.clone()
-                            })
+                            Some(PivotDataCell { row: to.row.checked_sub(new.start.row)?, col: to.col.checked_sub(new.start.col)?, ..cell.clone() })
                         })
                         .collect();
                     let lookup = PivotLookup::default();
@@ -353,32 +337,6 @@ impl Sheet {
                         lookup.set_cells(moved);
                     }
                     pivot.data_index = lookup;
-                }
-            }
-        }
-    }
-
-    /// Rewrites what hangs off the sheet and moves with a structural edit but is stored as
-    /// reference text rather than parsed: sparkline sources and PivotTable sources. A source that
-    /// is a table or a defined name does not parse as a reference and keeps its text, as in the
-    /// app; a range source moves. `host` is the sheet named in an unqualified reference.
-    pub fn rewrite_attached_refs(&mut self, host: &str, target: &str, edit: &Edit) {
-        let fix = |text: &str| -> String {
-            match gridcraft_formula::parse(text) {
-                Ok(expr) => gridcraft_formula::print(&adjust::adjust(expr, host, target, edit)),
-                Err(_) => text.to_string(),
-            }
-        };
-        for sparkline in self.sparklines.iter_mut() {
-            sparkline.source = fix(&sparkline.source);
-        }
-        for pivot in self.pivots.iter_mut() {
-            let body = pivot.source.trim().trim_start_matches('=');
-            if let Ok(expr) = gridcraft_formula::parse(body) {
-                let before = gridcraft_formula::print(&expr);
-                let after = gridcraft_formula::print(&adjust::adjust(expr, host, target, edit));
-                if after != before {
-                    pivot.source = after;
                 }
             }
         }
@@ -430,66 +388,34 @@ impl Workbook {
     /// moved. A cell whose reference was deleted or resized has a stale cached result, so it
     /// becomes new code (`#BLOCKED!`) and shows nothing until it runs again.
     pub fn rewrite_refs(&mut self, target: &str, edit: &Edit) -> Result<(), RewriteError> {
+        // The single walker over every place a workbook holds a reference (cell formulas, defined
+        // names, conditional formats and validations, chart series and sources, sparklines,
+        // PivotTable sources and control links) is [`Workbook::rewrite_references`]; the structural
+        // rule adds the legacy array ranges and the Python literals that walker leaves out.
+        let adjust = |host: &str, expr: Expr| adjust::adjust(expr, host, target, edit);
+        self.rewrite_references(&|host, expr| adjust(host.name, expr));
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself).
         let moves_arrays = matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. });
-        for index in 0..self.sheets.len() {
-            let host = self.sheets.get(index).map(|sheet| sheet.name.clone()).unwrap_or_default();
-            let formulas: Vec<(CellRef, Arc<Formula>)> = self
-                .sheets
-                .get(index)
-                .map(|sheet| sheet.cells.iter().filter_map(|(cell, data)| data.formula.clone().map(|formula| (cell, formula))).collect())
-                .unwrap_or_default();
-            if formulas.is_empty() {
-                continue;
-            }
-            let on_target = moves_arrays && host.eq_ignore_ascii_case(target);
-            let Some(sheet) = self.sheet_mut(index) else { continue };
-            for (at, formula) in formulas {
-                let Some(expr) = formula.expr() else { continue };
-                let adjusted = adjust::adjust(expr, &host, target, edit);
-                let text = gridcraft_formula::print(&adjusted);
-                let array = match formula.array {
-                    Some(range) if on_target => range_after(range, edit),
-                    range => range,
-                };
-                if (text != formula.text || array != formula.array)
-                    && let Some(cell) = sheet.cells.get_mut(at)
+        if moves_arrays
+            && let Some(index) = self.sheet_index(target)
+            && let Some(sheet) = self.sheet_mut(index)
+        {
+            let arrays: Vec<(CellRef, Arc<Formula>)> = sheet
+                .cells
+                .iter()
+                .filter_map(|(cell, data)| data.formula.clone().filter(|formula| formula.array.is_some()).map(|formula| (cell, formula)))
+                .collect();
+            for (cell, formula) in arrays {
+                let array = formula.array.and_then(|range| range_after(range, edit));
+                if array != formula.array
+                    && let Some(data) = sheet.cells.get_mut(cell)
                 {
-                    let mut next = Formula::from_expr(adjusted);
-                    next.array = array;
-                    next.dynamic = formula.dynamic;
-                    cell.formula = Some(Arc::new(next));
+                    data.formula = Some(Arc::new(Formula { array, ..(*formula).clone() }));
                 }
             }
         }
-        for defined in self.names.iter_mut() {
-            if let Ok(expr) = gridcraft_formula::parse_name(&defined.formula) {
-                // Names are workbook-level: unqualified references do not occur; qualified ones
-                // adjust.
-                let adjusted = adjust::adjust(expr, "\u{0}", target, edit);
-                defined.formula = gridcraft_formula::print(&adjusted);
-            }
-        }
-        // Conditional format and validation formulas are written for their range's top-left cell;
-        // `shift_features` re-hosted them there before this rewrite, and an edit that moves cells
-        // inside a rule's range moves them as it moves a cell formula.
-        for index in 0..self.sheets.len() {
-            let host = self.sheets.get(index).map(|sheet| sheet.name.clone()).unwrap_or_default();
-            let Some(sheet) = self.sheet_mut(index) else { continue };
-            for format in sheet.cond_formats.iter_mut() {
-                for formula in format.rule.formulas_mut() {
-                    rewrite_rule_formula(formula, &host, target, edit);
-                }
-            }
-            for validation in sheet.validations.iter_mut() {
-                for formula in validation.formulas_mut() {
-                    rewrite_rule_formula(formula, &host, target, edit);
-                }
-            }
-        }
-        self.rewrite_cell_links(|host, expr| adjust::adjust(expr, host, target, edit));
-        self.rewrite_python_refs(&|host, expr| adjust::adjust(expr, host, target, edit))
+        self.rewrite_python_refs(&|host, expr| adjust(host, expr))
     }
 
     /// Rewrites every reference a floating object holds: a chart's series values, categories,

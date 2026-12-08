@@ -87,18 +87,7 @@ pub(super) fn rewrite(cx: &mut Ctx, target: &str, e: &Edit) -> Result<()> {
 /// [`rewrite`] for several edits applied in order.
 fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
     cx.edits.extend(edits.iter().map(|e| (target.to_string(), e.clone())));
-    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)?;
-    // Sparkline and PivotTable sources are reference text, not parsed formulas, so the model
-    // rule rewrites them next to the workbook's parsed references (as the adapter does).
-    for edit in edits {
-        for index in 0..cx.wb.sheets.len() {
-            let host = cx.wb.sheets.get(index).map(|sheet| sheet.name.clone()).unwrap_or_default();
-            if let Some(sheet) = cx.wb.sheet_mut(index) {
-                sheet.rewrite_attached_refs(&host, target, edit);
-            }
-        }
-    }
-    Ok(())
+    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
 }
 
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like

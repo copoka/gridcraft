@@ -1358,20 +1358,12 @@ fn check_kept_drawings(sheet: &Sheet) -> Result<(), ApplyError> {
     Ok(())
 }
 
-/// Rewrites the references a line edit moves: every formula, name, chart series, control link and
-/// Python `xl("…")` literal through [`Workbook::rewrite_refs`], then the reference text attached to
-/// the sheets (sparkline and PivotTable sources). A Python rewrite that would not fit one cell
-/// refuses the whole set with [`ApplyError::Unsupported`]; `apply_ops` works on a copy, so the
-/// document is left as it was.
+/// Rewrites the references a line edit moves: every formula, name, chart series, control link,
+/// sparkline and PivotTable source and Python `xl("…")` literal through [`Workbook::rewrite_refs`].
+/// A Python rewrite that would not fit one cell refuses the whole set with
+/// [`ApplyError::Unsupported`]; `apply_ops` works on a copy, so the document is left as it was.
 fn rewrite_attached(wb: &mut Workbook, target: &str, edit: &adjust::Edit) -> Result<(), ApplyError> {
-    wb.rewrite_refs(target, edit).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
-    for index in 0..wb.sheets.len() {
-        let host = wb.sheets.get(index).map(|sheet| sheet.name.clone()).unwrap_or_default();
-        if let Some(sheet) = wb.sheet_mut(index) {
-            sheet.rewrite_attached_refs(&host, target, edit);
-        }
-    }
-    Ok(())
+    wb.rewrite_refs(target, edit).map_err(|error| ApplyError::Unsupported(error.to_string()))
 }
 
 /// Retargets a PivotChart's `Sheet!PivotTable` link when it names `old`. A link that names another
