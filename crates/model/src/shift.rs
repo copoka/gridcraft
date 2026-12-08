@@ -42,6 +42,11 @@ pub fn range_after(range: RangeRef, edit: &Edit) -> Option<RangeRef> {
     }
 }
 
+/// Whether an edit moves legacy array ranges of the sheet it targets.
+fn moves_arrays(edit: &Edit) -> bool {
+    matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. })
+}
+
 /// A formula written for `first`, as seen from `at` (relative references shifted).
 fn formula_at(formula: &str, first: CellRef, at: CellRef) -> String {
     if first == at {
@@ -388,16 +393,21 @@ impl Workbook {
     /// moved. A cell whose reference was deleted or resized has a stale cached result, so it
     /// becomes new code (`#BLOCKED!`) and shows nothing until it runs again.
     pub fn rewrite_refs(&mut self, target: &str, edit: &Edit) -> Result<(), RewriteError> {
+        self.rewrite_refs_many(target, std::slice::from_ref(edit))
+    }
+
+    /// [`Workbook::rewrite_refs`] for several edits applied in order, visiting each reference
+    /// once: a line command that removes many separate areas stays linear in the workbook.
+    pub fn rewrite_refs_many(&mut self, target: &str, edits: &[Edit]) -> Result<(), RewriteError> {
         // The single walker over every place a workbook holds a reference (cell formulas, defined
         // names, conditional formats and validations, chart series and sources, sparklines,
         // PivotTable sources and control links) is [`Workbook::rewrite_references`]; the structural
         // rule adds the legacy array ranges and the Python literals that walker leaves out.
-        let adjust_ref = |host: &str, expr: Expr| adjust::adjust(expr, host, target, edit);
-        self.rewrite_references(&|host, expr| adjust_ref(host.name, expr));
+        let adjust_all = |host: &str, expr: Expr| edits.iter().fold(expr, |expr, edit| adjust::adjust(expr, host, target, edit));
+        self.rewrite_references(&|host, expr| adjust_all(host.name, expr));
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself).
-        let moves_arrays = matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. });
-        if moves_arrays
+        if edits.iter().any(|edit| moves_arrays(edit))
             && let Some(index) = self.sheet_index(target)
             && let Some(sheet) = self.sheet_mut(index)
         {
@@ -407,7 +417,10 @@ impl Workbook {
                 .filter_map(|(cell, data)| data.formula.clone().filter(|formula| formula.array.is_some()).map(|formula| (cell, formula)))
                 .collect();
             for (cell, formula) in arrays {
-                let array = formula.array.and_then(|range| range_after(range, edit));
+                let array = edits
+                    .iter()
+                    .filter(|edit| moves_arrays(edit))
+                    .fold(formula.array, |array, edit| array.and_then(|range| range_after(range, edit)));
                 if array != formula.array
                     && let Some(data) = sheet.cells.get_mut(cell)
                 {
@@ -415,7 +428,7 @@ impl Workbook {
                 }
             }
         }
-        self.rewrite_python_refs(&|host, expr| adjust_ref(host, expr))
+        self.rewrite_python_refs(&|host, expr| adjust_all(host, expr))
     }
 
     /// Rewrites every reference a floating object holds: a chart's series values, categories,

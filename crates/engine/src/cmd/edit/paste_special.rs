@@ -685,16 +685,13 @@ pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &
     rewrite_all_formulas_many(wb, target, std::slice::from_ref(e))
 }
 
-/// [`rewrite_all_formulas`] for several edits applied in order. Each edit goes through the model
-/// rule ([`Workbook::rewrite_refs`]) the replicated adapter uses, so the command path and a
-/// change set move the same references.
+/// [`rewrite_all_formulas`] for several edits applied in order, visiting each reference once:
+/// the model rule ([`Workbook::rewrite_refs_many`]) the replicated adapter uses, so the command
+/// path and a change set move the same references.
 ///
-/// [`Workbook::rewrite_refs`]: gridcraft_model::Workbook::rewrite_refs
+/// [`Workbook::rewrite_refs_many`]: gridcraft_model::Workbook::rewrite_refs_many
 pub(crate) fn rewrite_all_formulas_many(wb: &mut gridcraft_model::Workbook, target: &str, edits: &[gridcraft_formula::adjust::Edit]) -> Result<()> {
-    for edit in edits {
-        wb.rewrite_refs(target, edit).map_err(|error| EngineError::Other(error.to_string()))?;
-    }
-    Ok(())
+    wb.rewrite_refs_many(target, edits).map_err(|error| EngineError::Other(error.to_string()))
 }
 
 /// Rewrites the `xl("…")` literals in every Python cell with `f`, which maps a reference held on
