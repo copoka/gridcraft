@@ -551,48 +551,11 @@ fn paste_validations(
     Ok(())
 }
 
-/// Applies a reference adjustment to every cell formula and defined name in the workbook.
+/// Applies a reference adjustment to every reference the workbook holds (formulas, legacy array
+/// ranges, defined names, links, and the Python `xl("…")` literals) by the model rule, so this
+/// command path and the live-collaboration adapter move references the same way.
 pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &str, e: &gridcraft_formula::adjust::Edit) -> Result<()> {
-    use gridcraft_formula::adjust::Edit;
-    // Rows and columns inserted or deleted on the target sheet move its legacy array ranges too
-    // (a cut moves its arrays itself).
-    let moves_arrays = matches!(e, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. });
-    for si in 0..wb.sheets.len() {
-        let host = wb.sheets.get(si).map(|s| s.name.clone()).unwrap_or_default();
-        let keys: Vec<(CellRef, std::sync::Arc<Formula>)> =
-            wb.sheets.get(si).map(|s| s.cells.iter().filter_map(|(c, cell)| cell.formula.clone().map(|f| (c, f))).collect()).unwrap_or_default();
-        if keys.is_empty() {
-            continue;
-        }
-        let on_target = moves_arrays && host.eq_ignore_ascii_case(target);
-        let Some(sheet) = wb.sheet_mut(si) else { continue };
-        for (c, f) in keys {
-            let Some(expr) = f.expr() else { continue };
-            let new = gridcraft_formula::adjust::adjust(expr, &host, target, e);
-            let text = gridcraft_formula::print(&new);
-            let array = match f.array {
-                Some(a) if on_target => crate::cmd::sheet::map_range(a, e),
-                a => a,
-            };
-            if (text != f.text || array != f.array)
-                && let Some(cell) = sheet.cells.get_mut(c)
-            {
-                let mut nf = Formula::from_expr(new);
-                nf.array = array;
-                nf.dynamic = f.dynamic;
-                cell.formula = Some(std::sync::Arc::new(nf));
-            }
-        }
-    }
-    for n in wb.names.iter_mut() {
-        if let Ok(expr) = gridcraft_formula::parse_name(&n.formula) {
-            // Names are workbook-level: unqualified refs don't occur; qualified ones adjust.
-            let new = gridcraft_formula::adjust::adjust(expr, "\u{0}", target, e);
-            n.formula = gridcraft_formula::print(&new);
-        }
-    }
-    rewrite_cell_links(wb, |host, expr| gridcraft_formula::adjust::adjust(expr, host, target, e));
-    rewrite_python_refs(wb, &|host, expr| gridcraft_formula::adjust::adjust(expr, host, target, e))
+    wb.rewrite_refs(target, e).map_err(|error| EngineError::Other(error.to_string()))
 }
 
 /// Runs `f` over every reference a floating object holds (a chart's series values, categories,
@@ -603,28 +566,7 @@ pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &
 /// object on the sheet named `host` to its new form; text that does not parse is kept. A source
 /// block that no longer exists is dropped.
 pub(crate) fn rewrite_cell_links(wb: &mut gridcraft_model::Workbook, f: impl Fn(&str, gridcraft_formula::Expr) -> gridcraft_formula::Expr) {
-    for si in 0..wb.sheets.len() {
-        let Some(host) = wb.sheets.get(si).filter(|s| !s.charts.is_empty() || !s.controls.is_empty()).map(|s| s.name.clone()) else { continue };
-        let Some(sh) = wb.sheet_mut(si) else { continue };
-        let fix = |text: &str| -> String {
-            match gridcraft_formula::parse(text) {
-                Ok(expr) => gridcraft_formula::print(&f(&host, expr)),
-                Err(_) => text.to_string(),
-            }
-        };
-        for ch in sh.charts.iter_mut() {
-            ch.source = ch.source.as_deref().map(fix).filter(|s| !s.contains("#REF!"));
-            for se in ch.series.iter_mut() {
-                se.values = fix(&se.values);
-                se.categories = se.categories.as_deref().map(fix);
-                se.name = se.name.as_deref().map(fix);
-                se.bubble_sizes = se.bubble_sizes.as_deref().map(fix);
-            }
-        }
-        for c in sh.controls.iter_mut() {
-            c.link = c.link.as_deref().map(fix);
-        }
-    }
+    wb.rewrite_cell_links(f);
 }
 
 /// Rewrites the `xl("…")` literals in every Python cell with `f`, which maps a reference held on
@@ -641,50 +583,7 @@ pub(crate) fn rewrite_python_refs(
     wb: &mut gridcraft_model::Workbook,
     f: &impl Fn(&str, gridcraft_formula::Expr) -> gridcraft_formula::Expr,
 ) -> Result<()> {
-    for si in 0..wb.sheets.len() {
-        let Some(sh) = wb.sheets.get(si) else { continue };
-        let host = sh.name.clone();
-        let mut new_code: Vec<(CellRef, String, bool)> = Vec::new();
-        for (c, cell) in sh.cells.iter() {
-            let Some(py) = &cell.py else { continue };
-            let mut lost = false;
-            let changed = gridcraft_model::python::rewrite_xl(&py.code, |reference| {
-                let expr = gridcraft_formula::parse(reference).ok()?;
-                let before = gridcraft_formula::print(&expr);
-                let after = gridcraft_formula::print(&f(&host, expr));
-                lost |= (after.contains("#REF!") && !before.contains("#REF!")) || area_shape(&before) != area_shape(&after);
-                (after != before).then_some(after)
-            });
-            if let Some(code) = changed {
-                check_python_fits(&gridcraft_model::PyCode { code: code.clone(), object: py.object, ..Default::default() }, &host, c)?;
-                new_code.push((c, code, lost));
-            }
-        }
-        if new_code.is_empty() {
-            continue;
-        }
-        let Some(sh) = wb.sheet_mut(si) else { continue };
-        for (c, code, lost) in new_code {
-            if let Some(cell) = sh.cells.get_mut(c)
-                && let Some(py) = cell.py.as_mut()
-            {
-                let py = std::sync::Arc::make_mut(py);
-                py.code = code;
-                if lost {
-                    py.output = None;
-                    cell.value = Value::Error(gridcraft_core::CellError::Blocked);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The rows and columns a printed reference covers (`A1:B3`, `Sheet2!$A$1`, `C:E`), or `None`
-/// for any other form (a name, an error).
-fn area_shape(reference: &str) -> Option<(u32, u32)> {
-    let r = RangeRef::parse(reference.rsplit('!').next()?)?;
-    Some((r.height(), r.width()))
+    wb.rewrite_python_refs(f).map_err(|error| EngineError::Other(error.to_string()))
 }
 
 /// Refuses Python code an edit has made longer than one cell holds: the limit `python.set`

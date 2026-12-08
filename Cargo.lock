@@ -2113,6 +2113,7 @@ version = "0.16.0"
 dependencies = [
  "gridcraft-calc",
  "gridcraft-chart",
+ "gridcraft-collab-adapter",
  "gridcraft-core",
  "gridcraft-formula",
  "gridcraft-functions",
