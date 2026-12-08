@@ -283,3 +283,28 @@ session contracts in `craft-libs` and per-user history; (c) convergence tests wi
 structural edits.
 
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 46. Queue (a) verified closed on the truth head (2026-12-08, 19:25Z)
+
+Queue (a) — the engine half on upstream's rewritten command files — was already carried by the
+content merge `83a95393` (§44); this pass verified it on the current head instead of redoing it.
+
+- `git diff --name-only origin/main HEAD` lists only the branch's own files (`collab-adapter/*`,
+  `model/src/shift.rs`, `engine/src/cmd/sheet.rs`, `cmd/edit/paste_special.rs`, the parity test,
+  docs, `Cargo.lock`, `xtask/src/layers.rs`) plus `.github`, which is held at the branch base.
+  `git diff --name-only 640fbf22..HEAD -- .github` is empty, so the branch still pushes without
+  the `workflow` scope.
+- The engine path is on the model rule: `home.insertRows`/`insertColumns` call
+  `Sheet::insert_lines`, delete calls `Sheet::shift_features`, cut-move and paste-special call
+  `Workbook::rewrite_refs_many`; no copy of the rule remains in engine. `cmd/edit.rs` equals main.
+- The four `collab_parity` cases were green on `5743f1ec` (CI run 48133022791, success); the head
+  `c8e5824d` is that gate plus this docs section only (`git diff 5743f1ec..c8e5824d` = STATUS.md).
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`. Fork gate PR `#11` (`gate/increment7`) at `5743f1ec`:
+  MERGEABLE/CLEAN, 0 unresolved. Stale gate PR `#10` is closed as superseded by `#11`.
+- Truth branch `fork:collab/integration` = this head.
+
+Queue: (a) closed; (b) session contracts in `craft-libs` when the revision merges, then per-user
+history; (c) convergence tests with tables and structural edits (next local increment).
+
+`agents` still refuses the key, so the fork CI remains the gate.
