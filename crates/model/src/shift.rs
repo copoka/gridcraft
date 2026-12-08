@@ -407,7 +407,7 @@ impl Workbook {
         self.rewrite_references(&|host, expr| adjust_all(host.name, expr));
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself).
-        if edits.iter().any(|edit| moves_arrays(edit))
+        if edits.iter().any(moves_arrays)
             && let Some(index) = self.sheet_index(target)
             && let Some(sheet) = self.sheet_mut(index)
         {
