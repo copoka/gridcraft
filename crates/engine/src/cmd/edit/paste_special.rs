@@ -676,11 +676,11 @@ pub(crate) fn place_moved_rules(
     Ok(())
 }
 
-/// Applies a reference adjustment to every reference the workbook holds
-/// ([`Workbook::rewrite_references`]) and its Python cells, and moves the legacy array ranges
-/// on `target`.
+/// Applies a reference adjustment to every reference the workbook holds — through the model rule
+/// ([`Workbook::rewrite_refs`]), which covers formulas, names, rules, charts, sparklines, PivotTable
+/// sources and Python cells — and moves the legacy array ranges on `target`.
 ///
-/// [`Workbook::rewrite_references`]: gridcraft_model::Workbook::rewrite_references
+/// [`Workbook::rewrite_refs`]: gridcraft_model::Workbook::rewrite_refs
 pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &str, e: &gridcraft_formula::adjust::Edit) -> Result<()> {
     rewrite_all_formulas_many(wb, target, std::slice::from_ref(e))
 }

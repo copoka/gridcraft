@@ -392,8 +392,8 @@ impl Workbook {
         // names, conditional formats and validations, chart series and sources, sparklines,
         // PivotTable sources and control links) is [`Workbook::rewrite_references`]; the structural
         // rule adds the legacy array ranges and the Python literals that walker leaves out.
-        let adjust = |host: &str, expr: Expr| adjust::adjust(expr, host, target, edit);
-        self.rewrite_references(&|host, expr| adjust(host.name, expr));
+        let adjust_ref = |host: &str, expr: Expr| adjust::adjust(expr, host, target, edit);
+        self.rewrite_references(&|host, expr| adjust_ref(host.name, expr));
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself).
         let moves_arrays = matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. });
@@ -415,7 +415,7 @@ impl Workbook {
                 }
             }
         }
-        self.rewrite_python_refs(&|host, expr| adjust(host, expr))
+        self.rewrite_python_refs(&|host, expr| adjust_ref(host, expr))
     }
 
     /// Rewrites every reference a floating object holds: a chart's series values, categories,

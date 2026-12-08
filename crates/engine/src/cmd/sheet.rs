@@ -215,7 +215,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             }
             // Last area first, so the earlier ones keep their positions.
             for &(at, count) in &areas {
-                shift_sheet_features(sh, axis, at, count, false);
+                sh.shift_features(axis, at, count, false);
             }
         }
         let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
