@@ -255,3 +255,31 @@ upstream's rewritten command files (patch
 `craft-libs` and per-user history.
 
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 45. Increment 7: line format and table headers in the model (2026-12-08, 19:15Z)
+
+`Sheet::insert_lines` now carries the two behaviours that were engine-side and outside the parity
+cases. It calls `Sheet::shift_features`, gives each new line the format of the line before it (size
+and style, with `hidden`/`outline`/`collapsed` reset), and writes the new column's name into the
+header cell when a column is inserted inside a table. `Sheet::shift_features` stays the shared move
+rule: a column move reuses its insert and delete halves and inherits or names nothing. The engine's
+local `inherit_line_format` is gone; the engine Insert Rows/Columns commands and the adapter's
+`Op::InsertLines` both call the wrapper.
+
+The four `collab_parity` cases now insert after a sized row/column and carry a table on the column
+cases; adapter conformance cases assert the header cell (`Column4`) and the inherited line format
+with grouping reset. `docs/collab/adapters.md` records the rule.
+
+- Truth branch `fork:collab/integration` = `5743f1ec` (this docs section on top of the gated head).
+- Gate: fork PR `copoka/gridcraft#11` (`gate/increment7`), `cargo xtask ci` run 48133022791 on
+  `5743f1ec` — gate 34m04s, Nix 48133021486, SonarCloud 48133021667, Packaging lint 48133021515
+  and House rules 48133021607 all green; PR `MERGEABLE`/`CLEAN`, 0 unresolved.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff 640fbf22..5743f1ec -- .github` is empty, so the branch pushes without `workflow` scope.
+
+Queue: (a) the main-side merge of the engine half onto upstream's rewritten command files; (b)
+session contracts in `craft-libs` and per-user history; (c) convergence tests with tables and
+structural edits.
+
+`agents` still refuses the key, so the fork CI remains the gate.
