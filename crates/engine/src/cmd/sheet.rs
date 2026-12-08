@@ -77,7 +77,6 @@ fn lines(s: &Session, p: &Json, axis: Axis) -> Result<(u32, u32)> {
     Ok((a, count))
 }
 
-
 /// Rewrites every reference the workbook holds for a structural edit on `target`: formulas, legacy
 /// array ranges, defined names, chart series and links, and the `xl("…")` literals — by the model
 /// rule, so a replicated change set and this command move references the same way — then the
