@@ -685,8 +685,15 @@ fn chart(id: u32, cell: &str, mode: AnchorMode, width: f32, height: f32) -> Char
 }
 
 fn table() -> Table {
-    let column =
-        |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let column = |name: &str| TableColumn {
+        name: name.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     Table {
         id: 1,
         name: "Table1".into(),
@@ -703,6 +710,7 @@ fn table() -> Table {
         filter: vec![],
         table_type: None,
         connection_id: None,
+        query_table: None,
     }
 }
 
@@ -847,6 +855,8 @@ fn a_sheet_with_kept_controls_refuses_a_line_edit() {
                 content_type: "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
                 data: Vec::new().into(),
                 rels: vec![],
+                dxfs: vec![],
+                num_fmts: vec![],
             }),
             ..Default::default()
         }));
