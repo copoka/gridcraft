@@ -387,3 +387,16 @@ Tests: a serialised image is applied on a replica whose VML sits at different ro
 - `#5230` unchanged at `c78da13f`: MERGEABLE, 0 unresolved, clean against `origin/main` `eef35f26`; `git diff --name-only 640fbf22..18d4a19a -- .github` is empty.
 
 Queue: (a) re-run the increment-10 gate when the fork's Actions returns; (b) carry the kept drawing parts so a structural undo can recreate them and the refusal lifts; (c) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
+
+## 50. Increment 11: the kept drawing parts travel in a document image (2026-12-09)
+
+`DocumentImage` now carries the kept drawing *parts*, so a structural undo of a line edit recreates them and the `Unsupported` refusal is lifted.
+
+- `SheetKeptDrawings` keeps `drawings` (anchors) and adds `parts: KeptDrawingParts` from `gridcraft_xlsx::snapshot_kept_parts`: the kept VML bytes and their relationships, the kept `<controls>`/`<oleObjects>` elements, and the parts and sheet relationships they reach (a kept PivotTable's `dxfs`/`numFmts` ride along, so a drawing sheet that also keeps one survives the round trip). Plain data, `serde` with empty fields skipped.
+- `Op::RestoreStructure` still calls `keep_local_provenance` for the receiver's non-drawing parts, then `gridcraft_xlsx::restore_kept_parts` installs the image's drawing over them. The image's bytes already sit at the recorded anchors, so a replica that joined from the change sets and never held a copy gains the drawing on undo. `restore_kept_anchors` stays for an image without drawing bytes.
+- `Replica::inverse` no longer refuses a structural undo of a line edit on a sheet with kept form controls or embedded objects; the `line_sheets` bookkeeping in `Step::Structure` went with the refusal. `same_image` still compares the workbook and the key order only.
+- Tests: the increment-9 two-replica line edit now undoes on both with the moved anchors back at their pre-edit rows; a new conformance case starts a peer without the kept drawing, applies the line edit and then the serialised undo set, and asserts the peer gains the VML at the undo's anchor.
+
+Gate: not run. The `agents` build host answers `Permission denied` (no `~/.ssh/id_craft_build`) and there is no local toolchain, and the fork still returns `Actions has been disabled for this repository`, so the head is **ungated**; `cargo xtask ci` and the fork PR checks must run before this is called green. `.github` is untouched; `git diff --name-only 18d4a19a..HEAD -- .github` is empty. `#5230` stays at `c78da13f` and is not touched.
+
+Queue: (a) run the increment-10/11 gate when the fork's Actions or the build host returns; (b) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
