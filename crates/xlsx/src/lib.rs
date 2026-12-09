@@ -50,7 +50,10 @@ use gridcraft_model::Workbook;
 
 pub use crypto::{DecryptError, check_encryption, decrypt};
 pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_csv, write_csv_limited, write_csv_with_min_columns, write_tsv};
-pub use kept_anchors::{KeptAnchorError, KeptDrawings, restore_kept_drawings, shift_kept_drawings, snapshot_kept_drawings};
+pub use kept_anchors::{
+    KeptAnchorError, KeptDrawingElement, KeptDrawingPart, KeptDrawingParts, KeptDrawingRel, KeptDrawings, restore_kept_drawings, restore_kept_parts,
+    shift_kept_drawings, snapshot_kept_drawings, snapshot_kept_parts,
+};
 pub use ods::read_ods;
 pub use package::MAX_PART;
 pub use passthrough::rebase_links;

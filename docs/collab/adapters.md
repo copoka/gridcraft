@@ -107,13 +107,12 @@ the command path onto the model rule is the next follow-up against upstream's ne
 | PivotTables | the report anchor and the area it last wrote follow the lines; a range source grows or shrinks, a table or defined-name source keeps its text. A PivotChart's `Sheet!PivotTable` link follows a sheet rename. |
 | tables | whole-column insert inside a table adds a column whose name no other column shares, and whole-column delete removes the matching columns. |
 | Python `xl("…")` | literals are rewritten through `gridcraft_model::python::rewrite_xl`; a deleted or resized reference makes the cached result stale, so the cell becomes new code (`#BLOCKED!`) and its spill goes. |
-| `Sheet::preserved`, `file_id`, `uid` | never on the wire and never in a `DocumentImage`; a receiver of `Op::RestoreStructure` keeps its own per `SheetKey`. A commit still carries them, because the bytes go through the app's `write_xlsx`. |
+| `Sheet::preserved`, `file_id`, `uid` | `file_id`, `uid` and the non-drawing `preserved` parts never cross the wire; a receiver of `Op::RestoreStructure` keeps its own per `SheetKey`. The drawing parts travel in `DocumentImage::kept` (increments 10–11). A commit still carries the whole `preserved`, because the bytes go through the app's `write_xlsx`. |
 
-Two refusals keep a set honest, and neither leaves the document moved:
+Refusals keep a set honest, and none leaves the document moved:
 
 - `ApplyError::Unsupported` — a Python rewrite whose new code would not fit one cell (the whole
-  set is refused), and a structural undo of a line edit on a sheet that keeps raw drawing anchors
-  (see increment 9; the edit itself goes through, only the image cannot invert it).
+  set is refused). A malformed kept drawing anchor is refused the same way on a line edit.
 - `ApplyError::Stale` — an `Op::RestoreStructure` image whose recorded `version` is at or after the
   set that carries it. An image can only be a state the document has already been through, so a
   peer cannot teleport the session into an arbitrary workbook.
@@ -219,14 +218,13 @@ one is re-fitted to the lines it lands on, and a line deleted under an edge coll
 onto its replacement. A malformed anchor refuses the set (`ApplyError::Unsupported`) rather than
 leaving the drawing at stale coordinates.
 
-The kept parts are not in a `DocumentImage`, so a structural undo of such a line edit is refused
-(`ApplyError::Unsupported`) instead of restoring the grid without moving the drawing back. The
-forward edit, its delivery to peers and their own kept anchors all move together; only inverting it
-is out of reach until a kept drawing travels in the image.
+At increment 9 the kept parts were not in a `DocumentImage`, so a structural undo of such a line
+edit was refused (`ApplyError::Unsupported`) instead of restoring the grid without moving the
+drawing back. Increment 11 lifts that refusal by carrying the drawing parts in the image.
 
 Scale in increment 9: a kept VML drawing with move-and-size, move-only and absolute shapes and a
 kept control anchor, delivered to a peer, with every anchor asserted on both replicas; the
-structural undo is refused and the version does not move.
+structural undo was refused and the version did not move (increment 11 makes it go through).
 
 ## Increment 10 in this branch: kept anchors travel in a document image
 
@@ -239,18 +237,38 @@ part the receiver does not hold is skipped rather than created. The file-format 
 (`snapshot` / `shift` / `restore`) is the one the engine's Insert/Delete Rows/Columns commands and
 the adapter both call, so the command path and the replicated path move one drawing.
 
-The kept parts themselves stay local provenance. An image records where they sit, not their bytes,
-and the structural undo set is broadcast to peers that may have joined from a `Commit` without
-them; restoring one side could then leave a peer showing the drawing at the other side's
-coordinates. A structural undo of a line edit on a sheet whose kept drawing moved is therefore
-still refused (`ApplyError::Unsupported`) until the kept parts travel too. `keep_local_provenance`
-still keeps the receiver's `preserved` parts, and `same_image` keeps comparing the workbook and the
-key order only: the anchors derive from line sizes a later cell set can change without moving a
-drawing.
+At increment 10 the kept parts themselves stayed local provenance: an image recorded where they sit,
+not their bytes, so a structural undo was still refused (`ApplyError::Unsupported`) until the parts
+travelled too (increment 11). `same_image` compares the workbook and the key order only: the anchors
+derive from line sizes a later cell set can change without moving a drawing.
 
 Scale in increment 10: an image carrying a moved kept anchor is serialised, sent and applied on a
-receiver whose own VML sits at different rows; the receiver's kept part moves to the image's
-anchor, and the increment-9 test still sees the structural undo refused with the version unchanged.
+receiver whose own VML sits at different rows; the receiver's kept part moves to the image's anchor.
+
+## Increment 11 in this branch: the kept drawing parts travel in a document image
+
+`DocumentImage` now carries the kept drawing *parts* themselves, not only their anchors.
+`SheetKeptDrawings` keeps its `drawings` (the anchors) and adds `parts: KeptDrawingParts` from
+`gridcraft_xlsx::snapshot_kept_parts`:
+
+- the sheet's kept VML drawing (bytes and its own relationships);
+- the kept `<controls>`/`<oleObjects>` elements, in file order;
+- the parts the VML and those elements reach (preview images, OLE binaries) and the sheet
+  relationships the elements name — with a kept PivotTable's `dxfs`/`numFmts` preserved, so a
+  drawing sheet that also keeps one is not corrupted on the round trip.
+
+In `Op::RestoreStructure`, `keep_local_provenance` still keeps the receiver's non-drawing parts, and
+`gridcraft_xlsx::restore_kept_parts` installs the image's drawing parts over them: the image's bytes
+already sit at the recorded anchors, so a structural undo recreates the drawing even on a replica
+that joined from the change sets and never held a copy. `restore_kept_anchors` stays for an image
+without drawing bytes and moves the receiver's own parts instead. With the parts now on the wire,
+`Replica::inverse` no longer refuses a structural undo of a line edit on a sheet with kept form
+controls or embedded objects; the `line_sheets` bookkeeping in the step went with the refusal.
+
+Scale in increment 11: a line edit and its undo on a replica that began without the kept drawing —
+the peer gains the VML at the undo's pre-edit anchor after the undo set is serialised and applied;
+the increment-9 two-replica line edit now undoes on both, with the moved anchors back at their
+pre-edit rows.
 
 ## Contract surfaces this adapter must meet
 
@@ -283,6 +301,3 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
 
 1. Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).
 2. Per-user history moves into the session; the room's version assignment and replay dedupe join it.
-3. Carry the kept drawing *parts* (not only their anchors, which increment 10 now records) in a
-   document image, so a structural undo of a line edit on such a sheet can recreate them and the
-   refusal can be lifted.

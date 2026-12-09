@@ -14,17 +14,16 @@
 //! the raw anchors of kept form controls and embedded objects through the same model rule the
 //! app's commands use, so the collaborative path and the command path produce one document. What
 //! cannot be carried faithfully is refused: a Python rewrite that would not fit a cell raises
-//! [`ApplyError::Unsupported`], and so does a structural undo of a line edit on a sheet with kept
-//! drawing anchors: a [`DocumentImage`] carries their anchors, but the kept parts themselves stay
-//! local provenance and a peer that joined from a commit may not hold them. A structural image
-//! recorded at or after the set that carries it raises [`ApplyError::Stale`].
+//! [`ApplyError::Unsupported`]. A structural image recorded at or after the set that carries it
+//! raises [`ApplyError::Stale`].
 //!
 //! A structural set is undoable through a document image: the engine cannot invert a deleted row
 //! cell by cell, so a structural step records the workbook before and after it and restores the
 //! image only while the document still holds exactly the state that step produced. An image also
-//! carries each sheet's kept drawing anchors, so a receiver moves its own kept parts to the
-//! recorded positions. Kept file content and a sheet's file id never cross the wire; the receiver
-//! keeps its own by [`SheetKey`].
+//! carries each sheet's kept drawing *parts* (the VML drawing and the kept `<controls>`/`<oleObjects>`
+//! together with the parts and relationships they reach), so a structural undo recreates a drawing a
+//! replica never held, not merely moves one it did. Kept file content and a sheet's file id never
+//! cross the wire; the receiver keeps its own by [`SheetKey`].
 //! Presence never enters the document, and a viewer is refused by [`Room::submit`] even when it
 //! bypasses the local gate in [`Replica::author`]. The transport stays behind the `craft-libs`
 //! session contract; until those contracts land this is a preliminary surface, not a pin (see
@@ -46,7 +45,7 @@ use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust;
 use gridcraft_model::{Cell, CellPicture, Formula, Sheet, Visibility, Workbook};
-use gridcraft_xlsx::KeptDrawings;
+use gridcraft_xlsx::{KeptDrawingParts, KeptDrawings};
 use serde::{Deserialize, Serialize};
 
 /// The largest merged area this increment will clear. Excel allows bigger areas, but clearing
@@ -313,19 +312,24 @@ pub struct DocumentImage {
     /// image cannot be the inverse of a document it has not happened to yet.
     #[serde(default)]
     pub version: u64,
-    /// The raw anchors of each sheet's kept form controls and embedded objects at image time,
-    /// keyed by [`SheetKey`]. The kept parts themselves stay local provenance; carrying the
-    /// anchors lets a receiver that already holds those parts move them to the image's positions.
+    /// Each sheet's kept form controls and embedded objects at image time, keyed by [`SheetKey`]:
+    /// their raw anchors and the drawing parts themselves. Carrying the parts lets a structural
+    /// undo recreate a drawing a replica never held; carrying the anchors lets a receiver that
+    /// already holds the parts move them to the image's positions.
     #[serde(default)]
     pub kept: Vec<SheetKeptDrawings>,
 }
 
-/// One sheet's kept drawing anchors inside a [`DocumentImage`].
+/// One sheet's kept drawing content inside a [`DocumentImage`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetKeptDrawings {
     pub key: SheetKey,
     #[serde(default)]
     pub drawings: KeptDrawings,
+    /// The kept drawing parts (VML, `<controls>`/`<oleObjects>`, and the parts they reach), so a
+    /// replica can recreate them at the recorded positions even if it held no copy.
+    #[serde(default)]
+    pub parts: KeptDrawingParts,
 }
 
 /// One operation in a change set.
@@ -553,9 +557,9 @@ impl Document {
 
     /// The document as it stands, for a structural history step.
     ///
-    /// The image carries the raw anchors of each sheet's kept drawing alongside the workbook, so a
-    /// receiver can move its own kept parts to the recorded positions. A sheet whose anchors cannot
-    /// be read carries none: the line edit that takes this image refuses the same malformed anchor
+    /// The image carries each sheet's kept drawing parts and their raw anchors alongside the
+    /// workbook, so a structural undo can recreate or move them. A sheet whose anchors cannot be
+    /// read carries none: the line edit that takes this image refuses the same malformed anchor
     /// before it can be recorded.
     pub fn image(&self) -> DocumentImage {
         let kept = self
@@ -563,10 +567,12 @@ impl Document {
             .iter()
             .zip(&self.wb.sheets)
             .filter_map(|(key, sheet)| {
-                gridcraft_xlsx::snapshot_kept_drawings(sheet)
-                    .ok()
-                    .filter(|drawings| !drawings.is_empty())
-                    .map(|drawings| SheetKeptDrawings { key: *key, drawings })
+                let drawings = gridcraft_xlsx::snapshot_kept_drawings(sheet).ok()?;
+                let parts = gridcraft_xlsx::snapshot_kept_parts(sheet);
+                if drawings.is_empty() && parts.is_empty() {
+                    return None;
+                }
+                Some(SheetKeptDrawings { key: *key, drawings, parts })
             })
             .collect();
         DocumentImage { workbook: self.wb.clone(), keys: self.keys.clone(), version: self.version, kept }
@@ -663,8 +669,10 @@ impl Document {
                     // receiver keeps its own per key, so applying a peer's structural step never
                     // drops unmodelled parts it holds.
                     keep_local_provenance(&mut restored, &image.keys, &wb, &keys);
-                    // The kept parts stay the receiver's, but the positions travel in the image:
-                    // move them to the recorded anchors so a restored side shows one drawing.
+                    // The image carries the kept drawing parts themselves, so an undo recreates a
+                    // drawing this replica never held. Install them first (they already sit at the
+                    // recorded anchors), then move any leftover local parts to the same positions.
+                    restore_kept_parts(&mut restored, &image.keys, &image.kept);
                     restore_kept_anchors(&mut restored, &image.keys, &image.kept)?;
                     wb = restored;
                     keys = image.keys.clone();
@@ -696,7 +704,7 @@ pub struct Replica {
 #[derive(Clone, Debug)]
 enum Step {
     Cells(Vec<CellState>),
-    Structure { before: Box<DocumentImage>, after: Box<DocumentImage>, line_sheets: Vec<SheetKey> },
+    Structure { before: Box<DocumentImage>, after: Box<DocumentImage> },
 }
 
 impl Step {
@@ -828,14 +836,7 @@ impl Replica {
             // and references in other sheets have already been rewritten.
             let before = before.unwrap_or_else(|| self.doc.image());
             let after = self.doc.image();
-            let line_sheets = ops
-                .iter()
-                .filter_map(|op| match op {
-                    Op::InsertLines { sheet, .. } | Op::DeleteLines { sheet, .. } => Some(*sheet),
-                    _ => None,
-                })
-                .collect();
-            self.undo.push(Step::Structure { before: Box::new(before), after: Box::new(after), line_sheets });
+            self.undo.push(Step::Structure { before: Box::new(before), after: Box::new(after) });
         } else if undoable {
             let states = snapshots
                 .into_iter()
@@ -972,16 +973,6 @@ impl Replica {
         }
     }
 
-    /// Whether a line edit touched a sheet that keeps raw drawing anchors: a structural undo of
-    /// that step would leave the kept drawing at the other side's coordinates.
-    fn kept_drawing_moved(&self, sheet: SheetKey) -> bool {
-        self.doc
-            .index(sheet)
-            .and_then(|index| self.doc.wb.sheet(index))
-            .and_then(|sheet| sheet.preserved.as_ref())
-            .is_some_and(|kept| kept.has_anchored_drawings())
-    }
-
     /// The operations that take the document from one side of `step` to the other: `undo` targets
     /// the recorded `before` state, redo the `after` one.
     fn inverse(&self, step: &Step, undo: bool) -> Result<Vec<Op>, EditError> {
@@ -1003,19 +994,11 @@ impl Replica {
                 }
                 Ok(ops)
             }
-            Step::Structure { before, after, line_sheets } => {
-                // A line edit moved the raw anchors in the sheet's kept drawing. An image now
-                // carries those anchors, but not the kept parts themselves (they stay local
-                // provenance), and the undo set is broadcast to peers that may have joined from a
-                // commit without them. Until the kept parts travel too, restoring one side cannot
-                // promise every receiver shows the drawing at the recorded coordinates, so only
-                // the structural undo of such a line edit is refused.
-                if line_sheets.iter().any(|sheet| self.kept_drawing_moved(*sheet)) {
-                    return Err(EditError::Apply(ApplyError::Unsupported(
-                        "a structural undo cannot move the sheet's kept form controls and embedded objects back: the image carries their anchors but not the kept parts themselves"
-                            .to_string(),
-                    )));
-                }
+            Step::Structure { before, after } => {
+                // The image now carries each sheet's kept drawing parts themselves, so a line edit
+                // on a sheet with kept form controls or embedded objects undoes like any other
+                // structural edit: restoring the `before` image recreates the drawing at its
+                // pre-edit anchors on every receiver, including one that joined without a copy.
                 let (expected, target) = if undo { (after, before) } else { (before, after) };
                 if !same_image(&self.doc.image(), expected) {
                     return Err(EditError::StructureChanged);
@@ -1395,16 +1378,18 @@ fn move_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey, to: u3
 /// Whether two structural images depict the same document. The recorded [`DocumentImage::version`]
 /// is lineage metadata, not content: a step's `after` image still describes the document after
 /// later cell sets moved the version on, so undo compares the workbook and the key order only. The
-/// kept anchors are derived from the sheet's line sizes, which a later cell set can change without
-/// moving a drawing; a line-edited sheet is refused before this comparison anyway.
+/// kept drawing parts are skipped in the workbook's JSON and carried in [`DocumentImage::kept`];
+/// its anchors are derived from the sheet's line sizes, which a later cell set can change without
+/// moving a drawing, so they are not part of the comparison.
 fn same_image(current: &DocumentImage, recorded: &DocumentImage) -> bool {
     current.workbook == recorded.workbook && current.keys == recorded.keys
 }
 
 /// Copies the receiver's local read of the file — the runtime sheet identity, the `sheetId` and
-/// the unmodelled parts kept for saving — into a structural image that cannot carry them (the
-/// image is JSON and those fields are skipped). Matched by [`SheetKey`], so a sheet the image does
-/// not have is simply not restored, and a sheet it has keeps the parts this replica read.
+/// the unmodelled parts kept for saving — into a structural image that does not carry those fields
+/// (the image's workbook is JSON and they are skipped). Matched by [`SheetKey`], so a sheet the
+/// image does not have is simply not restored, and a sheet it has keeps the parts this replica read
+/// except where the image carried its kept drawing ([`restore_kept_parts`] replaces those).
 fn keep_local_provenance(restored: &mut Workbook, restored_keys: &[SheetKey], local: &Workbook, local_keys: &[SheetKey]) {
     for (index, key) in restored_keys.iter().enumerate() {
         let Some(local_sheet) = local_keys.iter().position(|known| known == key).and_then(|local_index| local.sheets.get(local_index)) else {
@@ -1418,12 +1403,30 @@ fn keep_local_provenance(restored: &mut Workbook, restored_keys: &[SheetKey], lo
     }
 }
 
-/// Moves each sheet's kept drawing anchors to the positions the image recorded. The kept parts
-/// are not in the image and stay the receiver's ([`keep_local_provenance`]); a part the receiver
-/// does not hold is skipped rather than created. A malformed local drawing refuses the image with
+/// Installs each sheet's kept drawing parts the image carried, replacing the drawing content this
+/// replica read ([`keep_local_provenance`] put it there). A replica that held no copy gains the
+/// drawing; a sheet's other unmodelled parts (pivots, printer settings) stay untouched. The image's
+/// bytes already sit at the recorded anchors.
+fn restore_kept_parts(restored: &mut Workbook, keys: &[SheetKey], kept: &[SheetKeptDrawings]) {
+    for sheet_kept in kept {
+        let Some(index) = keys.iter().position(|known| *known == sheet_kept.key) else { continue };
+        let Some(shared) = restored.sheets.get_mut(index) else { continue };
+        let sheet = Arc::make_mut(shared);
+        gridcraft_xlsx::restore_kept_parts(sheet, &sheet_kept.parts);
+    }
+}
+
+/// Moves any kept drawing anchors that stayed local to the positions the image recorded. A replica
+/// that already installed the image's parts needs nothing here (they sit at those anchors); an
+/// image without drawing bytes still moves the parts this replica holds. A part the receiver does
+/// not hold is skipped rather than created. A malformed local drawing refuses the image with
 /// [`ApplyError::Unsupported`], as a line edit refuses the same malformed anchor.
 fn restore_kept_anchors(restored: &mut Workbook, keys: &[SheetKey], kept: &[SheetKeptDrawings]) -> Result<(), ApplyError> {
     for sheet_kept in kept {
+        // An image that carried the drawing bytes already installed them at the recorded anchors.
+        if !sheet_kept.parts.is_empty() {
+            continue;
+        }
         let Some(index) = keys.iter().position(|known| *known == sheet_kept.key) else { continue };
         let Some(shared) = restored.sheets.get_mut(index) else { continue };
         let sheet = Arc::make_mut(shared);
@@ -1480,12 +1483,13 @@ mod tests {
         }
 
         let image = Document::new(workbook).image();
-        assert_eq!(image.kept.len(), 1, "the sheet's kept anchors travel in the image");
+        assert_eq!(image.kept.len(), 1, "the sheet's kept drawing travels in the image");
         assert_eq!(image.kept[0].key, SheetKey(0));
         assert!(!image.kept[0].drawings.is_empty());
+        assert!(image.kept[0].parts.vml.is_some(), "the drawing's own bytes travel too");
 
         let json = serde_json::to_string(&image).expect("an image serialises");
         let back: DocumentImage = serde_json::from_str(&json).expect("and parses back");
-        assert_eq!(back.kept, image.kept, "the anchors survive JSON");
+        assert_eq!(back.kept, image.kept, "the anchors and the drawing bytes survive JSON");
     }
 }

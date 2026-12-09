@@ -927,12 +927,19 @@ fn a_line_edit_moves_the_kept_vml_and_control_anchors() {
         assert!(controls.contains("<xdr:row>10</xdr:row>"));
     }
 
-    let refused = ann.undo();
-    assert!(
-        matches!(refused, Err(EditError::Apply(ApplyError::Unsupported(_)))),
-        "an image does not carry the kept drawing, so its structural undo is refused"
-    );
-    assert_eq!(ann.version(), 1, "the refused undo did not move the document");
+    let undo = ann.undo().expect("the image carries the kept parts, so the structural undo goes through");
+    bob.apply_remote(&undo).expect("the peer applies the undo and puts its drawing back");
+
+    for replica in [&ann, &bob] {
+        let sheet = replica.workbook().sheet(0).expect("a sheet");
+        let kept = sheet.preserved.as_ref().expect("the kept drawing stays");
+        let text = std::str::from_utf8(&kept.vml.as_ref().expect("a VML drawing").data).expect("UTF-8");
+        assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor>"), "move-and-size is back to its pre-edit top row");
+        assert!(!text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 9, 0</x:Anchor>"), "not at the anchor the insert moved it to");
+        let controls = &kept.elements[0].xml;
+        assert!(controls.contains("<xdr:row>7</xdr:row>"), "the kept control is back at its pre-edit row");
+    }
+    assert_eq!(ann.version(), 2, "the undo moved the document back");
 }
 
 /// A workbook whose one sheet keeps a sized checkbox at the VML anchor `anchor`, the shape the
@@ -968,8 +975,10 @@ fn kept_vml_workbook(anchor: &str) -> Workbook {
 fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
     // The image was recorded while the shape spanned rows 4..8.
     let source = kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0");
-    let drawings = gridcraft_xlsx::snapshot_kept_drawings(source.sheet(0).expect("a sheet")).expect("the kept anchors read");
-    let image = DocumentImage { workbook: source, keys: vec![key(0)], version: 0, kept: vec![SheetKeptDrawings { key: key(0), drawings }] };
+    let sheet = source.sheet(0).expect("a sheet");
+    let drawings = gridcraft_xlsx::snapshot_kept_drawings(sheet).expect("the kept anchors read");
+    let parts = gridcraft_xlsx::snapshot_kept_parts(sheet);
+    let image = DocumentImage { workbook: source, keys: vec![key(0)], version: 0, kept: vec![SheetKeptDrawings { key: key(0), drawings, parts }] };
     let set = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Undo, ops: vec![Op::RestoreStructure { image: Box::new(image) }] };
     // The anchors travel through the wire form, not only the in-memory image.
     let wire = serde_json::to_string(&set).expect("an image serialises");
@@ -984,6 +993,30 @@ fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
     let text = std::str::from_utf8(&kept.vml.as_ref().expect("a VML drawing").data).expect("UTF-8");
     assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor>"), "the receiver's kept part moves to the image's anchor");
     assert!(!text.contains("3, 0, 9, 0"), "and not the receiver's own stale anchor");
+}
+
+#[test]
+fn a_structural_undo_recreates_a_kept_drawing_the_peer_never_held() {
+    // ann holds a sized checkbox whose VML sits at rows 4..8; bob reached the same cells without
+    // ever reading the sheet's kept drawing (a replica built from the change sets, not a commit).
+    let mut ann = Replica::new("ann", Role::Editor, kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0"));
+    let mut bob = Replica::new("bob", Role::Editor, Workbook::new());
+    let insert = ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
+    bob.apply_remote(&insert).expect("the peer applies the line edit");
+    assert!(bob.workbook().sheet(0).and_then(|sheet| sheet.preserved.as_ref()).is_none(), "the peer began without the kept drawing");
+
+    let undo = ann.undo().expect("the image carries the kept parts, so the structural undo goes through");
+    // The keep drawing bytes travel through the wire form, not only the in-memory image.
+    let wire = serde_json::to_string(&undo).expect("the undo set with its parts serialises");
+    let undo: ChangeSet = serde_json::from_str(&wire).expect("and parses back");
+    bob.apply_remote(&undo).expect("the peer recreates the drawing from the image");
+
+    let sheet = bob.workbook().sheet(0).expect("a sheet");
+    let kept = sheet.preserved.as_ref().expect("the undo recreated the kept drawing");
+    let text = std::str::from_utf8(&kept.vml.as_ref().expect("a VML drawing").data).expect("UTF-8");
+    assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor>"), "the recreated drawing sits at the pre-edit anchor");
+    assert_eq!(ann.version(), 2, "the author's undo moved the document back");
+    assert_eq!(bob.version(), 2, "and the peer followed");
 }
 
 #[test]

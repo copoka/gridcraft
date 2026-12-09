@@ -10,9 +10,10 @@
 //! keeps its size, a move-and-size one is re-fitted, and a line deleted out from under an edge
 //! collapses that edge onto the nearest surviving line.
 //!
-//! The kept parts are not in a document image, so a structural undo cannot move them back. The
-//! collaboration adapter refuses such an undo rather than leaving the drawing at stale coordinates
-//! (see `docs/collab/adapters.md`).
+//! [`snapshot_kept_parts`] reads the kept drawing parts themselves as plain data so a document
+//! image can carry them: a structural undo then recreates the drawing on a replica that held no
+//! copy of it, rather than leaving it at stale coordinates (see [`restore_kept_parts`] and
+//! `docs/collab/adapters.md`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_formula::adjust::Axis;
 use gridcraft_model::shift::{object_anchor_corner, shift_object_anchor};
-use gridcraft_model::{Anchor, AnchorMode, Sheet};
+use gridcraft_model::{Anchor, AnchorMode, PreservedPart, PreservedRel, PreservedXml, Sheet, Style};
 use serde::{Deserialize, Serialize};
 
 use crate::passthrough::shape_spans;
@@ -44,6 +45,98 @@ impl KeptDrawings {
     /// Whether the sheet keeps no anchored drawing at all.
     pub fn is_empty(&self) -> bool {
         self.shapes.is_empty() && self.elements.is_empty()
+    }
+}
+
+/// The kept drawing *parts* of one sheet as raw data: the VML drawing and the kept
+/// `<controls>`/`<oleObjects>` elements, together with the parts and relationships their bytes
+/// name. Plain data, so a document image carries the drawing itself and a replica that held no
+/// copy of it can recreate one on a structural undo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptDrawingParts {
+    /// The sheet's legacy VML drawing (its bytes plus its own relationships), if it keeps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vml: Option<KeptDrawingPart>,
+    /// The kept `<controls>`/`<oleObjects>` elements, in file order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<KeptDrawingElement>,
+    /// Parts the VML drawing and the kept elements reach (preview images, OLE binaries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<KeptDrawingPart>,
+    /// The sheet relationships the kept elements name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rels: Vec<KeptDrawingRel>,
+}
+
+impl KeptDrawingParts {
+    /// Whether the sheet keeps no drawing part to carry.
+    pub fn is_empty(&self) -> bool {
+        self.vml.is_none() && self.elements.is_empty() && self.parts.is_empty() && self.rels.is_empty()
+    }
+}
+
+/// One kept part's bytes and relationships, plain data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptDrawingPart {
+    pub name: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+    pub rels: Vec<KeptDrawingRel>,
+    /// Differential formats its XML refers to by `dxfId` (kept PivotTables on a drawing sheet).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dxfs: Vec<(u32, Style)>,
+    /// Custom number formats its XML refers to by `numFmtId`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub num_fmts: Vec<(u32, String)>,
+}
+
+/// A relationship of a kept part or sheet, plain data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptDrawingRel {
+    pub id: String,
+    pub rel_type: String,
+    pub target: String,
+    pub external: bool,
+}
+
+/// A kept owner XML element (`<controls>`/`<oleObjects>`), plain data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptDrawingElement {
+    pub slot: String,
+    pub xml: String,
+}
+
+impl KeptDrawingPart {
+    fn from_preserved(part: &PreservedPart) -> KeptDrawingPart {
+        KeptDrawingPart {
+            name: part.name.clone(),
+            content_type: part.content_type.clone(),
+            data: part.data.to_vec(),
+            rels: part.rels.iter().map(KeptDrawingRel::from_preserved).collect(),
+            dxfs: part.dxfs.clone(),
+            num_fmts: part.num_fmts.clone(),
+        }
+    }
+
+    fn to_preserved(&self) -> PreservedPart {
+        PreservedPart {
+            name: self.name.clone(),
+            content_type: self.content_type.clone(),
+            data: Arc::from(self.data.as_slice()),
+            rels: self.rels.iter().map(KeptDrawingRel::to_preserved).collect(),
+            dxfs: self.dxfs.clone(),
+            num_fmts: self.num_fmts.clone(),
+        }
+    }
+}
+
+impl KeptDrawingRel {
+    fn from_preserved(rel: &PreservedRel) -> KeptDrawingRel {
+        KeptDrawingRel { id: rel.id.clone(), rel_type: rel.rel_type.clone(), target: rel.target.clone(), external: rel.external }
+    }
+
+    fn to_preserved(&self) -> PreservedRel {
+        PreservedRel { id: self.id.clone(), rel_type: self.rel_type.clone(), target: self.target.clone(), external: self.external }
     }
 }
 
@@ -145,6 +238,56 @@ pub fn restore_kept_drawings(sheet: &mut Sheet, drawings: &KeptDrawings) -> Resu
         moved_elements.entry(element.element).or_default().push((element.anchor, element.value));
     }
     apply_kept_anchors(sheet, &moved_shapes, &moved_elements)
+}
+
+/// Reads the sheet's kept drawing parts — the VML drawing, the kept `<controls>`/`<oleObjects>`
+/// elements, and the parts and relationships they reach — as plain data a document image can carry.
+/// Empty when the sheet keeps no anchored drawing.
+pub fn snapshot_kept_parts(sheet: &Sheet) -> KeptDrawingParts {
+    let Some(preserved) = sheet.preserved.as_deref() else { return KeptDrawingParts::default() };
+    if !preserved.has_anchored_drawings() {
+        return KeptDrawingParts::default();
+    }
+    KeptDrawingParts {
+        vml: preserved.vml.as_ref().map(KeptDrawingPart::from_preserved),
+        elements: preserved
+            .elements
+            .iter()
+            .filter(|element| matches!(element.slot.as_str(), "controls" | "oleObjects"))
+            .map(|element| KeptDrawingElement { slot: element.slot.clone(), xml: element.xml.clone() })
+            .collect(),
+        parts: preserved.parts.iter().map(KeptDrawingPart::from_preserved).collect(),
+        rels: preserved.rels.iter().map(KeptDrawingRel::from_preserved).collect(),
+    }
+}
+
+/// Installs a document image's kept drawing parts into the sheet's preserved content. The drawing
+/// parts it carries replace the sheet's own (the image recorded them at the image's line sizes), so
+/// a structural undo recreates the drawing on a replica that held no copy of it; the sheet's other
+/// unmodelled parts (pivots, printer settings, chart sheets) are untouched.
+pub fn restore_kept_parts(sheet: &mut Sheet, drawings: &KeptDrawingParts) {
+    if drawings.is_empty() {
+        return;
+    }
+    let preserved = sheet.preserved.get_or_insert_with(|| Arc::new(gridcraft_model::Preserved::default()));
+    let preserved = Arc::make_mut(preserved);
+    preserved.vml = drawings.vml.as_ref().map(KeptDrawingPart::to_preserved);
+    preserved.elements.retain(|element| !matches!(element.slot.as_str(), "controls" | "oleObjects"));
+    preserved.elements.extend(drawings.elements.iter().map(|element| PreservedXml { slot: element.slot.clone(), xml: element.xml.clone() }));
+    for part in &drawings.parts {
+        let kept = part.to_preserved();
+        match preserved.parts.iter_mut().find(|known| known.name == kept.name) {
+            Some(slot) => *slot = kept,
+            None => preserved.parts.push(kept),
+        }
+    }
+    for rel in &drawings.rels {
+        let kept = rel.to_preserved();
+        match preserved.rels.iter_mut().find(|known| known.id == kept.id) {
+            Some(slot) => *slot = kept,
+            None => preserved.rels.push(kept),
+        }
+    }
 }
 
 /// Writes the given anchors into the sheet's kept VML and element XML. Read and rewrite against
