@@ -4,7 +4,7 @@
 
 use gridcraft_collab_adapter::{
     ApplyError, Axis, CellInput, ChangeSet, DocumentImage, EditError, Op, Origin, Presence, PresenceKind, PresenceValue, Replica, Role, Room,
-    SheetKey,
+    SheetKeptDrawings, SheetKey,
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
@@ -935,6 +935,57 @@ fn a_line_edit_moves_the_kept_vml_and_control_anchors() {
     assert_eq!(ann.version(), 1, "the refused undo did not move the document");
 }
 
+/// A workbook whose one sheet keeps a sized checkbox at the VML anchor `anchor`, the shape the
+/// `DocumentImage` carrier test moves.
+fn kept_vml_workbook(anchor: &str) -> Workbook {
+    let vml = format!(
+        concat!(
+            "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">",
+            r#"<v:shape id="_x0000_s1025" style="position:absolute;margin-left:7.50pt;margin-top:60.00pt;width:96.00pt;height:80.00pt"><x:ClientData ObjectType="Checkbox"><x:SizeWithCells/><x:Anchor>{}</x:Anchor></x:ClientData></v:shape>"#,
+            "</xml>",
+        ),
+        anchor
+    );
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        sheet.preserved = Some(Arc::new(Preserved {
+            vml: Some(PreservedPart {
+                name: "xl/drawings/vmlDrawing1.vml".into(),
+                content_type: "application/vnd.openxmlformats-officedocument.vmlDrawing".into(),
+                data: vml.into_bytes().into(),
+                rels: vec![],
+                dxfs: vec![],
+                num_fmts: vec![],
+            }),
+            ..Default::default()
+        }));
+    }
+    workbook
+}
+
+#[test]
+fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
+    // The image was recorded while the shape spanned rows 4..8.
+    let source = kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0");
+    let drawings = gridcraft_xlsx::snapshot_kept_drawings(source.sheet(0).expect("a sheet")).expect("the kept anchors read");
+    let image = DocumentImage { workbook: source, keys: vec![key(0)], version: 0, kept: vec![SheetKeptDrawings { key: key(0), drawings }] };
+    let set = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Undo, ops: vec![Op::RestoreStructure { image: Box::new(image) }] };
+    // The anchors travel through the wire form, not only the in-memory image.
+    let wire = serde_json::to_string(&set).expect("an image serialises");
+    let set: ChangeSet = serde_json::from_str(&wire).expect("and parses back");
+
+    // The receiver's own read of the file sits at rows 4..9.
+    let mut bob = Replica::new("bob", Role::Editor, kept_vml_workbook("1, 0, 4, 0, 3, 0, 9, 0"));
+    bob.apply_remote(&set).expect("the image applies");
+
+    let sheet = bob.workbook().sheet(0).expect("a sheet");
+    let kept = sheet.preserved.as_ref().expect("the kept drawing stays");
+    let text = std::str::from_utf8(&kept.vml.as_ref().expect("a VML drawing").data).expect("UTF-8");
+    assert!(text.contains("<x:Anchor>1, 0, 4, 0, 3, 0, 8, 0</x:Anchor>"), "the receiver's kept part moves to the image's anchor");
+    assert!(!text.contains("3, 0, 9, 0"), "and not the receiver's own stale anchor");
+}
+
 #[test]
 fn a_structural_undo_keeps_the_receivers_kept_file_content() {
     let mut bob_workbook = Workbook::new();
@@ -968,7 +1019,9 @@ fn a_structural_image_recorded_at_or_after_its_set_is_stale() {
         version: 2,
         actor: "ann".into(),
         origin: Origin::Undo,
-        ops: vec![Op::RestoreStructure { image: Box::new(DocumentImage { workbook: Workbook::new(), keys: vec![key(0)], version: 5 }) }],
+        ops: vec![Op::RestoreStructure {
+            image: Box::new(DocumentImage { workbook: Workbook::new(), keys: vec![key(0)], version: 5, kept: Vec::new() }),
+        }],
     };
     assert_eq!(bob.apply_remote(&forced), Err(ApplyError::Stale { image: 5, set: 2 }), "an image cannot be a state the set has not reached");
     assert_eq!(bob.version(), 1, "the document did not move");

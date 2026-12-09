@@ -228,6 +228,30 @@ Scale in increment 9: a kept VML drawing with move-and-size, move-only and absol
 kept control anchor, delivered to a peer, with every anchor asserted on both replicas; the
 structural undo is refused and the version does not move.
 
+## Increment 10 in this branch: kept anchors travel in a document image
+
+`DocumentImage` now carries each sheet's raw kept-drawing anchors (`SheetKeptDrawings`): the VML
+`x:Anchor` and style position of every kept `<v:shape>` and the DrawingML `from`/`to` markers of
+the kept `<controls>`/`<oleObjects>`. The snapshot is the same `KeptDrawings` the line edit reads,
+so the value survives JSON and a receiver can move its own kept parts to the recorded positions.
+`gridcraft_xlsx::restore_kept_drawings` writes an image's anchors into the receiver's kept parts; a
+part the receiver does not hold is skipped rather than created. The file-format helper
+(`snapshot` / `shift` / `restore`) is the one the engine's Insert/Delete Rows/Columns commands and
+the adapter both call, so the command path and the replicated path move one drawing.
+
+The kept parts themselves stay local provenance. An image records where they sit, not their bytes,
+and the structural undo set is broadcast to peers that may have joined from a `Commit` without
+them; restoring one side could then leave a peer showing the drawing at the other side's
+coordinates. A structural undo of a line edit on a sheet whose kept drawing moved is therefore
+still refused (`ApplyError::Unsupported`) until the kept parts travel too. `keep_local_provenance`
+still keeps the receiver's `preserved` parts, and `same_image` keeps comparing the workbook and the
+key order only: the anchors derive from line sizes a later cell set can change without moving a
+drawing.
+
+Scale in increment 10: an image carrying a moved kept anchor is serialised, sent and applied on a
+receiver whose own VML sits at different rows; the receiver's kept part moves to the image's
+anchor, and the increment-9 test still sees the structural undo refused with the version unchanged.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is
@@ -259,5 +283,6 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
 
 1. Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).
 2. Per-user history moves into the session; the room's version assignment and replay dedupe join it.
-3. Carry the kept drawing anchors (or the kept parts) in a document image so a structural undo of
-   a line edit on such a sheet can move them back; the forward edit already does.
+3. Carry the kept drawing *parts* (not only their anchors, which increment 10 now records) in a
+   document image, so a structural undo of a line edit on such a sheet can recreate them and the
+   refusal can be lifted.

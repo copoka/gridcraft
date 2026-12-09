@@ -21,6 +21,7 @@ use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_formula::adjust::Axis;
 use gridcraft_model::shift::{object_anchor_corner, shift_object_anchor};
 use gridcraft_model::{Anchor, AnchorMode, Sheet};
+use serde::{Deserialize, Serialize};
 
 use crate::passthrough::shape_spans;
 use crate::tables::EMU_PER_PX;
@@ -30,13 +31,23 @@ type Corner = (u32, u32, f32, f32);
 type Marker = (u32, i64, u32, i64);
 
 /// The kept drawing anchors of one sheet as they stood before a line edit.
-#[derive(Clone, Debug, Default)]
+///
+/// The value is plain data (indices plus [`Anchor`]s), so a document image can carry it across
+/// the wire and a receiver can move its own kept parts to the recorded positions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KeptDrawings {
     shapes: Vec<KeptShape>,
     elements: Vec<KeptElement>,
 }
 
-#[derive(Clone, Debug)]
+impl KeptDrawings {
+    /// Whether the sheet keeps no anchored drawing at all.
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty() && self.elements.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct KeptShape {
     /// Index among the `<v:shape>` elements of the kept VML drawing.
     index: usize,
@@ -44,7 +55,7 @@ struct KeptShape {
     corner: Corner,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct KeptElement {
     /// Index into [`gridcraft_model::Preserved::elements`].
     element: usize,
@@ -108,7 +119,7 @@ pub fn snapshot_kept_drawings(sheet: &Sheet) -> Result<KeptDrawings, KeptAnchorE
 /// or deleted at `at`. `sheet` is the document after the lines moved; the kept parts are left as
 /// they were if there is nothing to move.
 pub fn shift_kept_drawings(sheet: &mut Sheet, drawings: KeptDrawings, axis: Axis, at: u32, count: u32, insert: bool) -> Result<(), KeptAnchorError> {
-    if drawings.shapes.is_empty() && drawings.elements.is_empty() {
+    if drawings.is_empty() {
         return Ok(());
     }
     let moved_shapes: Vec<(usize, Anchor)> =
@@ -118,17 +129,41 @@ pub fn shift_kept_drawings(sheet: &mut Sheet, drawings: KeptDrawings, axis: Axis
         let moved = shift_object_anchor(sheet, element.value, element.corner, axis, at, count, insert);
         moved_elements.entry(element.element).or_default().push((element.anchor, moved));
     }
-    // Read and rewrite against the moved sheet before taking the kept parts mutably: the
-    // rewriters need the sheet's new geometry.
+    apply_kept_anchors(sheet, &moved_shapes, &moved_elements)
+}
+
+/// Rewrites the kept drawing anchors to positions a [`KeptDrawings`] value recorded elsewhere (a
+/// document image carried across the wire). The receiver keeps its own kept parts; a shape or
+/// element it does not hold is skipped, so an image never creates drawing content, only moves it.
+pub fn restore_kept_drawings(sheet: &mut Sheet, drawings: &KeptDrawings) -> Result<(), KeptAnchorError> {
+    if drawings.is_empty() {
+        return Ok(());
+    }
+    let moved_shapes: Vec<(usize, Anchor)> = drawings.shapes.iter().map(|shape| (shape.index, shape.anchor)).collect();
+    let mut moved_elements: BTreeMap<usize, Vec<(usize, Anchor)>> = BTreeMap::new();
+    for element in &drawings.elements {
+        moved_elements.entry(element.element).or_default().push((element.anchor, element.value));
+    }
+    apply_kept_anchors(sheet, &moved_shapes, &moved_elements)
+}
+
+/// Writes the given anchors into the sheet's kept VML and element XML. Read and rewrite against
+/// the sheet before taking the kept parts mutably: the rewriters need the sheet's current
+/// geometry.
+fn apply_kept_anchors(
+    sheet: &mut Sheet,
+    moved_shapes: &[(usize, Anchor)],
+    moved_elements: &BTreeMap<usize, Vec<(usize, Anchor)>>,
+) -> Result<(), KeptAnchorError> {
     let rewritten_vml = match sheet.preserved.as_deref().and_then(|preserved| preserved.vml.as_ref()) {
         Some(vml) => {
             let text = std::str::from_utf8(&vml.data).map_err(|_| KeptAnchorError::NotUtf8)?;
-            Some(rewrite_vml(text, &moved_shapes, sheet)?)
+            Some(rewrite_vml(text, moved_shapes, sheet)?)
         }
         None => None,
     };
     let mut rewritten_elements = Vec::with_capacity(moved_elements.len());
-    for (&element, anchors) in &moved_elements {
+    for (&element, anchors) in moved_elements {
         let Some(kept) = sheet.preserved.as_deref().and_then(|preserved| preserved.elements.get(element)) else { continue };
         rewritten_elements.push((element, rewrite_element_anchors(&kept.xml, anchors, sheet)?));
     }
