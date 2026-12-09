@@ -370,3 +370,20 @@ Queue: (a) carry the kept anchors (or the kept parts) in a `DocumentImage` so th
 can move them back; (b) session contracts in `craft-libs` when the revision merges, then per-user
 history; (c) keep `#5230` and the truth branch mergeable and close review threads.
 `agents` still refuses the key, so the fork CI remains the gate.
+
+## 49. Increment 10: kept drawing anchors travel in a document image (2026-12-09, 02:25Z)
+
+A structural `DocumentImage` now records each sheet's raw kept-drawing anchors, and a receiver moves its own kept parts to them.
+
+- `gridcraft_xlsx::KeptDrawings` (VML `x:Anchor`, DrawingML `from`/`to` of kept `<controls>`/`<oleObjects>`) is plain serialisable data; `Document::image` fills `DocumentImage::kept` per `SheetKey`.
+- `restore_kept_drawings` writes an image's anchors into the receiver's kept parts, skipping a part it does not hold; the same helper (`snapshot`/`shift`/`restore`) is what the engine's line commands call.
+- `RestoreStructure` keeps the receiver's `preserved` parts and then moves their anchors to the image's positions; `same_image` still compares the workbook and key order only.
+- The kept parts stay local provenance, so a structural undo of a line edit on a sheet whose kept drawing moved is still refused (`Unsupported`); an image at or after its set is still `Stale`.
+
+Tests: a serialised image is applied on a replica whose VML sits at different rows and its kept part lands on the image's anchor; the increment-9 undo refusal still holds; a unit test covers the snapshot and its JSON round-trip. Local verification while the fork's Actions are off: `cargo fmt --check` clean, `clippy -p collab-adapter -p xlsx --all-targets -D warnings` clean, `cargo test -p collab-adapter --tests` 1 unit + 53 conformance pass.
+
+- Truth branch `fork:collab/integration` = `18d4a19a`; this docs section sits on top.
+- Gate: fork PR `copoka/gridcraft#14` (`gate/increment10`) at `18d4a19a`: `MERGEABLE`/`CLEAN`, 0 unresolved; Nix 48192220233, SonarCloud 48192219773, Packaging lint 48192219696 and House rules 48192219695 green. `cargo xtask ci` run 48192219730 was cancelled by a runner shutdown, its retry stayed queued, and the fork now answers `Actions has been disabled for this repository`, so #14 is not called green until the gate is re-run.
+- `#5230` unchanged at `c78da13f`: MERGEABLE, 0 unresolved, clean against `origin/main` `eef35f26`; `git diff --name-only 640fbf22..18d4a19a -- .github` is empty.
+
+Queue: (a) re-run the increment-10 gate when the fork's Actions returns; (b) carry the kept drawing parts so a structural undo can recreate them and the refusal lifts; (c) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
