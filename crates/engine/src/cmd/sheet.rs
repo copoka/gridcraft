@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Anchor, AnchorMode, Sheet, Visibility};
+pub(crate) use gridcraft_model::range_after as map_range;
+use gridcraft_model::{AnchorMode, Sheet, Visibility};
 use serde_json::{Value as Json, json};
 
 use super::{
@@ -78,175 +79,15 @@ fn lines(s: &Session, p: &Json, axis: Axis) -> Result<(u32, u32)> {
     Ok((a, count))
 }
 
-/// Bottom-right line of an anchor (the `to` marker of a two-cell anchor) and the offset of that
-/// corner inside it, in points. Measured against `sh`'s current geometry.
-fn anchor_corner(sh: &Sheet, a: &Anchor) -> (u32, u32, f32, f32) {
-    let x2 = sh.col_left(a.cell.col) + a.dx as f64 + a.width.max(0.0) as f64;
-    let y2 = sh.row_top(a.cell.row) + a.dy as f64 + a.height.max(0.0) as f64;
-    let tc = sh.col_at(x2);
-    let tr = sh.row_at(y2);
-    (tc, tr, (x2 - sh.col_left(tc)) as f32, (y2 - sh.row_top(tr)) as f32)
-}
-
-/// Repositions one floating object's anchor for a structural insert/delete, honouring its
-/// [`AnchorMode`]: absolute objects ("Don't move or size with cells") stay put; "move but don't
-/// size" follows its cell and keeps its size; "move and size" is re-fitted to the lines it lands
-/// on. `corner` is the pre-edit bottom-right line/offset (from [`anchor_corner`]); a line deleted
-/// out from under an edge collapses that edge onto `at`. `sh` is the post-edit grid, used to
-/// measure the re-fitted size.
-fn shift_anchor(sh: &Sheet, a: Anchor, corner: (u32, u32, f32, f32), axis: Axis, at: u32, map_line: &impl Fn(u32) -> Option<u32>) -> Anchor {
-    if a.mode == AnchorMode::Absolute {
-        return a;
-    }
-    let main = if axis == Axis::Rows { a.cell.row } else { a.cell.col };
-    // A deleted anchor line collapses onto the line that takes its place.
-    let nmain = map_line(main).unwrap_or(at);
-    let (nr, nc) = if axis == Axis::Rows { (nmain, a.cell.col) } else { (a.cell.row, nmain) };
-    if a.mode == AnchorMode::MoveOnly {
-        return Anchor { cell: CellRef::new(nr, nc), ..a };
-    }
-    // Move and size: re-fit to the lines the object lands on. A far edge whose line was deleted
-    // collapses onto the near cell, shrinking the object.
-    let (tc, tr, tdx, tdy) = corner;
-    let far = if axis == Axis::Rows { tr } else { tc };
-    let nfar = map_line(far).unwrap_or(nmain);
-    let (nbr, nbc) = if axis == Axis::Rows { (nfar, tc) } else { (tr, nfar) };
-    let x1 = sh.col_left(nc) + a.dx as f64;
-    let y1 = sh.row_top(nr) + a.dy as f64;
-    let xn = sh.col_left(nbc) + tdx as f64;
-    let yn = sh.row_top(nbr) + tdy as f64;
-    Anchor { cell: CellRef::new(nr, nc), dx: a.dx, dy: a.dy, width: (xn - x1).max(0.0) as f32, height: (yn - y1).max(0.0) as f32, mode: a.mode }
-}
-
-/// Shifts everything that has a position on the sheet for an insert/delete.
-fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert: bool) {
-    let map_line = |v: u32| -> Option<u32> {
-        if insert {
-            if v >= at { v.checked_add(count) } else { Some(v) }
-        } else if v < at {
-            Some(v)
-        } else if v >= at + count {
-            Some(v - count)
-        } else {
-            None
-        }
-    };
-    let e = if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } };
-    let map_range = |r: RangeRef| map_range(r, &e);
-    let map_cell = |c: CellRef| -> Option<CellRef> {
-        match axis {
-            Axis::Rows => map_line(c.row).map(|r| CellRef::new(r, c.col)),
-            Axis::Cols => map_line(c.col).map(|x| CellRef::new(c.row, x)),
-        }
-    };
-    // Floating objects: snapshot their bottom-right corners against the pre-shift geometry, so a
-    // re-fit after the shift measures against the grid the object actually lands on.
-    let obj_corners: Vec<(u32, u32, f32, f32)> = sh.object_anchors().map(|a| anchor_corner(sh, a)).collect();
-    // Line info.
-    let lines = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
-    let old = std::mem::take(lines);
-    for (k, v) in old {
-        if let Some(n) = map_line(k)
-            && n < if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS }
-        {
-            lines.insert(n, v);
-        }
-    }
-    sh.merges = sh.merges.iter().filter_map(|m| map_range(*m)).filter(|m| !m.is_single()).collect();
-    for cf in sh.cond_formats.iter_mut() {
-        cf.ranges = cf.ranges.iter().filter_map(|r| map_range(*r)).collect();
-    }
-    for er in sh.edit_ranges.iter_mut() {
-        er.ranges = er.ranges.iter().filter_map(|r| map_range(*r)).collect();
-    }
-    sh.edit_ranges.retain(|er| !er.ranges.is_empty());
-    sh.cond_formats.retain(|cf| !cf.ranges.is_empty());
-    for dv in sh.validations.iter_mut() {
-        dv.ranges = dv.ranges.iter().filter_map(|r| map_range(*r)).collect();
-    }
-    sh.validations.retain(|dv| !dv.ranges.is_empty());
-    for t in sh.tables.iter_mut() {
-        if let Some(r) = map_range(t.range) {
-            if axis == Axis::Cols {
-                shift_table_columns(t, at, count, insert);
-            }
-            t.range = r;
-        } else {
-            t.range = RangeRef::default();
-        }
-    }
-    sh.tables.retain(|t| t.range != RangeRef::default() && !t.columns.is_empty());
-    if let Some(af) = sh.autofilter.as_mut() {
-        match map_range(af.range) {
-            Some(r) => af.range = r,
-            None => sh.autofilter = None,
-        }
-    }
-    sh.cell_pictures =
-        std::mem::take(&mut sh.cell_pictures).into_iter().filter_map(|(c, v)| map_cell(c).filter(CellRef::is_valid).map(|c| (c, v))).collect();
-    sh.comments = std::mem::take(&mut sh.comments).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
-    sh.hyperlinks = std::mem::take(&mut sh.hyperlinks).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
-    // Floating objects follow their anchor lines per their [`AnchorMode`]. New anchors are
-    // computed against the post-shift grid first (the re-fit needs its sizes), then written back
-    // in the same `object_anchors` order the corners were snapshotted in.
-    let new_anchors: Vec<Anchor> =
-        sh.object_anchors().zip(&obj_corners).map(|(a, &corner)| shift_anchor(sh, *a, corner, axis, at, &map_line)).collect();
-    for (a, n) in sh.object_anchors_mut().zip(new_anchors) {
-        *a = n;
-    }
-    sh.sparklines.retain_mut(|sp| match map_cell(sp.cell) {
-        Some(c) => {
-            sp.cell = c;
-            true
-        }
-        None => false,
-    });
-    if let Some(pa) = sh.print.print_area {
-        sh.print.print_area = map_range(pa);
-    }
-    // PivotTables follow their report cells. A deleted anchor line collapses onto the line that
-    // takes its place; a report deleted entirely has no last area until the next refresh.
-    for pt in sh.pivots.iter_mut() {
-        pt.anchor = map_cell(pt.anchor).unwrap_or_else(|| match axis {
-            Axis::Rows => CellRef::new(at, pt.anchor.col),
-            Axis::Cols => CellRef::new(pt.anchor.row, at),
-        });
-        pt.last_range = pt.last_range.and_then(map_range);
-    }
-}
-
-/// Rewrites every formula reference (chart series included), sparkline source and PivotTable
-/// source for a structural edit on `target`.
+/// Rewrites every reference the workbook holds for a structural edit on `target`.
 pub(super) fn rewrite(cx: &mut Ctx, target: &str, e: &Edit) -> Result<()> {
-    cx.edits.push((target.to_string(), e.clone()));
-    let wb = &mut cx.wb;
-    super::edit::rewrite_all_formulas(wb, target, e)?;
-    for si in 0..wb.sheets.len() {
-        let host = wb.sheets.get(si).map(|s| s.name.clone()).unwrap_or_default();
-        let Some(sh) = wb.sheet_mut(si) else { continue };
-        let fix = |text: &str| -> String {
-            match gridcraft_formula::parse(text) {
-                Ok(expr) => gridcraft_formula::print(&gridcraft_formula::adjust::adjust(expr, &host, target, e)),
-                Err(_) => text.to_string(),
-            }
-        };
-        for sp in sh.sparklines.iter_mut() {
-            sp.source = fix(&sp.source);
-        }
-        // PivotTable sources (a range, table or defined name) are only rewritten when the edit
-        // moves them, so table and name sources keep their text.
-        for pt in sh.pivots.iter_mut() {
-            let body = pt.source.trim().trim_start_matches('=');
-            if let Ok(expr) = gridcraft_formula::parse(body) {
-                let before = gridcraft_formula::print(&expr);
-                let after = gridcraft_formula::print(&gridcraft_formula::adjust::adjust(expr, &host, target, e));
-                if after != before {
-                    pt.source = after;
-                }
-            }
-        }
-    }
-    Ok(())
+    rewrite_many(cx, target, std::slice::from_ref(e))
+}
+
+/// [`rewrite`] for several edits applied in order.
+fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
+    cx.edits.extend(edits.iter().map(|e| (target.to_string(), e.clone())));
+    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
 }
 
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
@@ -255,19 +96,6 @@ fn cancel_copy_mode(s: &mut Session) {
     let uid = s.doc().map(|d| d.uid).ok();
     if s.clipboard.as_ref().is_some_and(|c| Some(c.doc_uid) == uid) {
         s.clipboard = None;
-    }
-}
-
-fn inherit_line_format(sh: &mut Sheet, axis: Axis, at: u32, count: u32) {
-    if at == 0 {
-        return;
-    }
-    let prev = if axis == Axis::Rows { sh.rows.get(&(at - 1)).copied() } else { sh.cols.get(&(at - 1)).copied() };
-    if let Some(info) = prev {
-        for i in at..at + count {
-            let map = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
-            map.insert(i, gridcraft_model::LineInfo { hidden: false, outline: 0, collapsed: false, ..info });
-        }
     }
 }
 
@@ -294,15 +122,25 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        let kept = match cx.wb.sheet(sheet) {
+            Some(sh) => gridcraft_xlsx::snapshot_kept_drawings(sh).map_err(|error| EngineError::Other(error.to_string()))?,
+            None => Default::default(),
+        };
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
                 Axis::Rows => sh.cells.shift_rows(at, count as i64),
-                Axis::Cols => sh.cells.shift_cols(at, count as i64),
+                Axis::Cols => {
+                    sh.cells.shift_cols(at, count as i64);
+                    if at < sh.csv_min_columns {
+                        sh.csv_min_columns = sh.csv_min_columns.saturating_add(count).min(MAX_COLS);
+                    }
+                }
             }
-            shift_sheet_features(sh, axis, at, count, true);
-            // New lines take the format of the line before (Excel's "Format Same As Above").
-            inherit_line_format(sh, axis, at, count);
+            // The rule also gives the new line the format of the line before and names a table's
+            // new header cells.
+            sh.insert_lines(axis, at, count);
+            gridcraft_xlsx::shift_kept_drawings(sh, kept, axis, at, count, true).map_err(|error| EngineError::Other(error.to_string()))?;
         }
         rewrite(cx, &name, &Edit::Insert { axis, at, count })?;
         cx.structural = true;
@@ -354,23 +192,28 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
-        // Last area first, so the earlier ones keep their positions.
-        for (at, count) in areas {
-            {
-                let sh = cx.sheet_mut(sheet)?;
-                let block = match axis {
-                    Axis::Rows => RangeRef::rows(at, (at + count - 1).min(MAX_ROWS - 1)),
-                    Axis::Cols => RangeRef::cols(at, (at + count - 1).min(MAX_COLS - 1)),
-                };
-                sh.take_cells(block);
-                match axis {
-                    Axis::Rows => sh.cells.shift_rows(at + count, -(count as i64)),
-                    Axis::Cols => sh.cells.shift_cols(at + count, -(count as i64)),
+        {
+            let sh = cx.sheet_mut(sheet)?;
+            // Cells move once, past every deleted area above or left of them.
+            let ascending: Vec<(u32, u32)> = areas.iter().rev().copied().collect();
+            match axis {
+                Axis::Rows => sh.cells.delete_rows(&ascending),
+                Axis::Cols => {
+                    sh.cells.delete_cols(&ascending);
+                    for &(at, count) in &areas {
+                        sh.csv_min_columns -= count.min(sh.csv_min_columns.saturating_sub(at));
+                    }
                 }
-                shift_sheet_features(sh, axis, at, count, false);
             }
-            rewrite(cx, &name, &Edit::Delete { axis, at, count })?;
+            // Last area first, so the earlier ones keep their positions.
+            for &(at, count) in &areas {
+                let kept = gridcraft_xlsx::snapshot_kept_drawings(sh).map_err(|error| EngineError::Other(error.to_string()))?;
+                sh.shift_features(axis, at, count, false);
+                gridcraft_xlsx::shift_kept_drawings(sh, kept, axis, at, count, false).map_err(|error| EngineError::Other(error.to_string()))?;
+            }
         }
+        let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
+        rewrite_many(cx, &name, &edits)?;
         cx.structural = true;
         Ok(Json::Null)
     })?;
@@ -415,15 +258,37 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        // The moved columns' rules go with them as a cut's do, so a rule wider than them stays on
+        // its other cells and checks what it did. Their parts are taken from the sheet before the
+        // columns are made room for: a rule's formulas are written for its top-left cell, and
+        // after the insert they no longer say what the moved cells read (a reference between the
+        // rule's top-left and the moved columns has moved, the top-left has not).
+        let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
+        let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
+        let at = CellRef::new(0, destination);
+        let block = RangeRef::cols(from, end - 1);
+        let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
+        let mut dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
+        // Each part's formulas, written for the moved cells where they stood, follow the insert
+        // as those cells' formulas do; the move and delete below then rewrite them in place.
+        let follow_insert = |t: &mut String| {
+            if let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) {
+                let e = gridcraft_formula::adjust::adjust(e, &name, &name, &insert);
+                *t = format!("{}{}", if t.starts_with('=') { "=" } else { "" }, gridcraft_formula::print(&e));
+            }
+        };
+        cfs.iter_mut().flat_map(|r| r.rule.formulas_mut()).for_each(follow_insert);
+        dvs.iter_mut().flat_map(|r| r.formulas_mut()).for_each(follow_insert);
 
         {
             let sh = cx.sheet_mut(sheet)?;
             sh.cells.shift_cols(before, count as i64);
-            shift_sheet_features(sh, Axis::Cols, before, count, true);
+            sh.shift_features(Axis::Cols, before, count, true);
         }
-        rewrite(cx, &name, &Edit::Insert { axis: Axis::Cols, at: before, count })?;
+        rewrite(cx, &name, &insert)?;
 
         let mut touched = Vec::new();
+        crate::cmd::edit::place_moved_rules(cx, (sheet, sheet), source, at, (cfs, dvs))?;
         {
             let sh = cx.sheet_mut(sheet)?;
             let pictures: Vec<_> =
@@ -431,6 +296,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
             let cells = sh.take_cells(source);
             let moved_lines: Vec<_> = (0..count).filter_map(|offset| sh.cols.remove(&(moved_from + offset)).map(|info| (offset, info))).collect();
             let movement = Edit::Move { from: source, to_row: 0, to_col: destination };
+            // (Its conditional formats and validation no longer touch the moved columns.)
             shift_cell_features(sh, &movement);
             for object in sh
                 .charts
@@ -464,7 +330,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         {
             let sh = cx.sheet_mut(sheet)?;
             sh.cells.shift_cols(delete_at + count, -(count as i64));
-            shift_sheet_features(sh, Axis::Cols, delete_at, count, false);
+            sh.shift_features(Axis::Cols, delete_at, count, false);
         }
         rewrite(cx, &name, &Edit::Delete { axis: Axis::Cols, at: delete_at, count })?;
         *cx.sel = crate::Selection {
@@ -699,29 +565,77 @@ fn check_lines_protection(s: &Session, p: &Json, axis: Axis, at: u32, count: u32
         return Ok(());
     }
     let end = at.saturating_add(count - 1).min(if axis == Axis::Rows { MAX_ROWS - 1 } else { MAX_COLS - 1 });
-    let infos = if axis == Axis::Rows { &sh.rows } else { &sh.cols };
-    if (at..=end).any(|i| locked(infos.get(&i).and_then(|x| x.style).unwrap_or_default())) {
-        return Err(refuse());
-    }
-    let block = if axis == Axis::Rows { RangeRef::rows(at, end) } else { RangeRef::cols(at, end) };
-    if sh.cells.iter_range(block).any(|(_, cell)| locked(cell.style)) {
+    let lines = LockedLines::of(sh, axis, &locked);
+    if !(at..=end).all(|i| lines.unlocked(sh, i, &locked)) {
         return Err(refuse());
     }
     Ok(())
 }
 
-/// Where a range of the edited sheet goes after a structural edit (`None` = deleted).
-pub(crate) fn map_range(r: RangeRef, e: &Edit) -> Option<RangeRef> {
-    let expr = gridcraft_formula::Expr::Ref(gridcraft_formula::Reference {
-        sheet: gridcraft_formula::SheetSel::Current,
-        kind: gridcraft_formula::RefKind::Range(
-            gridcraft_formula::Anchor { row: r.start.row, col: r.start.col, row_abs: false, col_abs: false },
-            gridcraft_formula::Anchor { row: r.end.row, col: r.end.col, row_abs: false, col_abs: false },
-        ),
-    });
-    match gridcraft_formula::adjust::adjust(expr, "S", "S", e) {
-        gridcraft_formula::Expr::Ref(r) => Some(r.range()),
-        _ => None,
+/// Whether every cell of a row or column is unlocked, which Excel requires before it deletes the
+/// line on a protected sheet ("You are trying to delete a row that contains a locked cell"),
+/// however the Delete Rows or Delete Columns permission is set.
+///
+/// A cell the sheet does not store is judged by the style `Sheet::style_id` gives it: its row's
+/// format, then its column's, then the default: the workbook's Normal style, locked unless the
+/// file unlocked it (see `unlocked`). Reading a line with no format of
+/// its own as the default refused every delete, even over a row the user had unlocked through
+/// its columns; reading it as unlocked passed a blank row whose cells are all locked by default.
+/// The cross lines' formats are summarised once here, since a delete can span a million rows.
+struct LockedLines {
+    axis: Axis,
+    /// Cross lines (columns for a row, rows for a column) whose own format is locked.
+    locked_cross: Vec<u32>,
+    /// How many cross lines have no format of their own, and so no say over a cell they cross.
+    plain_count: u32,
+}
+
+impl LockedLines {
+    fn of(sh: &Sheet, axis: Axis, locked: &impl Fn(gridcraft_model::StyleId) -> bool) -> Self {
+        let (cross, cross_len) = if axis == Axis::Rows { (&sh.cols, MAX_COLS) } else { (&sh.rows, MAX_ROWS) };
+        let styled: Vec<_> = cross.iter().filter_map(|(k, x)| x.style.map(|st| (*k, st))).collect();
+        let locked_cross = styled.iter().filter(|(_, st)| locked(*st)).map(|(k, _)| *k).collect();
+        Self { axis, locked_cross, plain_count: cross_len - styled.len() as u32 }
+    }
+
+    fn unlocked(&self, sh: &Sheet, i: u32, locked: &impl Fn(gridcraft_model::StyleId) -> bool) -> bool {
+        let rows = self.axis == Axis::Rows;
+        let (line, cross_len) = if rows { (RangeRef::rows(i, i), MAX_COLS) } else { (RangeRef::cols(i, i), MAX_ROWS) };
+        let mut stored = std::collections::HashSet::new();
+        for (at, cell) in sh.cells.iter_range(line) {
+            if locked(cell.style) {
+                return false;
+            }
+            stored.insert(if rows { at.col } else { at.row });
+        }
+        if stored.len() as u32 == cross_len {
+            return true;
+        }
+        let (own_lines, cross) = if rows { (&sh.rows, &sh.cols) } else { (&sh.cols, &sh.rows) };
+        let own = own_lines.get(&i).and_then(|x| x.style);
+        // A row's own format is the first one its empty cells take, so it decides alone.
+        if rows && let Some(st) = own {
+            return !locked(st);
+        }
+        // Otherwise a cross line's locked format reaches every cell of this line it crosses
+        // (for a column, a row's format comes before the column's own).
+        if self.locked_cross.iter().any(|k| !stored.contains(k)) {
+            return false;
+        }
+        // The cells left are those under a cross line with no format. Deleting a column, they take
+        // the column's own format, which may unlock them all. Deleting a row, neither line has a
+        // format, so they take the default; when it is locked, each has to be a stored cell, and
+        // the stored ones were all checked above.
+        if !rows && own.is_some_and(|st| !locked(st)) {
+            return true;
+        }
+        // Neither line has a format, so the cells take the workbook's Normal style, which a file
+        // may have unlocked: then they all are.
+        if own.is_none() && !locked(gridcraft_model::StyleId::DEFAULT) {
+            return true;
+        }
+        let plain = stored.iter().filter(|k| !cross.get(k).is_some_and(|x| x.style.is_some())).count();
+        plain as u32 == self.plain_count
     }
 }
 
@@ -731,7 +645,10 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
     let map_cell = |c: CellRef| map_range(RangeRef::cell(c), e).map(|r| r.start);
     sh.merges = sh.merges.iter().filter_map(|m| map_range(*m, e)).filter(|m| !m.is_single()).collect();
     for cf in sh.cond_formats.iter_mut() {
-        cf.ranges = cf.ranges.iter().filter_map(|r| map_range(*r, e)).collect();
+        let before = std::mem::take(&mut cf.ranges);
+        let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|r| map_range(*r, e).map(|m| (*r, m))).collect();
+        cf.ranges = moves.iter().map(|(_, m)| *m).collect();
+        gridcraft_model::rehost_rule(cf.rule.relative_formulas_mut(), &before, &moves, e);
     }
     for er in sh.edit_ranges.iter_mut() {
         er.ranges = er.ranges.iter().filter_map(|r| map_range(*r, e)).collect();
@@ -739,7 +656,10 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
     sh.edit_ranges.retain(|er| !er.ranges.is_empty());
     sh.cond_formats.retain(|cf| !cf.ranges.is_empty());
     for dv in sh.validations.iter_mut() {
-        dv.ranges = dv.ranges.iter().filter_map(|r| map_range(*r, e)).collect();
+        let before = std::mem::take(&mut dv.ranges);
+        let moves: Vec<(RangeRef, RangeRef)> = before.iter().filter_map(|r| map_range(*r, e).map(|m| (*r, m))).collect();
+        dv.ranges = moves.iter().map(|(_, m)| *m).collect();
+        gridcraft_model::rehost_rule(dv.formulas_mut(), &before, &moves, e);
     }
     sh.validations.retain(|dv| !dv.ranges.is_empty());
     for t in sh.tables.iter_mut() {
@@ -748,7 +668,7 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
             && range.start.row <= t.range.start.row
             && range.end.row >= t.range.end.row
         {
-            shift_table_columns(t, range.start.col, range.width(), matches!(e, Edit::InsertCells { .. }));
+            t.shift_columns(range.start.col, range.width(), matches!(e, Edit::InsertCells { .. }));
         }
         t.range = map_range(t.range, e).unwrap_or_default();
     }
@@ -770,45 +690,6 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
     }
     if let Some(pa) = sh.print.print_area {
         sh.print.print_area = map_range(pa, e);
-    }
-}
-
-/// Columns inserted inside a table become new table columns (with names no other column has);
-/// deleted ones leave it.
-fn shift_table_columns(t: &mut gridcraft_model::Table, at: u32, count: u32, insert: bool) {
-    if insert {
-        if at > t.range.start.col && at <= t.range.end.col {
-            let idx = (at - t.range.start.col) as usize;
-            let mut n = t.columns.len();
-            for k in 0..count as usize {
-                let name = loop {
-                    n += 1;
-                    let name = format!("Column{n}");
-                    if !t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-                        break name;
-                    }
-                };
-                let col = gridcraft_model::TableColumn {
-                    name,
-                    totals: Default::default(),
-                    totals_label: None,
-                    formula: None,
-                    unique_name: None,
-                    xml: None,
-                };
-                t.columns.insert((idx + k).min(t.columns.len()), col);
-            }
-        }
-        return;
-    }
-    let lo = at.max(t.range.start.col);
-    let hi = at.saturating_add(count).min(t.range.end.col + 1);
-    if hi > lo {
-        let a = (lo - t.range.start.col) as usize;
-        let b = (hi - t.range.start.col) as usize;
-        if b <= t.columns.len() {
-            t.columns.drain(a..b);
-        }
     }
 }
 

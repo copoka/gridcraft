@@ -1,0 +1,432 @@
+# Status — adapter increment 1
+
+The protocol history lives on `feature/realtime-collaboration` (36 sections, closed as adapter
+source under ADR-0021 §3). This page is the short log of the app-side adapter that is being carved
+out of that branch on a reachable fork base.
+
+## §1. `crates/collab-adapter`: change sets for sheets, cells and merges (2026-12-07)
+
+Base: fork `main` `640fbf22`. Branch: `collab/adapter-increment1`. PR: `#5230` (MERGEABLE;
+its own CI does not start for a fork head).
+
+- New crate `crates/collab-adapter` (layer 4 in `xtask`): `SheetKey`, `ChangeSet`/`Op`,
+  `Document::apply_ops` (internal; callers use `Replica::author`/`apply_remote`), per-actor
+  undo/redo for cell writes.
+- Sheet operations: rename (formula and defined-name references follow) and add. Cell writes use
+  the formula-bar input rules, with the limits below; merges clear every cell but the anchor and
+  unmerge removes every intersecting merged range in full. Every commit recalculates through
+  `gridcraft_calc::Calc`, so dependent formulas agree on both replicas — except results that use
+  volatile functions (`NOW`, `RAND`), which each replica evaluates locally until those results
+  travel in the ordered set (`adapters.md`).
+- Five scenarios ported from `crates/collab-client/tests/converge.rs` by name and assertion:
+  two replicas converge on cells and formulas; a structural command lands on both; a viewer is
+  refused locally and still receives; undo reverses only its actor's step; redo puts the step back.
+  Extra cases: merge, add-sheet key stability, replay, version gap, undo conflict, wire round trip.
+  All 11 adapter tests pass.
+- `docs/collab/adapters.md` is preliminary until the `craft-libs` contracts are merged; nothing is
+  pinned by this branch.
+- Gate: the build host `agents` refused the configured key on 2026-12-07
+  (`Permission denied (publickey,password)`, both key and password paths), so `cargo xtask ci` ran
+  through the fork's CI on branch `gate/adapter-increment1` (fork PR #2): all 10 steps passed
+  (i18n-report, fmt, clippy, test — 3566 tests, doctest, assets, layers, wasm, parity, keytips),
+  including the 11 adapter tests. The gate branch differs from this head by one unrelated old-base
+  lint fix (`needless_range_loop` in `crates/ui-egui/tests/it/ref_edit.rs`), which upstream `main`
+  already changed; the final docs-only commit after that run does not change code.
+- Queue: restore access to the `agents` host and re-run `cargo xtask ci` on the PR head; the
+  upstream PR's CI still needs a maintainer to start the first run.
+
+## §2. Review round: undo pictures, peer touches, reversed ranges (2026-12-07, 23:59Z)
+
+This commit answers the seven CodeRabbit threads on `#5230` (five code, two docs); the adapter
+tests and both documents move with it.
+
+- A remote structural set now starts a new history, as a local one already did. A rename rewrites
+  the formulas in the document but not the references stored in an undo snapshot, so an undo after
+  a remote rename could bring back `#REF!`; `apply_remote` clears `undo` when `structural`.
+- `CellState` records a peer touch when a remote set writes one of its cells, so undo refuses
+  even when the peer later writes the actor's value back; a remote write still clears the redo
+  stack, so a later redo reports `NothingToRedo`. Equal final content is no longer evidence that
+  nothing happened.
+- `same_content` compares content, not the cache: a formula's (or Python cell's) `value` is
+  ignored, so a peer editing a precedent no longer produces a false `CellChanged`.
+- `CellState` carries the cell picture, `Op::RestoreCell` carries it on the wire, and
+  `restore_cell` puts it back; a write removes the picture, and undo restores it on every replica.
+- `validate_range` requires ordered endpoints, so a reversed JSON range returns `InvalidRange`
+  instead of underflowing in `count()`.
+- `docs/collab/adapters.md` says "local or remote" for structural history and names the picture
+  and cache rules; §1's convergence claim excludes volatile functions, as the plan already said.
+
+Tests: 16 in `crates/collab-adapter` (five new: recalculated formula, peer write-back, remote
+rename, picture restore, reversed range). Gate: `cargo xtask ci` on `gate/adapter-increment1`
+through the fork's CI (fork PR #3), because `agents` still refuses the key; run 47953187161
+passed all 10 steps with the 16 adapter tests, and the docs-only commit that carries this text
+does not change code.
+
+## 38. Increment 2: structural lines and sheets, and the undo image — head `39b7304d` (2026-12-08, 04:25Z)
+
+`crates/collab-adapter` now carries the structural half of the adapter on the same PR #5230
+(`collab/adapter-increment1`, base `640fbf22`, head `39b7304d`; 641 lines of code and tests, 68 of docs):
+
+- `Op::InsertLines` / `Op::DeleteLines` for rows and columns: cells shift, and every formula,
+  legacy array range, defined name and sparkline source that refers into the sheet is rewritten
+  through `gridcraft_formula::adjust`; line formats, merges, conditional formats, validations,
+  table ranges, autofilter, notes, links, cell pictures and the print area move with the lines.
+- `Op::DeleteSheet` and `Op::MoveSheet` with the app's rules: references to a deleted sheet become
+  `#REF!`, its scoped names go and later scopes shift; a move remaps the `SheetKey` order and the
+  names' scopes, and a delete refuses to leave no visible sheet.
+- `DocumentImage` (workbook plus key order) and the reserved `Op::RestoreStructure`: a structural
+  edit records the image before and after it, and undo/redo apply an image only while the document
+  still equals the recorded side. A peer's later write therefore gives
+  `EditError::StructureChanged` instead of being overwritten; a remote structural set clears the
+  receiver's history as before.
+
+Nine conformance cases cover row insert, row delete, column insert, sheet delete, sheet move,
+structural undo and redo on two replicas, a refused undo after a peer write, a wire round trip of
+a structural set and its image, and the last-sheet refusal; the crate has 25 tests.
+
+Gate: fork PR `copoka/gridcraft#4` (`gate/adapter-increment2`, `dc76a617` = `39b7304d` plus the
+old-base lint fix) passed all ten steps of `cargo xtask ci` — run 47990709653, 25 adapter tests.
+`agents` still refuses the key (`Permission denied`, no `~/.ssh/id_craft_build`, password path
+refused too). Limits recorded in
+`adapters.md`: floating objects and PivotTables are not shifted, a table does not grow its column
+list on whole-column insert, Python `xl(...)` literals are not rewritten, and an image applied over
+the wire does not carry `Sheet::preserved` or a sheet's file id.
+
+## 39. Increments 3–4: presence, the relay role check, commit and reconnect — code head `173b1776` (2026-12-08, 06:40Z)
+
+`crates/collab-adapter` now has the presence/role half and the file/reconnect half on PR #5230
+(`collab/adapter-increment1`, base `640fbf22`; code head `173b1776`, docs on top):
+
+- Presence: `PresenceKind` / `PresenceValue` (active sheet, cursor, selection, viewport), latest-wins
+  per peer and kind, snapshot on join, leave and TTL; no serde form, never in a `ChangeSet`,
+  `DocumentImage` or the version.
+- `Room`: roles and identities come from the session, `submit` assigns the author from the session,
+  a viewer gets `ApplyError::Forbidden` even past `Replica::author`, `revoke` drops writes and
+  presence, and a reserved undo/redo op is refused at the relay.
+- Commit: `Commit` is the `.xlsx` bytes plus the session version and `SheetKey` order; `commit` uses
+  the app writer, `from_commit` restores keys and version and recalculates, and `reconnect` applies
+  only the tail, treats older sets as replays, stops at the first gap and keeps local history.
+- Nine conformance cases plus a rename-after-undo regression cover presence, roles, a round trip
+  with a formula/merge/added key, tail-only catch-up, replay, a gap, snapshot plus tail, and a kept
+  undo step. The crate has 39 tests.
+
+Gate: fork PRs `copoka/gridcraft#5` and `#6` (`gate/adapter-increment3` `44f08ff4`, run
+47998301020; `gate/adapter-increment4` `47522954`, run 48002365845): all ten steps of `cargo xtask
+ci`, 39 adapter tests. `agents` still refuses the key (`Permission denied`, no
+`~/.ssh/id_craft_build`, password path refused), so the fork CI is the gate.
+
+Next: the increment-2 rewrite limits (floating objects, PivotTables, Python `xl(...)`,
+`Sheet::preserved`), then the session contracts.
+
+## 40. Increment 5: the structural limits, carried or refused (2026-12-08)
+
+The line-edit rule moved into `crates/model/src/shift.rs` (`Sheet::shift_features`,
+`Table::shift_columns`, `range_after`, `Workbook::rewrite_refs`/`rewrite_python_refs`); the
+engine's Insert/Delete commands and `crates/collab-adapter` call it, so a replicated set and an
+app command move one document.
+
+- Floating objects follow `AnchorMode` (absolute stays, move-only follows, move-and-size re-fits);
+  chart series/source and control links are rewritten. PivotTables move their anchor, `last_range`
+  and a range source; whole-column insert inside a table adds a column, delete removes the match.
+- Python `xl("…")` literals are rewritten; a deleted or resized reference makes the cached result
+  stale, so the cell becomes new code (`#BLOCKED!`).
+- `DocumentImage` records its version; `Op::RestoreStructure` from at or after the set is
+  `ApplyError::Stale`; kept file content, `file_id` and `uid` never travel — a receiver keeps its
+  own per `SheetKey`.
+- `ApplyError::Unsupported` refuses a line edit on a sheet whose kept content draws form controls
+  or OLE objects (raw VML anchors) and a Python rewrite that would not fit one cell.
+
+Eight conformance cases cover the anchor modes and rewritten series, the table column, the pivot,
+the growing literal and blocked cell, the two refusals, the provenance-keeping undo and a stale
+image; the adapter has 47 tests.
+
+Gate: fork PR `copoka/gridcraft#7` (`gate/adapter-increment5` plus the old-base `ref_edit.rs` lint
+fix), `cargo xtask ci` — run 48016343815, all ten steps, 3602 tests.
+
+`#5230` is CONFLICTING: upstream `main` `a812c942` rewrote the lines this increment moved, and the
+fork refuses a push carrying `.github/workflows` changes (`workflow` scope missing; measured on an
+update and a new branch). The merge is built as artifact
+`20261208/gridcraft-5230-increment5-on-main.patch`; queue: a maintainer or a `workflow` token
+merges `main`, then applies it (§41 closes this differently: the head leaves the engine files at
+the base and the merge is clean without it).
+
+## 41. The `main` drift on `#5230` closed without a workflow-scoped push (2026-12-08)
+
+Upstream `main` `a812c942` rewrote `crates/engine/src/cmd/sheet.rs` in place, so merging it into
+`collab/adapter-increment1` conflicted only there and in `crates/engine/src/cmd/edit/paste_special.rs`
+— the two files increment 5 had moved into `crates/model/src/shift.rs`. A merge commit carrying
+`main`'s `.github/workflows` changes cannot be pushed to the fork (the `copoka` token has no
+`workflow` scope; measured on an update and on a new branch), and a branch whose tree reverts those
+workflows would show a CI revert in the PR.
+
+The branch now leaves both engine files at its base `640fbf22` and keeps the model rule for the
+adapter. Code head `a27b8ddf` (docs on top): `git merge-tree` of `a812c942` against it is clean (`rc 0`), and the diff
+`640fbf22..HEAD` touches no `.github` file. The engine half of increment 5 is therefore absent from
+the PR rather than merged: upstream's command path keeps its own implementation, the replicated path
+uses the model rule, and moving the engine onto the model rule is the next follow-up.
+`TableColumn` gained `Default` so the inserted-column code compiles against both the branch's struct
+and upstream's (which adds `query_field_id`).
+
+Fork gate: PR `copoka/gridcraft#8`, branch `gate/adapter-increment6` (head plus the old-base
+`ref_edit.rs` lint fix), `cargo xtask ci` — run 48022034500, the gate job green in 19m51s; Nix and
+SonarCloud also green. `agents` still refuses the key. `#5230` head is the docs commit on top, 0 unresolved;
+GitHub reports it MERGEABLE. The semantic patch from the
+earlier attempt stays at `.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch` as the
+starting point for that follow-up.
+
+## 42. Increment 6: the engine half on the model rule, off the PR (2026-12-08)
+
+The Insert/Delete command path now calls the rule `crates/collab-adapter` already uses:
+`home.insertRows`/`insertColumns`, `home.deleteRows`/`deleteColumns`, Insert/Delete Cells and a
+cut-move call `Sheet::shift_features`, `Table::shift_columns`, `range_after` and
+`Workbook::rewrite_refs`; the engine's copies of the same code are gone. Four conformance cases
+build one workbook (a formula, a merge, a chart and a Python `xl(…)` literal; the row cases add a table),
+run the command and the matching `Op::InsertLines`/`Op::DeleteLines` on two copies, and compare the
+result. Two engine-side behaviours are outside the rule and the cases: line-format inheritance and
+a table's header-cell sync after a column edit.
+
+The port is on `fork:engine/adapter-increment6` (fork PR `copoka/gridcraft#9`), not on `#5230`:
+upstream `main` rewrote the two engine files in place, so a branch editing them conflicts at merge
+time, and the workflow-scoped push that would carry a merge is still refused. `#5230` therefore
+stays docs-only, `merge-tree` clean against `origin/main` (`rc 0`) and MERGEABLE with 0 unresolved.
+The engine branch is the source; the main-side patch
+`.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch` is the starting point.
+
+Gate: fork PR `#9` at `fbfa41b8` (the port, the four cases and the old-base `ref_edit.rs` lint fix),
+`cargo xtask ci` — run 48074929037, all steps green; the four `collab_parity` cases pass
+(`insert/delete_rows/columns_moves_one_document`); Nix and SonarCloud green. `agents` still refuses
+the key, so the fork CI remains the gate.
+
+Queue: (a) line-format inheritance and the table header-cell sync after a column edit are the two
+known differences between the paths; move both into the model, then the column cases can carry a
+table; (b) the maintainer-side merge applies the engine half on upstream's rewritten command files,
+then `#5230` can carry both.
+
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 43. The integration line carries the engine half of increment 6 (2026-12-08, 15:05Z)
+
+`collab/integration`, the fork's truth branch, now contains both halves. Merge commit `3752a703`
+joins the docs head `c78da13f` (`#5230`) and `engine/adapter-increment6` `fbfa41b8`; `merge-tree` of
+the two was already clean (`rc 0`) and the push is accepted because `640fbf22..3752a703` touches no
+`.github` file (the `workflow` scope is still missing). The merge adds the engine Insert/Delete path
+on the model rule, the four `collab_parity` cases with their dev-dependency, and the old-base
+`ref_edit.rs` lint fix; the adapter and model trees are unchanged from `c78da13f`.
+
+- Truth branch: `fork:collab/integration` = `3752a703`. `#5230` is left as is at `c78da13f`
+  (docs-only, MERGEABLE, 0 unresolved), so the upstream PR still merges cleanly against `origin/main`.
+- Gate: fork PR `copoka/gridcraft#10` (`gate/integration-increment6`, head `3752a703`). Nix run
+  48089520711 green; CI run 48089520554 green; SonarCloud 48089520534 green.
+- `origin/main` is now `eef35f26`. `merge-tree` of the merged head against it conflicts in
+  `crates/engine/src/cmd/edit.rs`, `cmd/sheet.rs`, `cmd/edit/paste_special.rs` and
+  `crates/ui-egui/tests/it/ref_edit.rs` — the four files the engine half rewrites, as expected from
+  §41. `c78da13f` itself is still `rc 0` against `origin/main`.
+
+Queue: (a) main-side merge of the engine half onto upstream's rewritten command files (the patch in
+`.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch` is the starting point); (b) the
+two known differences — line-format inheritance and a table's header sync after a column edit — move
+into the model; (c) session contracts in `craft-libs` and per-user history.
+
+`agents` still refuses the key (no `~/.ssh/id_craft_build`, the password path is refused too), so
+the fork CI remains the gate.
+
+## 44. Increment 6 closed on the integration line; the gate is green on the merged head (2026-12-08, 17:18Z)
+
+`collab/integration` (`83a95393`, docs on top of the content merge of `origin/main` `eef35f26`)
+passes the full fork gate. Fork PR `copoka/gridcraft#10` (`gate/integration-increment6`) reports
+`MERGEABLE`/`CLEAN` at that head, 0 unresolved threads, and all five jobs green:
+
+- CI — run 48116602535, all ten steps (25m24s); Nix 48116602510; SonarCloud 48116602555;
+  Packaging lint 48116603064; House rules 48116602630.
+- The engine half is on the line: `home.insertRows`/… and a cut-move call the model rule, and the
+  four `collab_parity` cases pass. `crates/model/src/shift.rs` carries main's rehosted
+  conditional-format and validation formulas, the GETPIVOTDATA shift and
+  `Workbook::rewrite_references` as the single reference walker.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` against `origin/main`
+  `eef35f26` clean (`rc 0`); it stays docs-only.
+- `git diff 640fbf22..83a95393 -- .github` is empty, so the branch stays pushable without the
+  `workflow` scope.
+
+Increment 6 is closed: adapter, model rule and engine command path are on one branch under one gate.
+Queue: (a) line-format inheritance and the table header-cell sync after a column edit move into the
+model, then a column case may carry a table; (b) the main-side merge of the engine half onto
+upstream's rewritten command files (patch
+`.craft/artifacts/20261208/gridcraft-5230-increment5-on-main.patch`); (c) session contracts in
+`craft-libs` and per-user history.
+
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 45. Increment 7: line format and table headers in the model (2026-12-08, 19:15Z)
+
+`Sheet::insert_lines` now carries the two behaviours that were engine-side and outside the parity
+cases. It calls `Sheet::shift_features`, gives each new line the format of the line before it (size
+and style, with `hidden`/`outline`/`collapsed` reset), and writes the new column's name into the
+header cell when a column is inserted inside a table. `Sheet::shift_features` stays the shared move
+rule: a column move reuses its insert and delete halves and inherits or names nothing. The engine's
+local `inherit_line_format` is gone; the engine Insert Rows/Columns commands and the adapter's
+`Op::InsertLines` both call the wrapper.
+
+The four `collab_parity` cases now insert after a sized row/column and carry a table on the column
+cases; adapter conformance cases assert the header cell (`Column4`) and the inherited line format
+with grouping reset. `docs/collab/adapters.md` records the rule.
+
+- Truth branch `fork:collab/integration` = `5743f1ec` (this docs section on top of the gated head).
+- Gate: fork PR `copoka/gridcraft#11` (`gate/increment7`), `cargo xtask ci` run 48133022791 on
+  `5743f1ec` — gate 34m04s, Nix 48133021486, SonarCloud 48133021667, Packaging lint 48133021515
+  and House rules 48133021607 all green; PR `MERGEABLE`/`CLEAN`, 0 unresolved.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff 640fbf22..5743f1ec -- .github` is empty, so the branch pushes without `workflow` scope.
+
+Queue: (a) the main-side merge of the engine half onto upstream's rewritten command files; (b)
+session contracts in `craft-libs` and per-user history; (c) convergence tests with tables and
+structural edits.
+
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 46. Queue (a) verified closed on the truth head (2026-12-08, 19:25Z)
+
+Queue (a) — the engine half on upstream's rewritten command files — was already carried by the
+content merge `83a95393` (§44); this pass verified it on the current head instead of redoing it.
+
+- `git diff --name-only origin/main HEAD` lists only the branch's own files (`collab-adapter/*`,
+  `model/src/shift.rs`, `engine/src/cmd/sheet.rs`, `cmd/edit/paste_special.rs`, the parity test,
+  docs, `Cargo.lock`, `xtask/src/layers.rs`) plus `.github`, which is held at the branch base.
+  `git diff --name-only 640fbf22..HEAD -- .github` is empty, so the branch still pushes without
+  the `workflow` scope.
+- The engine path is on the model rule: `home.insertRows`/`insertColumns` call
+  `Sheet::insert_lines`, delete calls `Sheet::shift_features`, cut-move and paste-special call
+  `Workbook::rewrite_refs_many`; no copy of the rule remains in engine. `cmd/edit.rs` equals main.
+- The four `collab_parity` cases were green on `5743f1ec` (CI run 48133022791, success); the head
+  `c8e5824d` is that gate plus this docs section only (`git diff 5743f1ec..c8e5824d` = STATUS.md).
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`. Fork gate PR `#11` (`gate/increment7`) at `5743f1ec`:
+  MERGEABLE/CLEAN, 0 unresolved. Stale gate PR `#10` is closed as superseded by `#11`.
+- Truth branch `fork:collab/integration` = this head.
+
+Queue: (a) closed; (b) session contracts in `craft-libs` when the revision merges, then per-user
+history; (c) convergence tests with tables and structural edits (next local increment).
+
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 47. Increment 8: convergence with tables and structural edits (2026-12-08, 21:35Z)
+
+Four ordered-session cases in `crates/collab-adapter/tests/conformance.rs`, two and three clients on
+a workbook with a table `A1:C5`, named headers, four data rows and `SUM(A2:A5)` beside it:
+
+- three clients insert a table row, insert a table column and delete a row; every peer ends at one
+  workbook, range `A1:D5`, columns `Alpha/Column4/Beta/Gamma`, the new name in its header cell and
+  the sum still `100`;
+- three clients move sheets back and forth; the key order agrees, the table stays on its sheet and
+  `Data!A1` still reads `5`;
+- a cell write ordered before a table row delete goes with the row, and a later write refuses the
+  deleter's structural undo (`StructureChanged`);
+- a later structural edit clears an earlier client's structural undo (`NothingToUndo`).
+
+The cases carry an in-process `Session` for the transport's ordered submission; version assignment
+and replay dedupe remain behind the session contract.
+
+- Truth branch `fork:collab/integration` = `45dc0800` plus this docs section. Gate PR
+  `copoka/gridcraft#12` (`gate/increment8`) at `45dc0800`: `MERGEABLE`/`CLEAN`, 0 unresolved; CI run
+  48160139749 (gate 34m40s), Nix 48160139847, SonarCloud 48160140241, Packaging lint 48160139943
+  and House rules 48160139753 green.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff --name-only 640fbf22..45dc0800 -- .github` is empty, so the branch pushes without the
+  `workflow` scope.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history; (b)
+keep `#5230` and the truth branch mergeable and close review threads.
+
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 48. Increment 9: kept drawing anchors follow a line edit (2026-12-08, 23:45Z)
+
+A row/column insert or delete no longer refuses a sheet whose kept content draws form controls or
+embedded objects. `crates/xlsx/src/kept_anchors.rs` snapshots the raw anchors before the edit
+(`snapshot_kept_drawings`) and rewrites them after it (`shift_kept_drawings`): the VML `x:Anchor`
+of each kept `<v:shape>` and its style position, and the DrawingML `from`/`to` markers of kept
+`<controls>`/`<oleObjects>`. Both call `gridcraft_model::shift::shift_object_anchor`, the rule
+modelled objects follow: absolute stays, move-only keeps its pixel size, move-and-size re-fits,
+and a deleted line collapses onto its replacement. The engine's Insert/Delete Rows/Columns
+commands and the adapter call the same helper, so the command and replicated paths move one
+drawing. A malformed anchor still refuses the set.
+
+The adapter refuses a structural undo of such a line edit (`ApplyError::Unsupported`): kept parts
+are local provenance and are not in a `DocumentImage`, so restoring one side would leave the
+drawing at the other side's coordinates. The conformance case runs a kept VML drawing with
+move-and-size, move-only and absolute shapes plus a kept control anchor on two replicas, asserts
+every anchor, and sees the structural undo refused without moving the version.
+
+- Truth branch `fork:collab/integration` = `389f35bf`; this docs section sits on top.
+- Gate: fork PR `copoka/gridcraft#13` (`gate/increment9`) at `389f35bf`: `MERGEABLE`/`CLEAN`, 0
+  unresolved; CI run 48183655522 (33m23s), Nix 48183655411, SonarCloud 48183655692, Packaging lint
+  48183655496 and House rules 48183655499 green.
+- `#5230` is unchanged at `c78da13f`: MERGEABLE, 0 unresolved, `merge-tree` clean against
+  `origin/main` `eef35f26`.
+- `git diff --name-only 640fbf22..389f35bf -- .github` is empty.
+
+Queue: (a) carry the kept anchors (or the kept parts) in a `DocumentImage` so the structural undo
+can move them back; (b) session contracts in `craft-libs` when the revision merges, then per-user
+history; (c) keep `#5230` and the truth branch mergeable and close review threads.
+`agents` still refuses the key, so the fork CI remains the gate.
+
+## 49. Increment 10: kept drawing anchors travel in a document image (2026-12-09, 02:25Z)
+
+A structural `DocumentImage` now records each sheet's raw kept-drawing anchors, and a receiver moves its own kept parts to them.
+
+- `gridcraft_xlsx::KeptDrawings` (VML `x:Anchor`, DrawingML `from`/`to` of kept `<controls>`/`<oleObjects>`) is plain serialisable data; `Document::image` fills `DocumentImage::kept` per `SheetKey`.
+- `restore_kept_drawings` writes an image's anchors into the receiver's kept parts, skipping a part it does not hold; the same helper (`snapshot`/`shift`/`restore`) is what the engine's line commands call.
+- `RestoreStructure` keeps the receiver's `preserved` parts and then moves their anchors to the image's positions; `same_image` still compares the workbook and key order only.
+- The kept parts stay local provenance, so a structural undo of a line edit on a sheet whose kept drawing moved is still refused (`Unsupported`); an image at or after its set is still `Stale`.
+
+Tests: a serialised image is applied on a replica whose VML sits at different rows and its kept part lands on the image's anchor; the increment-9 undo refusal still holds; a unit test covers the snapshot and its JSON round-trip. Local verification while the fork's Actions are off: `cargo fmt --check` clean, `clippy -p collab-adapter -p xlsx --all-targets -D warnings` clean, `cargo test -p collab-adapter --tests` 1 unit + 53 conformance pass.
+
+- Truth branch `fork:collab/integration` = `18d4a19a`; this docs section sits on top.
+- Gate: fork PR `copoka/gridcraft#14` (`gate/increment10`) at `18d4a19a`: `MERGEABLE`/`CLEAN`, 0 unresolved; Nix 48192220233, SonarCloud 48192219773, Packaging lint 48192219696 and House rules 48192219695 green. `cargo xtask ci` run 48192219730 was cancelled by a runner shutdown, its retry stayed queued, and the fork now answers `Actions has been disabled for this repository`, so #14 is not called green until the gate is re-run.
+- `#5230` unchanged at `c78da13f`: MERGEABLE, 0 unresolved, clean against `origin/main` `eef35f26`; `git diff --name-only 640fbf22..18d4a19a -- .github` is empty.
+
+Queue: (a) re-run the increment-10 gate when the fork's Actions returns; (b) carry the kept drawing parts so a structural undo can recreate them and the refusal lifts; (c) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
+
+## 50. Increment 11: the kept drawing parts travel in a document image (2026-12-09)
+
+`DocumentImage` now carries the kept drawing *parts*, so a structural undo of a line edit recreates them and the `Unsupported` refusal is lifted.
+
+- `SheetKeptDrawings` keeps `drawings` (anchors) and adds `parts: KeptDrawingParts` from `gridcraft_xlsx::snapshot_kept_parts`: the kept VML bytes and their relationships, the kept `<controls>`/`<oleObjects>` elements, and the parts and sheet relationships they reach (a kept PivotTable's `dxfs`/`numFmts` ride along, so a drawing sheet that also keeps one survives the round trip). Plain data, `serde` with empty fields skipped.
+- `Op::RestoreStructure` still calls `keep_local_provenance` for the receiver's non-drawing parts, then `gridcraft_xlsx::restore_kept_parts` installs the image's drawing over them. The image's bytes already sit at the recorded anchors, so a replica that joined from the change sets and never held a copy gains the drawing on undo. `restore_kept_anchors` stays for an image without drawing bytes.
+- `Replica::inverse` no longer refuses a structural undo of a line edit on a sheet with kept form controls or embedded objects; the `line_sheets` bookkeeping in `Step::Structure` went with the refusal. `same_image` still compares the workbook and the key order only.
+- Tests: the increment-9 two-replica line edit now undoes on both with the moved anchors back at their pre-edit rows; a new conformance case starts a peer without the kept drawing, applies the line edit and then the serialised undo set, and asserts the peer gains the VML at the undo's anchor.
+
+Gate: not run. The `agents` build host answers `Permission denied` (no `~/.ssh/id_craft_build`) and there is no local toolchain, and the fork still returns `Actions has been disabled for this repository`, so the head is **ungated**; `cargo xtask ci` and the fork PR checks must run before this is called green. `.github` is untouched; `git diff --name-only 18d4a19a..HEAD -- .github` is empty. `#5230` stays at `c78da13f` and is not touched.
+
+Queue: (a) run the increment-10/11 gate when the fork's Actions or the build host returns; (b) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
+
+## 51. Increment 11 gate, main drift and the fork's workflow limit (2026-12-11)
+
+Increment 11 now passes the full gate, and the truth branch carries the current `main`.
+
+- `agents` is reachable again. The first gate run on `c28531f4` stopped at `fmt`: one assertion in the
+  increment-11 conformance test was not wrapped; `ea749966` wraps it.
+- `origin/main` moved `eef35f26` → `2acbe102` (72 commits). The drift came in as the usual linear
+  content commit `724d8dbf` (single parent, `.github` on the branch base): tree = `origin/main` plus
+  the 33 adapter/engine/model files. Only `crates/model/src/lib.rs` conflicted (main's
+  `SheetViewZooms` export against the shift re-exports); both kept.
+- Gate on `ea749966` with the accepted pins (`CRAFT_FONTS_DIR=$HOME/craft-fonts`,
+  `CRAFT_I18N_DIR=$HOME/craft-i18n`): `cargo xtask ci` **all 10 steps passed** — i18n-report, fmt,
+  clippy, test (5648 passed / 0 failed in 105 binaries), doctest, assets, layers, wasm, parity,
+  keytips.
+- Two earlier runs are host artefacts, not code failures: one hit `No space left on device` (the
+  host disk was 100% full; a neighbouring target was cleaned, 340G free again); the unpinned rerun
+  failed two `ui-egui` interaction tests on missing glyphs (`ẞ`, `ự`) — the known host-only font
+  class, green with the pins.
+- `#5230` stays at `c78da13f`, 13 review threads all resolved. After the drift GitHub reports it
+  `CONFLICTING`: without the `workflow` scope the fork cannot bring `origin/main`'s workflow commits
+  into its ancestry, so GitHub keeps re-merging from `640fbf22` and a linear content commit does not
+  change that. A resolved tree (`a5634ccd`) was pushed and reverted because GitHub stayed dirty; a
+  maintainer merges with a manual resolution, or the branch needs a workflow-scoped rebase. Never
+  return `.github` to the PR tree just to clear the flag.
+- Fork gate PR `#15` (`gate/increment11`) is `MERGEABLE`/`CLEAN`; `#12`–`#14` are closed as
+  superseded.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history; (b)
+`#5230` manual merge or a workflow-scoped rebase; (c) close review threads on new heads.
