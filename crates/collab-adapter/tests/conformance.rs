@@ -1001,7 +1001,8 @@ fn a_structural_undo_recreates_a_kept_drawing_the_peer_never_held() {
     // ever reading the sheet's kept drawing (a replica built from the change sets, not a commit).
     let mut ann = Replica::new("ann", Role::Editor, kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0"));
     let mut bob = Replica::new("bob", Role::Editor, Workbook::new());
-    let insert = ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
+    let insert =
+        ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
     bob.apply_remote(&insert).expect("the peer applies the line edit");
     assert!(bob.workbook().sheet(0).and_then(|sheet| sheet.preserved.as_ref()).is_none(), "the peer began without the kept drawing");
 
