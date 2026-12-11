@@ -455,3 +455,29 @@ refused by the same rule, so `#5230` stays at `c78da13f`.
 Queue: (a) a workflow-scoped token or the maintainer's manual merge is the only way to move
 `#5230` onto `2acbe102` — recorded once, 2026-12-11; (b) session contracts in `craft-libs`, then
 per-user history; (c) keep truth/`#15` green on the next drift.
+
+## 53. `main` drift to `00b7365e` on the truth line (2026-12-11)
+
+`origin/main` moved `2acbe102` → `00b7365e` (two commits, macOS nightly packaging). The truth
+branch carries it as the usual single-parent content commit `21edde0f` (parent `b6617449`): tree
+= `origin/main` plus the 20 adapter/engine/model/docs files, `.github` byte-identical to the
+branch base (`git diff b6617449 HEAD -- .github` empty), so the fork accepts the push without
+the `workflow` scope.
+
+- Conflicts: `packaging/macos/nightly-lib.sh`, `nightly-sign.sh`, `nightly-verify.sh`,
+  `nightly.sh` took main's version (the branch had carried the `2acbe102` copies unchanged);
+  `Cargo.lock`, `crates/engine/src/cmd/edit/paste_special.rs`,
+  `crates/engine/src/cmd/sheet.rs`, `crates/model/src/lib.rs`, `crates/xlsx/Cargo.toml` and
+  `crates/xlsx/src/lib.rs` took the branch version, because main did not touch them after
+  `2acbe102` and the branch versions are main plus the adapter and kept-parts work.
+  `packaging/macos/package.sh` auto-merged to main.
+- Gate on `21edde0f` with the accepted pins: `cargo xtask ci` all 10 steps passed —
+  i18n-report, fmt, clippy, test (5647 passed / 0 failed, 105 result lines), doctest, assets,
+  layers, wasm, parity (282/296), keytips.
+- Push: `fork:collab/integration` `b6617449..21edde0f` accepted.
+- `#5230` is untouched at `c78da13f` (platform CONFLICTING, §52); `#15`
+  (`gate/increment11`, `a9d86e64`) is unchanged.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
+(b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
+each drift repeats the command-file conflicts while the line has no merge parent.
