@@ -430,3 +430,28 @@ Increment 11 now passes the full gate, and the truth branch carries the current 
 
 Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history; (b)
 `#5230` manual merge or a workflow-scoped rebase; (c) close review threads on new heads.
+
+## 52. `#5230` cannot be reparented onto `2acbe102` without the `workflow` scope (2026-12-11, 18:05Z)
+
+The fork-sync route to a mergeable `#5230` is refused by the platform, not the adapter:
+`POST merge-upstream` (Sync fork) answers **422** (`.../actions.lock without workflow scope`) even
+though `640fbf22` is an ancestor of `2acbe102`; the dedicated SSH deploy key is refused with the
+same rule on a branch carrying `640fbf22..2acbe102`; a Git Data API ref to `2acbe102` answers
+**404** (not in the fork's object base); token scopes are `gist, read:org, repo`, no `workflow`.
+So the branch cannot gain `2acbe102`, the merge-base with `origin/main` stays `640fbf22`, and
+GitHub keeps `#5230` CONFLICTING whatever the tree says. The content-resolved tree was already
+pushed and reverted (§51) and is not re-pushed.
+
+Candidate for the record: `rebuild/5230-on-2acbe102` `32024f29` — one commit, parent `2acbe102`,
+tree = `main` + the 20 adapter/engine/model/docs files from truth `a9d86e64`, `.github` from
+`2acbe102` (the commit changes no workflow file). `cargo xtask ci`: **all 10 steps, 5648 passed /
+0 failed, 105 binaries**, with the font/i18n pins; the code is byte-identical to the gated
+`ea749966`, only `.github` and a docs section differ. The push to `collab/adapter-increment1` is
+refused by the same rule, so `#5230` stays at `c78da13f`.
+
+- Truth `fork:collab/integration` = this docs commit on `a9d86e64`; code is the gated `ea749966`.
+- `#15` (`gate/increment11`) is unchanged, still `MERGEABLE`/`CLEAN`; `#5230` has 0 unresolved.
+
+Queue: (a) a workflow-scoped token or the maintainer's manual merge is the only way to move
+`#5230` onto `2acbe102` — recorded once, 2026-12-11; (b) session contracts in `craft-libs`, then
+per-user history; (c) keep truth/`#15` green on the next drift.
