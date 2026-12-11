@@ -481,3 +481,30 @@ the `workflow` scope.
 Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
 (b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
 each drift repeats the command-file conflicts while the line has no merge parent.
+
+## 54. `main` drift to `03dafaa5` on the truth line (2026-12-11)
+
+`origin/main` moved `00b7365e` → `03dafaa5` (one commit, `#5339`: native Intel and Apple
+silicon macOS updates, which re-pins the craft-libs revision). The truth branch carries it as
+the usual single-parent content commit `0c8f95a0` (parent `0b39871c`): tree = `origin/main` plus
+the adapter, engine, model, xlsx, docs and `xtask` files of the truth line; `.github` is
+byte-identical to the branch base (`git diff 640fbf22 0c8f95a0 -- .github` empty), so the fork
+accepts the push without the `workflow` scope.
+
+- Conflicts: `Cargo.lock` and the craft-libs re-pin in `Cargo.toml`,
+  `apps/gridcraft-web/Cargo.toml`, `apps/gridcraft/Cargo.toml`, `crates/mcp/Cargo.toml` and
+  `crates/ui-egui/Cargo.toml` took main's versions (`8fa4db64` → `842aedc3`); the lock keeps the
+  branch's `gridcraft-collab-adapter` package, the engine dependency and the xlsx `serde` edge,
+  re-added on top of main's lock (`cargo metadata --locked` accepted it). `paste_special.rs`,
+  `crates/engine/src/cmd/sheet.rs`, `crates/model/src/lib.rs` and `crates/xlsx/src/lib.rs` kept
+  the truth versions, because main did not touch them in this range.
+- Gate on `0c8f95a0` with the accepted pins: `cargo xtask ci` all 10 steps passed —
+  i18n-report, fmt, clippy, test (5648 passed / 0 failed, 105 result lines), doctest, assets,
+  layers, wasm, parity (282/296), keytips.
+- Push: `fork:collab/integration` `0b39871c..0c8f95a0` accepted.
+- `#5230` is untouched at `c78da13f` (platform CONFLICTING, §52); `#15`
+  (`gate/increment11`, `a9d86e64`) is unchanged.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
+(b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
+each drift repeats the command-file conflicts while the line has no merge parent.
