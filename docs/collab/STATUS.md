@@ -400,3 +400,33 @@ Queue: (a) re-run the increment-10 gate when the fork's Actions returns; (b) car
 Gate: not run. The `agents` build host answers `Permission denied` (no `~/.ssh/id_craft_build`) and there is no local toolchain, and the fork still returns `Actions has been disabled for this repository`, so the head is **ungated**; `cargo xtask ci` and the fork PR checks must run before this is called green. `.github` is untouched; `git diff --name-only 18d4a19a..HEAD -- .github` is empty. `#5230` stays at `c78da13f` and is not touched.
 
 Queue: (a) run the increment-10/11 gate when the fork's Actions or the build host returns; (b) session contracts in `craft-libs` when the revision merges, then per-user history; keep `#5230`/`#14` mergeable.
+
+## 51. Increment 11 gate, main drift and the fork's workflow limit (2026-12-11)
+
+Increment 11 now passes the full gate, and the truth branch carries the current `main`.
+
+- `agents` is reachable again. The first gate run on `c28531f4` stopped at `fmt`: one assertion in the
+  increment-11 conformance test was not wrapped; `ea749966` wraps it.
+- `origin/main` moved `eef35f26` → `2acbe102` (72 commits). The drift came in as the usual linear
+  content commit `724d8dbf` (single parent, `.github` on the branch base): tree = `origin/main` plus
+  the 33 adapter/engine/model files. Only `crates/model/src/lib.rs` conflicted (main's
+  `SheetViewZooms` export against the shift re-exports); both kept.
+- Gate on `ea749966` with the accepted pins (`CRAFT_FONTS_DIR=$HOME/craft-fonts`,
+  `CRAFT_I18N_DIR=$HOME/craft-i18n`): `cargo xtask ci` **all 10 steps passed** — i18n-report, fmt,
+  clippy, test (5648 passed / 0 failed in 105 binaries), doctest, assets, layers, wasm, parity,
+  keytips.
+- Two earlier runs are host artefacts, not code failures: one hit `No space left on device` (the
+  host disk was 100% full; a neighbouring target was cleaned, 340G free again); the unpinned rerun
+  failed two `ui-egui` interaction tests on missing glyphs (`ẞ`, `ự`) — the known host-only font
+  class, green with the pins.
+- `#5230` stays at `c78da13f`, 13 review threads all resolved. After the drift GitHub reports it
+  `CONFLICTING`: without the `workflow` scope the fork cannot bring `origin/main`'s workflow commits
+  into its ancestry, so GitHub keeps re-merging from `640fbf22` and a linear content commit does not
+  change that. A resolved tree (`a5634ccd`) was pushed and reverted because GitHub stayed dirty; a
+  maintainer merges with a manual resolution, or the branch needs a workflow-scoped rebase. Never
+  return `.github` to the PR tree just to clear the flag.
+- Fork gate PR `#15` (`gate/increment11`) is `MERGEABLE`/`CLEAN`; `#12`–`#14` are closed as
+  superseded.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history; (b)
+`#5230` manual merge or a workflow-scoped rebase; (c) close review threads on new heads.
