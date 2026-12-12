@@ -626,3 +626,30 @@ a build without the feature has no room, no panel and no gate.
 
 Limits: the relay is the in-process `MockHub`; the transport (WebSocket, JWT, journal) is the next
 increment, and a viewer joining a room with history adopts the room's copy, not its own file.
+
+## 59. `main` drift check to `a13d6261` (2026-12-12)
+
+The drift run `gridcraft-main-drift-20261212d` measured `origin/main` at `a13d6261` (ahead 67 /
+behind 1711 from `640fbf22`) and found the content already on the truth line: `a13d6261` is the
+same tip that `3959cf1d` brought in (§55), and `main` has not moved since.
+
+- `git diff --name-status collab/integration origin/main` lists only the branch's own files plus the
+  `.github` tree the fork holds at its base; every `main`-owned file (including `README.md`) is
+  byte-identical in truth.
+- The three-way merge still reports 36 stages in the 12 command/dependency files because the truth
+  line has no merge parent and its merge-base is `640fbf22`. Resolving every conflict from the
+  truth side (`--ours`) and restoring `.github` from truth produces a tree identical to
+  `d9928ad5`; no file changes and no commit is created.
+- The measured conclusion is that the 1711 "behind" is ancestry only. Fixing the ancestry would
+  require pushing `main`'s workflow commits to the fork, which the `actions.lock` rule rejects
+  (measured 2026-12-11); the linear content line stays the only accepted form.
+- `fork:collab/integration` is already at `d9928ad5`; nothing to push. `#5230` (`c67cb589`) and
+  `#15` are untouched.
+
+Gate: `cargo xtask ci` on `agents` over this tree with `CRAFT_FONTS_DIR=$HOME/craft-fonts`,
+`CRAFT_I18N_DIR=$HOME/craft-i18n` and `umask 022` — all 10 steps passed (5652 tests, 0 failed;
+parity 282/296).
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) the room transport
+(`MockHub` → WebSocket/JWT with journal and snapshots); (c) `#5230` manual merge or a
+workflow-scoped rebase.
