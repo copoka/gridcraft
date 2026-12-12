@@ -2,7 +2,7 @@ use craft_live::{
     Access, Body, ConversationError, Conversations, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome,
     ReplicaId, Role, Sequence, Session, TextError, Texts,
 };
-use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, SubmitError, TextDraft, cell_text_id};
+use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, Snapshot, SubmitError, TextDraft, cell_text_id};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
 use gridcraft_core::{CellRef, Value};
 
@@ -651,4 +651,95 @@ fn a_per_user_undo_after_a_chunked_snapshot_lands_on_the_next_version() {
     for (at, value) in [("A1", 1.0), ("B1", 2.0), ("C1", 3.0)] {
         assert_eq!(bob_replica.value(SheetKey(0), at), Some(Value::Number(value)), "ann's {at} survived bob's undo");
     }
+}
+
+/// A workbook big enough that its snapshot does not fit one transport frame: the relay's own
+/// split and the assembler's inverse, measured instead of the 16-byte parts the other cases use.
+///
+/// Env-gated like the adapter's big-workbook case: without `CRAFT_BIG_WORKBOOK=1` it returns at
+/// once and says it skipped.
+#[test]
+#[allow(clippy::disallowed_methods)] // a native-only measurement: the clock is read off wasm
+fn the_relay_splits_a_real_oversized_workbook_snapshot_into_frames() {
+    if std::env::var("CRAFT_BIG_WORKBOOK").as_deref() != Ok("1") {
+        eprintln!("skipped the oversized workbook snapshot; set CRAFT_BIG_WORKBOOK=1 to measure it");
+        return;
+    }
+    const ROWS: u32 = 10_000;
+    const COLS: u32 = 3;
+    const PAD: usize = 600;
+    const PART: usize = 4 * 1024 * 1024;
+
+    let document = DocumentId::new("bigbook");
+    let relay = LiveRelay::with_snapshot_part(document.clone(), 1, PART);
+    let joined = Session::join(&relay, &document, &JoinRequest { display: "seed".into(), role: Role::Edit, resume: Join::New })
+        .expect("the relay admits the seed");
+    let session = joined.session;
+    let mut seed = Replica::blank("seed", Role::Edit);
+    // One set fills the sheet with 30 000 text cells of about 600 bytes: enough volume for the
+    // snapshot, not a formula workload. The set stays one order of magnitude below the capture's
+    // quadratic de-duplication so the seeding time measures the transport, not the test.
+    let text = |row: u32, col: u32| format!("r{row}c{col}-{}", "x".repeat(PAD));
+    let ops: Vec<Op> = (0..ROWS)
+        .flat_map(|row| (0..COLS).map(move |col| Op::Cell { sheet: SheetKey(0), at: CellRef::new(row, col), input: CellInput::Auto(text(row, col)) }))
+        .collect();
+    let started = std::time::Instant::now();
+    seed.submit(&relay, &document, &session, "seed", ops).expect("the seed set is sequenced");
+    // A second set moves the compaction point above the big one, so the big document is the
+    // snapshot a joiner below the base receives.
+    let small = vec![Op::Cell { sheet: SheetKey(0), at: CellRef::new(ROWS + 4, 0), input: CellInput::Auto("after".into()) }];
+    seed.submit(&relay, &document, &session, "seed", small).expect("the room moves past the big set");
+    let seed = started.elapsed();
+
+    let late = Session::join(&relay, &document, &JoinRequest { display: "late".into(), role: Role::Edit, resume: Join::After(Sequence(0)) })
+        .expect("the relay admits the late peer");
+    let tail = late.tail;
+    let mut slices = Vec::new();
+    let (mut version, mut total) = (None, None);
+    for entry in &tail {
+        let Body::Frame(frame) = &entry.body else { continue };
+        let bytes = frame.bytes();
+        if !bytes.starts_with(b"GCSP") {
+            continue;
+        }
+        assert!(bytes.len() <= PART + 20, "a part stays within its payload plus the 20-byte header");
+        assert!(bytes.len().div_ceil(3) * 4 < 16 * 1024 * 1024, "a part stays under the 16 MiB frame limit on the wire");
+        let at = u64::from_be_bytes(bytes[4..12].try_into().expect("a version"));
+        let index = u32::from_be_bytes(bytes[12..16].try_into().expect("an index"));
+        let count = u32::from_be_bytes(bytes[16..20].try_into().expect("a total"));
+        match version {
+            None => version = Some(at),
+            Some(seen) => assert_eq!(seen, at, "every part carries the base version"),
+        }
+        match total {
+            None => total = Some(count),
+            Some(seen) => assert_eq!(seen, count, "every part carries the same total"),
+        }
+        assert_eq!(index as usize, slices.len(), "the parts arrive in order");
+        slices.push(bytes[20..].to_vec());
+    }
+    let count = total.expect("the join carries a split snapshot");
+    assert!(count >= 2, "the snapshot does not fit one part");
+    assert_eq!(tail.len(), count as usize + 1, "the split snapshot and the retained set");
+
+    let assembled: Vec<u8> = slices.concat();
+    let snapshot = Snapshot::decode(&assembled).expect("the assembled bytes are a snapshot");
+    assert_eq!(snapshot.image.version, 1, "the snapshot installs the base version");
+    assert_eq!(snapshot.image.workbook.sheets.len(), 1);
+    assert_eq!(snapshot.image.workbook.sheets[0].cells.iter().count(), (ROWS * COLS) as usize);
+    let mut replica = Replica::blank("late", Role::Edit);
+    replica.apply_snapshot(snapshot).expect("the assembled snapshot installs");
+    assert_eq!(replica.version(), 1);
+    assert_eq!(replica.value(SheetKey(0), "C10000"), Some(Value::text(text(ROWS - 1, COLS - 1))), "the last seeded cell arrived");
+    let retained = command_tail(&tail[count as usize..]);
+    replica.apply_entries(&retained).expect("the retained set applies after the parts");
+    assert_eq!(replica.version(), 2);
+    assert_eq!(replica.value(SheetKey(0), "A10005"), Some(Value::text("after")));
+
+    eprintln!(
+        "BIG_WORKBOOK_SPLIT cells={} parts={count} payload_max={PART} assembled_bytes={} seed_ms={:.1}",
+        ROWS * COLS,
+        assembled.len(),
+        seed.as_secs_f64() * 1000.0,
+    );
 }
