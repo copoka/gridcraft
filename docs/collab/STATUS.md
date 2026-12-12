@@ -957,3 +957,31 @@ and no lock, behind `collab` (truth line `collab/integration`, code `826a32d8`).
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the egui formula bar's commit onto this surface (skipping the ordered
 feed for the text target), then the next RFC-0020 slice.
+
+## 70. Increment 24: the formula bar's commit enters the text surface (2026-12-12)
+
+Increment 24 wires the egui formula bar's commit onto the room's lock-free `Texts` surface: a
+`cell.set`/`range.fill` entry becomes one text run and the ordered feed skips that address, behind
+`collab` (truth line `collab/integration`, code `fd173155`).
+
+- **Shell hook.** A commit that started in the formula bar (`EditState::from_formula_bar`) queues a
+  neutral `collab::TextEntry` — one cell, or the selection range for a fill — in
+  `SheetApp::text_entries`; in-cell typing and array entries stay on the ordered feed. The engine
+  command still runs locally, so the sheet changes exactly as before.
+- **Room.** The shell drains the queue on its tick, resolves the sheet key and enters the string
+  through `LiveRoom::set_cell_text`/`set_range_text` (the `TextDraft::replace` path from increment
+  23). The room records the address as a text target and its next ordered feed drops that address's
+  `Cell`/`SetStyle`/`SetPython`, so the entry moves no version and takes no lock; the next ordered
+  set still lands at `head + 1`. A viewer or commenter queues nothing (the hook checks the room's
+  access before it queues), and the transport refuses the same text call.
+- **Tests.** App room 18 (17 before: the hook's entry, its skipped target, the peer's read, and the
+  next ordered set still at the head), UI 3 (2 before: a formula-bar cell queues one entry, a range
+  fill queues the block, in-cell typing queues none, a viewer queues none); adapter conformance 66
+  and server integration 25 unchanged.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5705 tests run / 5705 passed, 0 failed, 5 skipped; parity
+  282/296). Feature runs with `collab`: app room 18/18, UI 3/3. Pushed to
+  `fork:collab/integration`; `#5230` (`c67cb589`) untouched, pin `bd573ed6` and `.github` untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the next RFC-0020 slice.
