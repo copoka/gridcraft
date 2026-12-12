@@ -230,6 +230,8 @@ impl SheetApp {
         };
         match r {
             Ok(_) => {
+                #[cfg(feature = "collab")]
+                self.queue_text_entry(&ed, fill_selection, array, &text);
                 if dr != 0 || dc != 0 {
                     self.move_after_enter(dr, dc);
                 }
@@ -243,6 +245,25 @@ impl SheetApp {
                 false
             }
         }
+    }
+
+    /// A formula-bar commit is also a lock-free text entry: queue the string for the room's shell,
+    /// which enters it through `Texts` and skips the ordered feed for the address. Nothing is
+    /// queued without a room, for a viewer or commenter (their command is refused before this
+    /// point anyway), or for an array entry, which is not one scalar text.
+    #[cfg(feature = "collab")]
+    fn queue_text_entry(&mut self, ed: &editor::EditState, fill_selection: bool, array: bool, text: &str) {
+        if array || !ed.from_formula_bar || !self.collab.as_ref().is_some_and(|view| view.can_edit()) {
+            return;
+        }
+        let Some(d) = self.session.active() else { return };
+        let Some(sheet) = d.wb.sheet(ed.sheet) else { return };
+        let entry = if fill_selection {
+            crate::collab::TextEntry::Range { sheet: sheet.name.clone(), range: d.selection.current().a1(), text: text.to_owned() }
+        } else {
+            crate::collab::TextEntry::Cell { sheet: sheet.name.clone(), at: ed.cell.a1(), text: text.to_owned() }
+        };
+        self.text_entries.push(entry);
     }
 
     /// After a command, keeps the open draft on its own sheet: a sheet inserted, deleted or moved

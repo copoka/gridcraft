@@ -18,8 +18,10 @@
 //!
 //! What travels: cell values and formulas, merges, cell formatting (as a style value the peer
 //! interns, never as a workbook-local id), cell pictures, Python cells (code and kept result),
-//! and sheet structure. A text value that the formula bar would parse as a number is still
-//! skipped rather than retyped, and a remote set clears the local undo history because the
+//! and sheet structure. A formula-bar entry also goes onto the lock-free `Texts` surface, and the
+//! ordered feed skips that address for the tick, so the entry moves no version and takes no lock.
+//! A text value that the formula bar would parse as a number is still skipped rather than
+//! retyped, and a remote set clears the local undo history because the
 //! replica's images are the only structural history the room holds. Catch-up after the relay
 //! compacted its journal is a snapshot installed in one step, so no change is lost and no version
 //! moves.
@@ -170,6 +172,17 @@ pub(crate) struct LiveRoom {
     /// The character runs this room has written, by text id. The engine is the merge authority;
     /// the draft only names the ids a later delete tombstones.
     drafts: BTreeMap<TextId, TextDraft>,
+    /// Addresses a formula-bar entry just wrote on the text surface. The next ordered feed skips
+    /// their content and style: the entry travels lock-free, so replaying it as a set would move
+    /// the version and take a lock the contract keeps free.
+    text_targets: Vec<TextTarget>,
+}
+
+/// One address whose text this room entered through `Texts`; a range covers every cell in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextTarget {
+    sheet: SheetKey,
+    range: RangeRef,
 }
 
 impl LiveRoom {
@@ -216,6 +229,7 @@ impl LiveRoom {
             messages: Vec::new(),
             replica_id: joined.replica,
             drafts: BTreeMap::new(),
+            text_targets: Vec::new(),
         })
     }
 
@@ -255,6 +269,12 @@ impl LiveRoom {
 
     pub fn actor(&self) -> &str {
         &self.actor
+    }
+
+    /// The room's key for a sheet name, as the replica holds it. The shell resolves a formula-bar
+    /// entry's sheet name through this before entering the text.
+    pub fn sheet_key(&self, name: &str) -> Option<SheetKey> {
+        self.replica.sheet_key(name)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -414,6 +434,7 @@ impl LiveRoom {
         let ops = self.draft(&id).replace(text);
         let resolved = self.apply_text(&id, &ops)?;
         self.replica.apply_cell_text(sheet, &at.a1(), &resolved).map_err(relay_error)?;
+        self.text_targets.push(TextTarget { sheet, range: RangeRef::cell(at) });
         Ok(Some(self.replica.workbook().clone()))
     }
 
@@ -427,6 +448,7 @@ impl LiveRoom {
         let ops = self.draft(&id).replace(text);
         let resolved = self.apply_text(&id, &ops)?;
         self.replica.apply_range_text(sheet, &range.a1(), &resolved).map_err(relay_error)?;
+        self.text_targets.push(TextTarget { sheet, range });
         Ok(Some(self.replica.workbook().clone()))
     }
 
@@ -490,9 +512,15 @@ impl LiveRoom {
         if self.replay_after(self.replica.version())? {
             return Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false });
         }
-        // Feed: only a real difference is published.
+        // Feed: only a real difference is published. An address a formula-bar entry just wrote on
+        // the text surface is skipped for this tick: the entry travels lock-free, so an ordered
+        // set replaying it would move the version and take a lock the contract keeps free.
         let next = self.replica.next_sheet_key().0;
-        let ops = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
+        let mut ops = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
+        if !self.text_targets.is_empty() {
+            let targets = std::mem::take(&mut self.text_targets);
+            ops.retain(|op| !text_target_skipped(op, &targets));
+        }
         if ops.is_empty() {
             return Ok(Tick::default());
         }
@@ -650,6 +678,16 @@ fn submit_error(error: SubmitError) -> LiveError {
 
 fn entries_error(error: gridcraft_collab_adapter::EntryError) -> LiveError {
     relay_error(error)
+}
+
+/// Whether an ordered op replays content that a formula-bar entry already wrote on the text
+/// surface. Only the entry's own address is skipped, and only for the tick that follows it.
+fn text_target_skipped(op: &Op, targets: &[TextTarget]) -> bool {
+    let (sheet, at) = match op {
+        Op::Cell { sheet, at, .. } | Op::SetStyle { sheet, at, .. } | Op::SetPython { sheet, at, .. } => (*sheet, *at),
+        _ => return false,
+    };
+    targets.iter().any(|target| target.sheet == sheet && target.range.contains(at))
 }
 
 /// The ordered change set that turns `from` into `to` under the replica's sheet keys.
@@ -1181,6 +1219,43 @@ mod tests {
         assert_eq!(com.set_cell_text(sheet, at, "!"), Err(LiveError::Viewer), "a commenter cannot enter a cell text");
         let range = RangeRef::parse("A1:B1").expect("a range address");
         assert_eq!(com.set_range_text(sheet, range, "x\ty"), Err(LiveError::Viewer), "nor a range block");
+    }
+
+    #[test]
+    fn a_formula_bar_entry_skips_the_ordered_feed_for_its_target() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let joined = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+        let before = ann.version();
+
+        // The formula bar commits locally and the shell enters the same string on the text
+        // surface. The engine now carries the entry plus the automatic format the local parse
+        // derived; the ordered feed must not replay either for that address.
+        let mut committed = joined.clone();
+        let bold = committed.styles.intern(Style { font: gridcraft_engine::model::Font { bold: true, ..Default::default() }, ..Default::default() });
+        let mut written = cell("A1", "hello");
+        written.style = bold;
+        Arc::make_mut(&mut committed.sheets[0]).set_cell(at, written);
+        ann.set_cell_text(sheet, at, "hello").expect("the formula-bar entry");
+
+        let tick = ann.tick(&committed).expect("feed");
+        assert!(!tick.published, "the entry's target is not replayed as an ordered set");
+        assert_eq!(ann.version(), before, "the entry moves no ordered version");
+        assert!(ann.text_targets.is_empty(), "the skip is spent by the tick");
+
+        // The peer converges by reading the text surface, exactly as after any entry.
+        assert_eq!(bob.read_cell_text(sheet, at).expect("read").as_deref(), Some("hello"));
+        let adopted = bob.adopt_cell_text(sheet, at).expect("pull").expect("a text");
+        assert_eq!(value(&adopted, "A1"), Some(Value::text("hello")));
+
+        // The entry took no lock: the next ordered set still lands at the relay's head.
+        let mut changed = adopted;
+        Arc::make_mut(&mut changed.sheets[0]).set_cell(CellRef::parse("B1").expect("cell address"), cell("B1", "2"));
+        assert!(bob.tick(&changed).expect("feed").published);
+        assert_eq!(bob.version(), before + 1, "the text entry held no ordered slot");
     }
 
     #[test]

@@ -51,6 +51,19 @@ pub struct Share {
     pub error: Option<String>,
 }
 
+/// A formula-bar commit the shell should carry on the room's lock-free text surface instead of
+/// the ordered journal. The commit itself still runs its engine command locally; the shell drains
+/// this queue on its own tick and enters the same string through `Texts`, then skips the ordered
+/// feed for the address so the entry moves no version and takes no lock. A viewer or commenter
+/// never queues one: the document command is refused before the commit returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEntry {
+    /// One cell, as its formula-bar string.
+    Cell { sheet: String, at: String, text: String },
+    /// A tab-separated block over the selection (`range.fill`).
+    Range { sheet: String, range: String, text: String },
+}
+
 /// One message in the room's conversation, as the relay reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -251,7 +264,9 @@ mod tests {
     use super::*;
 
     fn app(access: Option<Access>) -> SheetApp {
-        let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+        let mut session = gridcraft_engine::Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, crate::Services::default());
         app.collab = access.map(|access| View {
             document: "room".into(),
             me: "ann".into(),
@@ -283,5 +298,39 @@ mod tests {
         assert!(refuse_viewer_edit(&editor, "cell.set").is_none());
         let single_user = app(None);
         assert!(refuse_viewer_edit(&single_user, "cell.set").is_none());
+    }
+
+    #[test]
+    fn a_formula_bar_commit_queues_a_text_entry() {
+        let mut editor = app(Some(Access::Edit));
+        editor.begin_edit(Some("hello".into()), true);
+        assert!(editor.commit_edit(0, 0, false, false));
+        assert_eq!(
+            editor.text_entries,
+            vec![TextEntry::Cell { sheet: "Sheet1".into(), at: "A1".into(), text: "hello".into() }],
+            "a formula-bar cell commit is queued for the room's text surface"
+        );
+
+        // Ctrl+Enter over a selection is one range block, so the queue carries the range.
+        editor.run("selection.set", serde_json::json!({"range": "A1:B2"})).expect("select the block");
+        editor.begin_edit(Some("x\ty\n1\t2".into()), true);
+        assert!(editor.commit_edit(0, 0, false, true));
+        assert_eq!(
+            editor.text_entries.last(),
+            Some(&TextEntry::Range { sheet: "Sheet1".into(), range: "A1:B2".into(), text: "x\ty\n1\t2".into() }),
+            "a range fill is queued as one text"
+        );
+
+        // Typing in the cell itself stays on the ordered feed: no text entry is queued.
+        editor.begin_edit(Some("typed".into()), false);
+        assert!(editor.commit_edit(0, 0, false, false));
+        assert_eq!(editor.text_entries.len(), 2, "an in-cell entry queues no text");
+
+        // A viewer's entry never reaches the text surface: the hook refuses it, and the transport
+        // refuses the same call, so no room write is queued.
+        let mut viewer = app(Some(Access::View));
+        viewer.begin_edit(Some("nope".into()), true);
+        let _ = viewer.commit_edit(0, 0, false, false);
+        assert!(viewer.text_entries.is_empty(), "a viewer queues no text entry");
     }
 }

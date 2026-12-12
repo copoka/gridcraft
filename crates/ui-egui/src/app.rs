@@ -34,6 +34,8 @@ impl SheetApp {
             chrome: Chrome::default(),
             #[cfg(feature = "collab")]
             collab: None,
+            #[cfg(feature = "collab")]
+            text_entries: Vec::new(),
             views: HashMap::new(),
             editor: None,
             text_box_editor: None,

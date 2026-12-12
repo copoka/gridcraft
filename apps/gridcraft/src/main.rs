@@ -112,6 +112,7 @@ impl App {
                 }
             }
         }
+        self.enter_queued_text();
         let Some(room) = self.live.as_mut() else { return };
         if room.link() != live::Link::Live
             && let Err(error) = room.reconnect()
@@ -230,6 +231,34 @@ impl App {
             share,
             conversation,
         });
+    }
+
+    /// Enter the formula-bar commits the UI queued on the room's lock-free text surface. The room
+    /// records each target, so its next ordered feed skips that address: the entry moves no
+    /// version and takes no lock. An entry for a sheet the room does not hold is dropped with a
+    /// debug line; without a room the queue is drained and the ordered feed carries the edit.
+    fn enter_queued_text(&mut self) {
+        let entries = std::mem::take(&mut self.app.text_entries);
+        if entries.is_empty() {
+            return;
+        }
+        let Some(room) = self.live.as_mut() else { return };
+        for entry in entries {
+            let entered = match entry {
+                gridcraft_ui_egui::collab::TextEntry::Cell { sheet, at, text } => {
+                    room.sheet_key(&sheet).zip(gridcraft_engine::core::CellRef::parse(&at)).map(|(key, at)| room.set_cell_text(key, at, &text))
+                }
+                gridcraft_ui_egui::collab::TextEntry::Range { sheet, range, text } => room
+                    .sheet_key(&sheet)
+                    .zip(gridcraft_engine::core::RangeRef::parse(&range))
+                    .map(|(key, range)| room.set_range_text(key, range, &text)),
+            };
+            match entered {
+                Some(Err(error)) => log::debug!("collab: the formula-bar entry was not entered: {error}"),
+                None => log::debug!("collab: the formula-bar entry names a sheet the room does not know"),
+                Some(Ok(_)) => {}
+            }
+        }
     }
 }
 

@@ -349,12 +349,12 @@ increment 15 `GRIDCRAFT_LIVE_URL`/`_TOKEN` the relay).
 
 | piece | what it does |
 |---|---|
-| `apps/gridcraft/src/live.rs` | `LiveRoom`: one `Replica` per room, connected over the `craft-live` contract. A 250 ms tick pumps the relay tail (`Join::After`; the contract has no subscription yet), then diffs the engine workbook against the replica and submits one ordered set through `Replica::submit`. No difference — no publish; a `Connecting`/`Down` link refuses the tick, and a relay error marks the link down and rejoins with `Join::Session`. |
+| `apps/gridcraft/src/live.rs` | `LiveRoom`: one `Replica` per room, connected over the `craft-live` contract. A 250 ms tick pumps the relay tail on the admitted session (`Relay::tail_after`), then diffs the engine workbook against the replica and submits one ordered set through `Replica::submit`. No difference — no publish; a `Connecting`/`Down` link refuses the tick, and a relay error marks the link down and rejoins with `Join::Session`. Since increment 24 a formula-bar commit queued in `SheetApp::text_entries` is entered through `Texts` first, and the tick drops that address's `Cell`/`SetStyle`/`SetPython`, so a text entry moves no version and takes no lock. |
 | `crates/collab-server` | `LiveRelay`: the authoritative replica, the ordered journal (`Body::Frame`), locks and presence behind `Session`/`Presence`; `Server`: RFC 6455 + HS256 JWT host side; `RemoteSession`: the client half over the same traits. The app dials `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN`. The journal compacts from the front: an evicted set advances a base replica, and a client that resumes below the compaction point receives a `Snapshot` frame (`Replica::apply_snapshot`) before the remaining tail. Compaction keeps every set's version; only the journal's oldest retained set moves. |
 | feed scope | cells (value text, formulas, blanks), merges, styles, pictures, Python cells and sheet add/rename/delete/move. Text the formula bar would parse as a number is still skipped rather than retyped. A remote apply replaces the active workbook, rebuilds the calc index and clears local undo/redo. |
-| `crates/ui-egui/src/collab.rs` | the participant window from the shell's `View` (name, role, place, version) and the view-only gate: a `View`/`Comment` client is refused every `undoable` command and `edit.undo`/`edit.redo` in `SheetApp::run`. |
+| `crates/ui-egui/src/collab.rs` | the participant window from the shell's `View` (name, role, place, version), the view-only gate: a `View`/`Comment` client is refused every `undoable` command and `edit.undo`/`edit.redo` in `SheetApp::run`, and the `TextEntry` a formula-bar commit queues for the shell. |
 | presence | the adapter's `PresenceValue`, published per kind only when it changes; the panel reads the relay's snapshot. |
-| tests | six room cases over one `MockHub`, three transport cases in `crates/collab-server/tests/it` and two UI gate cases. |
+| tests | 18 room cases over one `MockHub`, 25 transport/integration cases in `crates/collab-server/tests/it`, 66 adapter conformance cases and 3 UI cases behind `collab`. |
 
 The app's non-test path uses the WebSocket/JWT relay; `MockHub` stays only in tests. A viewer
 joining a room with history adopts the room's document rather than its own file.
@@ -441,6 +441,15 @@ unknown key/id refusal.
     the run this editor wrote; a peer's concurrent run survives), and `ensure_writable` refuses a
     viewer or commenter before a draft changes. The resolved string mirrors into the replica
     through `apply_cell_text`/`apply_range_text`, so the ordered version does not move and the next
-    ordered set still lands at the relay's head. Remaining: the egui formula bar still commits
-    through the ordered `cell.set`/`range.fill`; wiring that commit to this surface (and skipping
-    the ordered feed for the text target) is the next UI slice behind `collab`.
+    ordered set still lands at the relay's head.
+11. ~~Wire the egui formula bar's commit onto the text surface and skip the ordered feed for the
+    text target.~~ Done in increment 24: a formula-bar commit (`from_formula_bar`) still runs its
+    local `cell.set`/`range.fill`, and the UI queues a `collab::TextEntry` (one cell or the
+    selection range) in `SheetApp::text_entries`; the shell drains the queue on its tick, resolves
+    the sheet key and enters the string through `LiveRoom::set_cell_text`/`set_range_text`. The
+    room remembers the address as a text target and its next ordered feed drops that address's
+    `Cell`/`SetStyle`/`SetPython`, so the entry moves no version and takes no lock. In-cell typing
+    and array entries stay on the ordered feed; a viewer or commenter never queues one because the
+    document command is refused before the commit returns. The text surface carries the string, so
+    a number format the local parse derives for an entry is not replayed as an ordered style set in
+    that tick; the peer parses the same string when it adopts it.

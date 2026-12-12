@@ -262,6 +262,10 @@ pub struct SheetApp {
     /// build or while no room is configured: there is no panel and no view-only gate then.
     #[cfg(feature = "collab")]
     pub collab: Option<collab::View>,
+    /// Formula-bar commits an editor made while a room is open, drained by the shell on its tick
+    /// and carried on the room's lock-free text surface (`collab` feature). Empty without a room.
+    #[cfg(feature = "collab")]
+    pub text_entries: Vec<collab::TextEntry>,
     /// Scroll position per (window id, sheet uid): each sheet keeps its own when sheets are
     /// inserted, deleted or moved.
     pub views: HashMap<(u64, u64), SheetView>,
