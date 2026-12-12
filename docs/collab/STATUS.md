@@ -717,3 +717,35 @@ relay's journal. Truth line `collab/integration`, parent `a1d8bb62`.
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) a tail subscription and
 split/multi-frame snapshots for rooms above one frame; (c) `#5230` manual merge or a
 workflow-scoped rebase.
+
+## 62. Increment 17: a tail subscription and split snapshots (2026-12-12)
+
+Increment 17 lets a room be polled on the admitted session and lifts the one-frame ceiling on a
+snapshot. Truth line `collab/integration`, parent `836da67b`.
+
+- **Tail subscription.** `LiveRelay::subscribe` serves the ordered tail after a version on an
+  already-admitted session, so the app no longer mints and drops a join every 250 ms tick; the
+  session's acknowledged version moves to the head as a resume does. The transport gains
+  `Call::Subscribe`/`Reply::Tail`, and `RemoteSession::subscribe` returns the tail in relay frames,
+  so `command_tail` and `apply_entries` are unchanged. The app's `Relay::tail_after` calls it; the
+  in-process `MockHub`, which has no subscription, keeps the short-lived `Join::After` fallback.
+- **Split snapshots.** A snapshot above one frame is split into parts, each with a version, index
+  and total in a fixed binary header (`crates/collab-server/src/snapshot.rs`). The relay emits them
+  as separate frames ahead of the final tail reply and the client assembles the bytes back into one
+  inline snapshot before applying it. The adapter's `Snapshot`, `DocumentImage`, the
+  `ChangeSet`/`Proposal` envelope and the `craft-live` pin (`bd573ed6`) are untouched, and a part
+  keeps the compaction version, so assembling never renumbers a set.
+- **Limit.** The transport's 16 MiB frame limit stays; a room may now exceed it because no single
+  message carries the whole snapshot. The default part is 4 MiB (about 5.3 MiB base64 on the wire),
+  and `LiveRelay::with_snapshot_part` lets a test exercise the split path on a small workbook.
+- **Tests.** Server unit 3 (split/reassemble, a missing or foreign part, a change set is not a
+  part) and integration 8 (`LiveRelay::subscribe` splits at the base version; a lagging client
+  above one frame converges without loss while versions stay; a reconnect after compaction reloads
+  the split snapshot and the next resume is empty; a subscription advances the ack without a new
+  join). Adapter conformance stays 62; the room tests stay 7.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5664 tests, 0 failed, 5 skipped; parity 282/296).
+  `fork:collab/integration` pushed; `#5230` (`c67cb589`) untouched and MERGEABLE.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) drift `main`; (c) `#5230` manual
+merge or a workflow-scoped rebase.
