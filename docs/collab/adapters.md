@@ -3,8 +3,9 @@
 The RFC-0020 live-session contracts are a crate, `craft-live` (`crates/live` in `craft-libs`), not
 a plan any more. The upstream PR is open (`storytold/craft-libs#8139`, head `bd573ed6`) and the
 merge is not on the critical path (ADR-0027), so the adapter pins the head by ADR-0016 §3 — the
-documented house-rule-10 exception — and moves onto the shared contract now. Re-pinning to the
-merge commit is its own change once #8139 lands.
+documented house-rule-10 exception — and moves onto the shared contract now. The same fork branch
+revision carries the shared text backend, `craft-crdt` (`#8201`, head `269f4327`); re-pinning both
+to the merge commits is its own change once #8139/#8201 land.
 
 This page records the app-side increments and how the closed `#3613` branch maps onto the contract
 surfaces, so the adapter PR starts from an inventory instead of a rewrite.
@@ -13,12 +14,15 @@ surfaces, so the adapter PR starts from an inventory instead of a rewrite.
 
 | crate | source | revision |
 |---|---|---|
-| `craft-live` | `https://github.com/copoka/craft-libs` branch `feat/live-session-contracts` | `bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da` |
+| `craft-live` | `https://github.com/copoka/craft-libs` branch `feat/live-relay-crdt` | `269f43275b90f9b3f713d79355c3af14e1c663f9` |
+| `craft-crdt` | `https://github.com/copoka/craft-libs` branch `feat/live-relay-crdt` | `269f43275b90f9b3f713d79355c3af14e1c663f9` |
 
-This is the only `craft-libs` crate outside the single merged `storytold` revision
-(`842aedc3b7fdd1500d095ba4fd62a7b60e8b04da`). It is a pure-std crate with no dependencies, so it
-does not pull a second copy of any `craft-libs` type. Condition to lift the pin: `#8139` merged on
-`storytold/craft-libs` `main`; then move `craft-live` onto the merged revision in its own PR.
+These are the only `craft-libs` crates outside the single merged `storytold` revision
+(`842aedc3b7fdd1500d095ba4fd62a7b60e8b04da`). The `crates/live` tree at `269f4327` is
+byte-identical to `bd573ed6`; the newer revision adds `crates/crdt` beside it, and `craft-crdt`
+depends on `craft-live` by path inside the same checkout, so no second copy of a contract type is
+pulled. Condition to lift the pin: `#8139`/`#8201` merged on `storytold/craft-libs` `main`; then
+move both crates onto the merged revision in its own PR.
 
 Base: fork `main` `640fbf22` (the reachable base this branch is built and pushed on).
 Branch: `collab/integration` (the truth line).
@@ -333,8 +337,10 @@ is a gap, and a compacted `Commit` snapshot carries the relay version.
 2. **Presence.** Ephemeral latest-wins per peer and kind, never in the document, allowed without
    edit permission. `Presence`/`Room` are the app-side seam; `SheetKey` is the sheet identity
    presence carries.
-3. **Text.** `Texts` behind the engine; `craft-crdt` only through the differential oracle. The
-   adapter's `TextStore`/`TextDraft` are the app end of the contract; the engine stays unnamed.
+3. **Text.** `Texts` behind the engine; `craft-crdt` is the replicated character sequence behind
+   the adapter's store, and the differential oracle still guards the engine against the contract's
+   reference one. The adapter's `TextStore`/`TextDraft` are the app end of the contract; the engine
+   stays unnamed by the app.
 4. **Commit and roles.** Save stays the app's `.xlsx` path; `Replica::commit`/`from_commit` are the
    file seam and `Room::submit` is the authoritative role check. The transport's JWT, lease,
    revocation and snapshot compaction belong to the contract.
@@ -392,7 +398,7 @@ The trait carries no session, so the relay cannot enforce "only an editor mints"
 stays on the transport (a mint request must arrive on an `Edit` session) and the host owns the
 mint/arrive/open UI. Wiring the calls over the WebSocket (with the guest path for `arrive`/`open`
 that needs no account) and the app's sharing surface are the next slice; the contract traits are
-unchanged and `craft-live` stays pinned at `bd573ed6`.
+unchanged and `craft-live` stays pinned at `269f4327`.
 
 Scale in increment 18: four relay cases over one `LiveRelay` — preview-then-redeem with a single
 winner and an idempotent retry, revoke of a key versus a grant, expiry after `advance_ms`, and an
@@ -434,7 +440,10 @@ unknown key/id refusal.
    addressed by sheet key and address (`gridcraft:cell/<sheet>/<A1>` and
    `gridcraft:range/<sheet>/<A1:B2>`), so no registry travels. The adapter's `TextStore` is the
    client end and `Replica::apply_cell_text`/`apply_range_text` mirror a resolved string into the
-   workbook without moving a version. Every contract surface is now wired.
+   workbook without moving a version. Done in increment 25: the client's characters live in the
+   shared `craft_crdt::CrdtText` engine (via `CrdtTexts`), so the sequence is the shared one and
+   the address, document binding, op-id de-duplication and per-user history keep their behaviour.
+   The relay keeps the contract's reference engine; every contract surface is wired.
 10. ~~Give the shell a text editor over the surface: one formula-bar entry replaces this editor's
     run without moving a version or taking a lock.~~ Done in increment 23: `LiveRoom::set_cell_text`
     and `set_range_text` author the entry through `TextDraft::replace` (a re-entry tombstones only

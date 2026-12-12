@@ -609,3 +609,46 @@ fn a_text_must_be_created_and_is_scoped_to_its_document() {
     let other = DocumentId::new("other");
     assert!(Texts::create(&ann, &other, &text).is_err(), "a text cannot be created under a foreign document");
 }
+
+#[test]
+fn a_per_user_undo_after_a_chunked_snapshot_lands_on_the_next_version() {
+    let (server, document) = start_with_part("book", 1, 16);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "B1", "2");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "C1", "3");
+
+    // Bob joins at 0, below the compaction point: the reply is a snapshot split into parts and
+    // the retained set, which the client assembles before the tail applies.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, tail) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+    assert!(tail.len() >= 2, "a part-carrying snapshot and the retained set");
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the split snapshot and the set apply");
+    assert_eq!(bob_replica.version(), 3, "the chunked catch-up keeps the relay's version");
+
+    // Bob's own ordered step after the chunk boundary, and a lock-free text entry beside it.
+    write(&mut bob_replica, &bob, &document, &bob_session, "bob", "D1", "4");
+    assert_eq!(bob_replica.version(), 4);
+    let text = cell_text_id(SheetKey(0), CellRef::parse("A1").expect("a cell address"));
+    Texts::create(&bob, &document, &text).expect("bob creates the text in the room");
+    let mut draft = TextDraft::new(text.clone(), ReplicaId(1));
+    for op in draft.append("note") {
+        bob.apply(&document, &text, &op).expect("the text merges over the transport");
+    }
+    assert_eq!(bob_replica.version(), 4, "a text entry moves no version");
+
+    // The undo is bob's own step only and lands on the next ordered position after the chunked
+    // catch-up; the lock-free text is not in the history, so it stays.
+    let undo = bob_replica.undo_as("bob").expect("bob undoes his own step");
+    assert_eq!(undo.actor, "bob");
+    assert_eq!(undo.version, 5, "the undo follows the step across the chunk boundary");
+    assert_eq!(bob_replica.value(SheetKey(0), "D1"), Some(Value::Empty), "bob's write is gone");
+    assert_eq!(bob_replica.version(), 5);
+    assert_eq!(Texts::text(&bob, &document, &text), Ok("note".to_owned()), "the per-user history never names the lock-free text");
+    for (at, value) in [("A1", 1.0), ("B1", 2.0), ("C1", 3.0)] {
+        assert_eq!(bob_replica.value(SheetKey(0), at), Some(Value::Number(value)), "ann's {at} survived bob's undo");
+    }
+}

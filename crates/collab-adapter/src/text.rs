@@ -6,15 +6,16 @@
 //! range; the [`TextId`] is derived from the [`SheetKey`] and the address, so two replicas name
 //! the same text without a table.
 //!
-//! [`TextStore`] is one replica's end of the contract: a map from text id to the engine's opaque
-//! [`TextState`]. [`TextDraft`] is the authoring side: it remembers the ids this author inserted,
-//! so a later edit deletes exactly those characters and a concurrent insertion inside the deleted
-//! run survives.
+//! [`TextStore`] is one replica's end of the contract: the shared
+//! [`craft_crdt::CrdtTexts`] store behind a document binding, serving the engine's opaque
+//! [`TextState`]. The characters live in the shared [`craft_crdt::CrdtText`] engine, not in a
+//! second, local list: a repeated operation id is a no-op and a tombstone names characters, so
+//! convergence is the shared engine's property. [`TextDraft`] is the authoring side: it remembers
+//! the ids this author inserted, so a later edit deletes exactly those characters and a concurrent
+//! insertion inside the deleted run survives.
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
-
-use craft_live::{DocumentId, ElementId, ReplicaId, RgaEngine, TextEngine, TextError, TextId, TextOp, TextState, Texts};
+use craft_crdt::CrdtTexts;
+use craft_live::{DocumentId, ElementId, ReplicaId, TextError, TextId, TextOp, TextState, Texts};
 use gridcraft_core::{CellRef, RangeRef};
 
 use crate::SheetKey;
@@ -63,21 +64,20 @@ pub fn parse_text_id(text: &TextId) -> Option<TextAddress> {
     TextAddress::parse(text)
 }
 
-/// One replica's `Texts` boundary: the shared engine behind a map from text id to its state.
+/// One replica's `Texts` boundary: the shared engine behind a document binding.
 ///
 /// The store is bound to a single document, the way a joined replica is. An operation for another
-/// document is refused `Unknown`, never filed under this one. The engine already merges a repeated
-/// operation idempotently, so the store keeps no second de-duplication set.
+/// document is refused `Unknown`, never filed under this one. The shared engine already merges a
+/// repeated operation idempotently, so the store keeps no second de-duplication set.
 pub struct TextStore {
-    engine: RgaEngine,
+    texts: CrdtTexts,
     document: DocumentId,
-    texts: Mutex<BTreeMap<TextId, TextState>>,
 }
 
 impl TextStore {
     /// A store for `document`, with no texts yet. A caller creates a text before applying to it.
     pub fn new(document: impl Into<DocumentId>) -> TextStore {
-        TextStore { engine: RgaEngine, document: document.into(), texts: Mutex::new(BTreeMap::new()) }
+        TextStore { texts: CrdtTexts::new(), document: document.into() }
     }
 
     /// The document this replica is bound to.
@@ -85,34 +85,24 @@ impl TextStore {
         &self.document
     }
 
-    fn guard(&self) -> MutexGuard<'_, BTreeMap<TextId, TextState>> {
-        self.texts.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Create `text` if it is absent and return its current state.
-    pub fn ensure(&self, text: &TextId) -> TextState {
-        let empty = self.engine.empty();
-        self.guard().entry(text.clone()).or_insert(empty).clone()
+    pub fn ensure(&self, text: &TextId) -> Result<TextState, TextError> {
+        self.texts.create(&self.document, text)
     }
 
     /// A copy of the state of `text`, if this replica has created it.
     pub fn snapshot(&self, text: &TextId) -> Option<TextState> {
-        self.guard().get(text).cloned()
+        self.texts.state(&self.document, text).ok()
     }
 
     /// The reading of `text`, if this replica has created it.
     pub fn read(&self, text: &TextId) -> Option<String> {
-        let state = self.snapshot(text)?;
-        Some(self.engine.text(&state))
+        self.texts.text(&self.document, text).ok()
     }
 
     /// Merge one operation into a text that already exists.
     pub fn merge_op(&self, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {
-        let mut texts = self.guard();
-        let current = texts.get(text).cloned().ok_or(TextError::Unknown)?;
-        let next = self.engine.apply(&current, op);
-        texts.insert(text.clone(), next.clone());
-        Ok(next)
+        self.texts.apply(&self.document, text, op)
     }
 
     fn bind(&self, document: &DocumentId) -> Result<(), TextError> {
@@ -123,7 +113,7 @@ impl TextStore {
 impl Texts for TextStore {
     fn create(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
         self.bind(document)?;
-        Ok(self.ensure(text))
+        self.ensure(text)
     }
 
     fn apply(&self, document: &DocumentId, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {

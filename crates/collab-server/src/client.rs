@@ -400,7 +400,7 @@ impl Texts for RemoteSession {
         let session = self.session_slot().clone().ok_or(TextError::Absent)?;
         let call = Call::CreateText { document: document.as_str().to_owned(), session: session.as_str().to_owned(), text: text.as_str().to_owned() };
         self.call(call).map_err(text_transport)?;
-        Ok(self.texts.ensure(text))
+        self.texts.ensure(text)
     }
 
     fn apply(&self, document: &DocumentId, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {
@@ -413,7 +413,7 @@ impl Texts for RemoteSession {
             operation: protocol::TextOpDto::of(op),
         };
         self.call(call).map_err(text_transport)?;
-        self.texts.ensure(text);
+        self.texts.ensure(text)?;
         self.texts.merge_op(text, op)
     }
 

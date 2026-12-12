@@ -1587,3 +1587,91 @@ fn a_formula_bar_replacement_tombstones_only_the_drafts_run_and_converges() {
     assert_eq!(replica.input_text(key(0), "A1"), Some(merged));
     assert_eq!(replica.version(), 0, "a formula-bar text entry moves no version");
 }
+
+#[test]
+fn concurrent_inserts_inside_a_deleted_run_and_a_range_block_survive_the_shared_engine() {
+    use craft_live::{DocumentId, ElementId, ReplicaId, TextOp, Texts};
+    use gridcraft_collab_adapter::{TextDraft, TextStore, cell_text_id, range_text_id};
+
+    let document = DocumentId::new("book");
+    let cell = cell_text_id(key(0), at("A1"));
+    let range = range_text_id(key(0), address("B1:C2"));
+    let left = TextStore::new(document.clone());
+    let right = TextStore::new(document.clone());
+    for text in [&cell, &range] {
+        left.create(&document, text).expect("the left text exists");
+        right.create(&document, text).expect("the right text exists");
+    }
+
+    // Ann enters `hello` in the cell and a two-cell block in the range; bob inserts one character
+    // inside each run — after ann's second character — before ann re-enters both.
+    let mut ann_cell = TextDraft::new(cell.clone(), ReplicaId(1));
+    let mut ann_range = TextDraft::new(range.clone(), ReplicaId(1));
+    let cell_run = ann_cell.append("hello");
+    let range_run = ann_range.append("x\ty");
+    let cell_ids: Vec<ElementId> = cell_run
+        .iter()
+        .filter_map(|op| match op {
+            TextOp::Insert { id, .. } => Some(*id),
+            TextOp::Delete { .. } => None,
+        })
+        .collect();
+    let range_ids: Vec<ElementId> = range_run
+        .iter()
+        .filter_map(|op| match op {
+            TextOp::Insert { id, .. } => Some(*id),
+            TextOp::Delete { .. } => None,
+        })
+        .collect();
+    let inside_cell = TextOp::Insert { id: ElementId { replica: ReplicaId(2), counter: 0 }, after: Some(cell_ids[1]), text: 'X' };
+    let inside_range = TextOp::Insert { id: ElementId { replica: ReplicaId(2), counter: 1 }, after: Some(range_ids[0]), text: '!' };
+    let cell_replace = ann_cell.replace("bye");
+    let range_replace = ann_range.replace("p\tq");
+    assert_eq!(
+        cell_replace.iter().filter(|op| matches!(op, TextOp::Delete { .. })).count(),
+        5,
+        "the re-entry tombstones exactly ann's five characters"
+    );
+    assert_eq!(range_replace.iter().filter(|op| matches!(op, TextOp::Delete { .. })).count(), 3, "and exactly the block's three");
+
+    let ops: Vec<(&craft_live::TextId, TextOp)> = cell_run
+        .iter()
+        .chain(std::iter::once(&inside_cell))
+        .chain(cell_replace.iter())
+        .map(|op| (&cell, *op))
+        .chain(range_run.iter().chain(std::iter::once(&inside_range)).chain(range_replace.iter()).map(|op| (&range, *op)))
+        .collect();
+    for (text, op) in &ops {
+        left.apply(&document, text, op).expect("the left store merges");
+    }
+    for (text, op) in ops.iter().rev() {
+        right.apply(&document, text, op).expect("the right store merges");
+    }
+
+    let cell_text = left.text(&document, &cell).expect("the cell text reads");
+    let range_text = left.text(&document, &range).expect("the range text reads");
+    assert_eq!(right.text(&document, &cell), Ok(cell_text.clone()), "the shared engine converges in any order");
+    assert_eq!(right.text(&document, &range), Ok(range_text.clone()), "the block converges too");
+    assert!(cell_text.contains("bye") && cell_text.contains('X'), "the re-entry replaced ann's run and bob's insert survived: {cell_text}");
+    assert!(!cell_text.contains("hello"), "ann's first run is gone: {cell_text}");
+    assert!(
+        range_text.contains('p') && range_text.contains('q') && range_text.contains('!'),
+        "the block re-entry and bob's insert both stand: {range_text:?}"
+    );
+    assert!(!range_text.contains('x'), "the old block is tombstoned: {range_text:?}");
+
+    // A replayed replacement changes nothing: the engine de-duplicates by element id.
+    for (text, replace) in [(&cell, &cell_replace), (&range, &range_replace)] {
+        for op in replace {
+            left.apply(&document, text, op).expect("a replay is accepted");
+        }
+    }
+    assert_eq!(left.text(&document, &cell), Ok(cell_text), "a repeat does not duplicate a character");
+    assert_eq!(left.text(&document, &range), Ok(range_text), "nor does it duplicate a block character");
+
+    // The resolved strings mirror into a replica outside the journal and move no version.
+    let mut replica = Replica::blank("ann", Role::Edit);
+    replica.apply_cell_text(key(0), "A1", &left.text(&document, &cell).expect("the cell reads")).expect("the cell mirrors");
+    replica.apply_range_text(key(0), "B1:C2", &left.text(&document, &range).expect("the range reads")).expect("the block mirrors");
+    assert_eq!(replica.version(), 0, "both text entries stay outside the ordered journal");
+}

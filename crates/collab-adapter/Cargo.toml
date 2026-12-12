@@ -17,6 +17,7 @@ gridcraft-core = { path = "../core" }
 gridcraft-formula = { path = "../formula" }
 gridcraft-model = { path = "../model" }
 gridcraft-xlsx = { path = "../xlsx" }
+craft-crdt = { workspace = true }
 craft-live = { workspace = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { workspace = true }
