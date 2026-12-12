@@ -144,6 +144,15 @@ impl SheetApp {
     }
 
     fn commit_edit_here(&mut self, dr: i64, dc: i64, array: bool, fill_selection: bool) -> bool {
+        // A view-only room refuses the entry before the local command runs: the panel's gate in
+        // `SheetApp::run` is where the ribbon and menu commands stop, and a commit is the other
+        // way a document changes. The shell's room refuses its feed too, but nothing should write
+        // locally behind a viewer's back either.
+        #[cfg(feature = "collab")]
+        if let Some(refused) = crate::collab::refuse_viewer_edit(self, "cell.set") {
+            self.message = Some(("GridCraft".into(), refused));
+            return false;
+        }
         // Python code goes in through `python.set`, whichever way the edit is committed (the
         // formula bar's Enter button, a click on the sheet).
         if self.editor.as_ref().is_some_and(|e| e.python) {

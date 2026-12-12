@@ -972,8 +972,8 @@ Increment 24 wires the egui formula bar's commit onto the room's lock-free `Text
   through `LiveRoom::set_cell_text`/`set_range_text` (the `TextDraft::replace` path from increment
   23). The room records the address as a text target and its next ordered feed drops that address's
   `Cell`/`SetStyle`/`SetPython`, so the entry moves no version and takes no lock; the next ordered
-  set still lands at `head + 1`. A viewer or commenter queues nothing (the hook checks the room's
-  access before it queues), and the transport refuses the same text call.
+  set still lands at `head + 1`. A viewer or commenter queues nothing: the commit path refuses the
+  entry through the same view-only gate, and the transport refuses the same text call.
 - **Tests.** App room 18 (17 before: the hook's entry, its skipped target, the peer's read, and the
   next ordered set still at the head), UI 3 (2 before: a formula-bar cell queues one entry, a range
   fill queues the block, in-cell typing queues none, a viewer queues none); adapter conformance 66

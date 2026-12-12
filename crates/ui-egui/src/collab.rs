@@ -326,11 +326,11 @@ mod tests {
         assert!(editor.commit_edit(0, 0, false, false));
         assert_eq!(editor.text_entries.len(), 2, "an in-cell entry queues no text");
 
-        // A viewer's entry never reaches the text surface: the hook refuses it, and the transport
-        // refuses the same call, so no room write is queued.
+        // A viewer cannot commit at all: the gate refuses it before the local command, so no
+        // room write is queued.
         let mut viewer = app(Some(Access::View));
         viewer.begin_edit(Some("nope".into()), true);
-        let _ = viewer.commit_edit(0, 0, false, false);
-        assert!(viewer.text_entries.is_empty(), "a viewer queues no text entry");
+        assert!(!viewer.commit_edit(0, 0, false, false), "the room refuses a viewer's entry");
+        assert!(viewer.text_entries.is_empty(), "a refused entry queues nothing");
     }
 }
