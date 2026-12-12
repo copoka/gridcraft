@@ -30,6 +30,9 @@
 //! command [`Body`](craft_live::Body), and presence travels as the contract's opaque
 //! `(kind, payload)` pair. The app depends on the contract traits, never on a relay
 //! implementation; the revision is the ADR-0016 §3 fork pin recorded in `docs/collab/adapters.md`.
+//! In a session the relay assigns each set's version: [`Replica::submit`] sends a versionless
+//! [`Proposal`] and applies the returned sequence, and [`Replica::apply_entry`] treats an entry at
+//! or below the held version as a replay by that same sequence.
 //! Undo is per user: a session that relays several people through one replica undoes the
 //! requesting user's last step and nobody else's.
 //!
@@ -44,7 +47,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use craft_live::{Body, Scope};
+use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
 use gridcraft_calc::Calc;
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
@@ -157,6 +160,10 @@ pub enum ContractError {
 /// The relay serialises commands in a scope, so a change set travels under this one while
 /// `crdt.*` text operations keep their own lock-free path.
 pub const CHANGE_SCOPE: &str = "gridcraft:changeset";
+
+/// How long a submit asks the relay to hold [`CHANGE_SCOPE`]. A session holds it for one round
+/// trip only, so a dropped client cannot keep the ordered stream locked.
+pub const CHANGE_LOCK_MS: u64 = 30_000;
 
 /// Ephemeral presence for every peer in a room, one latest value per peer and kind.
 ///
@@ -481,6 +488,55 @@ impl ChangeSet {
             _ => Err(ContractError::Body("not a GridCraft change set".to_owned())),
         }
     }
+
+    /// Read one relay entry. The relay's [`Sequence`] is the version, not a number the author
+    /// wrote: a session assigns every ordered position, and a replayed entry therefore lands on
+    /// the same version instead of moving the document.
+    pub fn from_entry(entry: &Entry) -> Result<ChangeSet, ContractError> {
+        Ok(Proposal::from_body(&entry.body)?.into_change(entry.sequence))
+    }
+}
+
+/// An authored change set before the relay assigns its version.
+///
+/// The relay owns the ordered position, so a session sends a versionless proposal and receives
+/// the [`Sequence`] it recorded; that sequence becomes [`ChangeSet::version`] on every peer that
+/// reads the entry back. An offline [`Replica::author`] still numbers its own sets, so a document
+/// can be edited and committed without a relay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    /// Who wrote it. A relay session assigns the author from the authenticated session, never
+    /// from the payload; the field is here so an offline author and a relay author build the same
+    /// body.
+    pub actor: String,
+    #[serde(default)]
+    pub origin: Origin,
+    pub ops: Vec<Op>,
+}
+
+impl Proposal {
+    /// The contract's opaque command body carrying this proposal.
+    pub fn to_body(&self) -> Result<Body, ContractError> {
+        let payload = serde_json::to_vec(self).map_err(|error| ContractError::Body(error.to_string()))?;
+        Ok(Body::Command { scope: Scope::new(CHANGE_SCOPE), payload })
+    }
+
+    /// Read a proposal back, or refuse a body that is not a GridCraft change set. A full
+    /// [`ChangeSet`] body from an earlier writer also decodes: its self-numbered `version` is
+    /// ignored, because only the relay's sequence counts.
+    pub fn from_body(body: &Body) -> Result<Proposal, ContractError> {
+        match body {
+            Body::Command { scope, payload } if scope.as_str() == CHANGE_SCOPE => {
+                serde_json::from_slice(payload).map_err(|error| ContractError::Body(error.to_string()))
+            }
+            _ => Err(ContractError::Body("not a GridCraft change set".to_owned())),
+        }
+    }
+
+    /// Pair the proposal with the relay's sequence: the authoritative change set.
+    pub fn into_change(self, sequence: Sequence) -> ChangeSet {
+        ChangeSet { version: sequence.0, actor: self.actor, origin: self.origin, ops: self.ops }
+    }
 }
 
 /// What applying a change set did.
@@ -563,6 +619,28 @@ pub enum ApplyError {
     Stale { image: u64, set: u64 },
     #[error("this change set cannot be carried faithfully: {0}")]
     Unsupported(String),
+}
+
+/// Why a relay submission failed.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SubmitError {
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    #[error(transparent)]
+    Contract(#[from] ContractError),
+    #[error("the relay refused the set: {0}")]
+    Session(#[from] SessionError),
+    #[error("the relay sequenced this set at {got} while the document is at {current}; replay the missing tail or reload a snapshot")]
+    Gap { current: u64, got: u64 },
+}
+
+/// Why a relay entry could not be read or applied.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EntryError {
+    #[error(transparent)]
+    Contract(#[from] ContractError),
+    #[error(transparent)]
+    Apply(#[from] ApplyError),
 }
 
 /// Why a local edit failed.
@@ -956,11 +1034,57 @@ impl Replica {
         if ops.iter().any(is_reserved) {
             return Err(EditError::ReservedOp);
         }
+        let version = self.doc.version().saturating_add(1);
+        self.apply_local(actor, ops, version, Origin::Edit)
+    }
+
+    /// Writes and relays one change set: the relay assigns the ordered position that becomes the
+    /// set's version.
+    ///
+    /// A session acquires the change scope for the one command, submits the versionless
+    /// [`Proposal`], gets the relay's [`Sequence`] and applies the same operations locally at that
+    /// version, so the author and every peer that reads the entry back agree on it. If the relay
+    /// sequenced the set past the document's next position, nothing is applied: the set is
+    /// already in the relay history, and the caller replays the missing tail (or reloads a
+    /// [`Commit`] snapshot) before continuing. The role is checked here and again by the relay.
+    pub fn submit<S: Session>(
+        &mut self,
+        relay: &S,
+        document: &DocumentId,
+        session: &SessionId,
+        actor: &str,
+        ops: Vec<Op>,
+    ) -> Result<ChangeSet, SubmitError> {
+        if !self.role.can_write() {
+            return Err(EditError::Viewer.into());
+        }
+        if ops.iter().any(is_reserved) {
+            return Err(EditError::ReservedOp.into());
+        }
+        let body = Proposal { actor: actor.to_owned(), origin: Origin::Edit, ops: ops.clone() }.to_body()?;
+        let scope = Scope::new(CHANGE_SCOPE);
+        relay.acquire(document, session, &scope, CHANGE_LOCK_MS)?;
+        let sequenced = relay.submit(document, session, body);
+        // The relay keeps the lock per session; releasing it after the one command keeps the
+        // stream serialised without tying the scope to a long-lived connection.
+        let released = relay.release(document, session, &scope);
+        let sequence = sequenced?;
+        released?;
+        let version = sequence.0;
+        let current = self.doc.version();
+        if version != current.saturating_add(1) {
+            return Err(SubmitError::Gap { current, got: version });
+        }
+        Ok(self.apply_local(actor, ops, version, Origin::Edit)?)
+    }
+
+    /// Apply one set locally at `version`, recording its undo step for `actor`. The caller has
+    /// already validated the role and the reserved operations.
+    fn apply_local(&mut self, actor: &str, ops: Vec<Op>, version: u64, origin: Origin) -> Result<ChangeSet, EditError> {
         let structural = ops.iter().any(Op::is_structural);
         let undoable = !ops.is_empty() && !structural;
         let before = if structural { Some(self.doc.image()) } else { None };
         let snapshots = if undoable { self.capture(&ops) } else { Vec::new() };
-        let version = self.doc.version().saturating_add(1);
         self.doc.apply_ops(version, &ops)?;
         if structural {
             // A structural edit is recorded as an image pair: cells cannot express a deleted row,
@@ -982,7 +1106,7 @@ impl Replica {
                 .collect();
             self.history.record(actor, Step::Cells(states));
         }
-        Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Edit, ops })
+        Ok(ChangeSet { version, actor: actor.to_owned(), origin, ops })
     }
 
     /// Applies an ordered change set from another replica (or its own echoed one). A version at or
@@ -1024,6 +1148,25 @@ impl Replica {
         let mut applied = Vec::with_capacity(tail.len());
         for change in tail {
             applied.push(self.apply_remote(change)?);
+        }
+        Ok(applied)
+    }
+
+    /// Applies one relay entry: the entry's [`Sequence`] is the set's version, so a replayed entry
+    /// at or below the held version is a duplicate and changes nothing, and the version only
+    /// moves when the relay recorded a new position. A sequence beyond the next position is a
+    /// gap: nothing is applied after it, and the caller replays the missing tail or reloads a
+    /// [`Commit`] snapshot.
+    pub fn apply_entry(&mut self, entry: &Entry) -> Result<Applied, EntryError> {
+        let change = ChangeSet::from_entry(entry)?;
+        Ok(self.apply_remote(&change)?)
+    }
+
+    /// Applies the relay's ordered tail, oldest first, with the same replay and gap rules.
+    pub fn apply_entries(&mut self, entries: &[Entry]) -> Result<Vec<Applied>, EntryError> {
+        let mut applied = Vec::with_capacity(entries.len());
+        for entry in entries {
+            applied.push(self.apply_entry(entry)?);
         }
         Ok(applied)
     }

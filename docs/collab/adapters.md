@@ -304,9 +304,26 @@ command until its scope is locked, then acknowledges a durable sequence, and a j
 contract's opaque payload and the snapshot decodes it back; and one authoritative replica relays
 two users, each undoing only their own step.
 
-Limits: the app still applies sets through `Replica`; the transport, leases and version assignment
-are the contract's backend (`MockHub` here, a relay in production). `craft-live` is pinned to the
-fork branch by ADR-0016 §3 until `#8139` merges.
+Limits: the app still applies sets through `Replica`; the transport and leases are the contract's
+backend (`MockHub` here, a relay in production), and the adapter reads the relay's sequence to
+number its sets (increment 13). `craft-live` is pinned to the fork branch by ADR-0016 §3 until
+`#8139` merges.
+
+## Increment 13 in this branch: the relay assigns the version
+
+Increment 13 moves version assignment and replay dedupe onto the relay behind `craft_live::Session`:
+
+| piece | what it does |
+|---|---|
+| `Proposal` | the versionless wire payload (`actor`, `origin`, `ops`) a session submits. `to_body`/`from_body` use the same `Body::Command` under `CHANGE_SCOPE`; an older full-`ChangeSet` body also decodes, and its self-numbered `version` is ignored, because only the relay's sequence counts. |
+| `ChangeSet::from_entry` | reads a relay `Entry` and takes `entry.sequence` as `ChangeSet::version`: the relay, not the author, assigns the ordered position. |
+| `Replica::submit` | acquires `CHANGE_SCOPE` for one command (`CHANGE_LOCK_MS`), submits a `Proposal`, gets the relay's `Sequence`, releases the scope and applies the same operations locally at that version. If the relay sequenced the set past the document's next position, `SubmitError::Gap` is returned and nothing is applied; the set is already in the relay history, so the caller replays the missing tail or reloads a `Commit` snapshot. |
+| `Replica::apply_entry` / `apply_entries` | applies relay entries oldest first with the rules of `Replica::reconnect`: an entry at or below the held version is a duplicate and never moves the version, and the first gap is `ApplyError::VersionGap`, after which nothing applies. |
+
+Scale in increment 13: two clients write through one `MockHub` sequence — ann submits at 1, bob
+joins `Join::After(0)`, applies the tail and submits at 2, and ann reads bob's entry from
+`Join::After(1)`; replaying the same entry is a duplicate and the version stays; skipping an entry
+is a gap, and a compacted `Commit` snapshot carries the relay version.
 
 ## Contract surfaces this adapter must meet
 
@@ -341,6 +358,6 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
    Done in increment 12: `craft-live` is pinned by ADR-0016 §3 (fork branch) and re-pinning to the
    merge commit is its own change once `#8139` lands.
 2. ~~Per-user history moves into the session; the room's version assignment and replay dedupe join it.~~
-   Per-user history is in `Replica` (increment 12); moving version assignment and replay dedupe onto
-   the contract backend is the next step, once the relay behind `Session` is real.
+   Per-user history is in `Replica` (increment 12); version assignment and replay dedupe moved onto
+   the relay behind `craft_live::Session` in increment 13 (`Replica::submit`, `apply_entry`).
 3. Keep the truth line green on each `main` drift and re-pin `craft-live` after `#8139` merges.

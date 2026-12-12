@@ -1227,7 +1227,7 @@ fn a_later_structural_edit_clears_an_earlier_structural_undo() {
 // ---------------------------------------------------------------- increment 12: the shared contract and per-user history
 
 use craft_live::{DocumentId, Frame, Join, JoinRequest, MockHub, Presence as _, Role as LiveRole, Scope, Sequence, Session as _};
-use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError};
+use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError, EntryError};
 
 #[test]
 fn a_change_set_round_trips_through_the_contract_body() {
@@ -1316,4 +1316,94 @@ fn per_user_history_undoes_only_the_requesting_users_step() {
     assert_eq!(shared.redo_as("bob").expect("bob can redo his step").actor, "bob");
     assert_eq!(shared.value(key(0), "B1"), Some(Value::text("bob")), "a redo puts bob's write back");
     assert_ne!(ann.version, bob.version, "the two sets are distinct ordered positions");
+}
+
+// ---------------------------------------------------------------- increment 13: the relay assigns the version
+
+#[test]
+fn the_relay_assigns_the_version_and_a_replay_does_not_move_it() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let ann = hub.join(&doc, &JoinRequest { display: "ann".into(), role: LiveRole::Edit, resume: Join::New }).expect("ann joins the relay");
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+
+    let first = ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "A1", "7")]).expect("the relay sequences ann's set");
+    assert_eq!(first.version, 1, "the version is the relay's first sequence, not a local counter");
+    assert_eq!(ann_replica.version(), 1, "the author applies the set at the relay's sequence");
+
+    let bob =
+        hub.join(&doc, &JoinRequest { display: "bob".into(), role: LiveRole::Edit, resume: Join::After(Sequence(0)) }).expect("bob joins after ann");
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    let applied = bob_replica.apply_entries(&bob.tail).expect("bob applies the relay tail");
+    assert_eq!(applied.len(), 1);
+    assert!(!applied[0].duplicate);
+    assert_eq!(bob_replica.version(), 1, "the entry's sequence is bob's version");
+    assert_eq!(bob_replica.value(key(0), "A1"), Some(Value::Number(7.0)));
+
+    // A replayed entry is a duplicate: the relay position it carries is already the held version.
+    let replay = bob_replica.apply_entries(&bob.tail).expect("a replay is accepted");
+    assert!(replay.iter().all(|applied| applied.duplicate));
+    assert_eq!(bob_replica.version(), 1, "a replay never moves the version");
+
+    let second = ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "B1", "=A1*2")]).expect("ann submits again");
+    assert_eq!(second.version, 2, "the relay assigns the next position");
+    assert_eq!(ann_replica.version(), 2);
+    assert_eq!(ann_replica.value(key(0), "B1"), Some(Value::Number(14.0)));
+}
+
+#[test]
+fn two_clients_write_through_one_relay_sequence() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let ann = hub.join(&doc, &JoinRequest { display: "ann".into(), role: LiveRole::Edit, resume: Join::New }).expect("ann joins the relay");
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "A1", "3")]).expect("ann's first set");
+
+    let bob =
+        hub.join(&doc, &JoinRequest { display: "bob".into(), role: LiveRole::Edit, resume: Join::After(Sequence(0)) }).expect("bob joins after ann");
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&bob.tail).expect("bob catches up");
+    let second = bob_replica.submit(&hub, &doc, &bob.session, "bob", vec![cell(0, "B1", "=A1+1")]).expect("bob's set is sequenced after ann's");
+    assert_eq!(second.version, 2, "the relay orders both clients in one sequence");
+
+    // ann reads bob's set from the relay, not from a locally invented version.
+    let tail = hub
+        .join(&doc, &JoinRequest { display: "ann-2".into(), role: LiveRole::Edit, resume: Join::After(Sequence(1)) })
+        .expect("ann reads the tail after her own set");
+    let applied = ann_replica.apply_entries(&tail.tail).expect("ann applies bob's entry");
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].version, 2);
+    assert_eq!(ann_replica.version(), 2);
+    assert_eq!(ann_replica.value(key(0), "B1"), Some(Value::Number(4.0)));
+    assert_eq!(bob_replica.value(key(0), "B1"), Some(Value::Number(4.0)));
+}
+
+#[test]
+fn a_relay_sequence_gap_stops_and_a_snapshot_carries_the_version() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let ann = hub.join(&doc, &JoinRequest { display: "ann".into(), role: LiveRole::Edit, resume: Join::New }).expect("ann joins the relay");
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "A1", "1")]).expect("ann's first set");
+    ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "A2", "2")]).expect("ann's second set");
+
+    let cara = hub
+        .join(&doc, &JoinRequest { display: "cara".into(), role: LiveRole::Edit, resume: Join::After(Sequence(0)) })
+        .expect("cara joins after ann");
+    assert_eq!(cara.tail.len(), 2, "cara's state is behind, so the relay hands her both sets");
+
+    let mut cara_replica = Replica::blank("cara", Role::Edit);
+    assert_eq!(
+        cara_replica.apply_entry(&cara.tail[1]),
+        Err(EntryError::Apply(ApplyError::VersionGap { current: 0, got: 2 })),
+        "skipping an entry is a gap, so the second entry does not apply"
+    );
+    assert_eq!(cara_replica.version(), 0, "a refused gap leaves the document untouched");
+    cara_replica.apply_entries(&cara.tail).expect("the ordered tail applies");
+    assert_eq!(cara_replica.version(), 2);
+
+    let commit = ann_replica.commit().expect("a compacted snapshot");
+    let fresh = Replica::from_commit("cara", Role::Edit, commit).expect("read the snapshot back");
+    assert_eq!(fresh.version(), 2, "the snapshot carries the relay's version");
+    assert_eq!(fresh.value(key(0), "A2"), Some(Value::Number(2.0)));
 }
