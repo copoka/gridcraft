@@ -565,3 +565,30 @@ per-user-history item of queue (a). Truth line `collab/integration`, parent `bed
 Queue: (a) re-pin `craft-live` when `#8139` merges, then move version assignment and replay dedupe
 onto the real relay behind `Session`; (b) `#5230` manual merge or a workflow-scoped rebase;
 (c) keep truth green on the next drift.
+
+## 57. Increment 13: the relay assigns the version (2026-12-12)
+
+Increment 13 moves version assignment and replay dedupe onto the relay behind `craft_live::Session`.
+Truth line `collab/integration`, parent `0d86147c`.
+
+- **Version from the relay.** A session submits a versionless `Proposal` (`actor`, `origin`, `ops`)
+  as `Body::Command` under `CHANGE_SCOPE`, takes the relay's `Sequence`, releases the scope and
+  applies the same operations locally at that version (`Replica::submit`). `ChangeSet::from_entry`
+  reads an `Entry` and takes `entry.sequence` as the version; a full-`ChangeSet` body from an older
+  writer still decodes, with its self-numbered version ignored.
+- **Replay and gap.** `Replica::apply_entry`/`apply_entries` apply a relay tail with the rules of
+  `reconnect`: an entry at or below the held version is a duplicate and never moves the version,
+  and the first gap is `ApplyError::VersionGap`. `SubmitError::Gap` means the relay sequenced past
+  the local document; nothing is applied locally, and the caller replays the tail or reloads a
+  `Commit` snapshot, which carries the relay version.
+- **Tests (61 in the adapter, 3 new).** Two clients through one `MockHub` sequence: ann submits at
+  1, bob joins `Join::After(0)`, applies the tail and submits at 2, and ann reads bob's entry from
+  `Join::After(1)`. Replaying the same entry is a duplicate with the version unchanged; skipping an
+  entry is a gap and leaves the document untouched until the ordered tail applies, while the
+  snapshot restores version 2.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` pins and
+  `umask 022`: all 10 steps passed (5652 tests, 0 failed; parity 282/296). `fork:collab/integration`
+  pushed; `#5230` (`c67cb589`) untouched.
+
+Queue: (a) re-pin `craft-live` when `#8139` merges; (b) `#5230` manual merge or a workflow-scoped
+rebase; (c) keep truth green on the next drift.
