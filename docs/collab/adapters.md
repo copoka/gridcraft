@@ -435,3 +435,12 @@ unknown key/id refusal.
    `gridcraft:range/<sheet>/<A1:B2>`), so no registry travels. The adapter's `TextStore` is the
    client end and `Replica::apply_cell_text`/`apply_range_text` mirror a resolved string into the
    workbook without moving a version. Every contract surface is now wired.
+10. ~~Give the shell a text editor over the surface: one formula-bar entry replaces this editor's
+    run without moving a version or taking a lock.~~ Done in increment 23: `LiveRoom::set_cell_text`
+    and `set_range_text` author the entry through `TextDraft::replace` (a re-entry tombstones only
+    the run this editor wrote; a peer's concurrent run survives), and `ensure_writable` refuses a
+    viewer or commenter before a draft changes. The resolved string mirrors into the replica
+    through `apply_cell_text`/`apply_range_text`, so the ordered version does not move and the next
+    ordered set still lands at the relay's head. Remaining: the egui formula bar still commits
+    through the ordered `cell.set`/`range.fill`; wiring that commit to this surface (and skipping
+    the ordered feed for the text target) is the next UI slice behind `collab`.

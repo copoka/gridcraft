@@ -924,3 +924,36 @@ instead of dropping the link (truth line `collab/integration`, code head `2b9fa2
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the next RFC-0020 slice.
+
+## 69. Increment 23: the shell enters cell and range text as one lock-free entry (2026-12-12)
+
+Increment 23 wires the app shell's text editor onto the `Texts` surface: a formula-bar entry of a
+cell or a range becomes one authored run through `TextDraft::replace`, with no ordered version move
+and no lock, behind `collab` (truth line `collab/integration`, code `826a32d8`).
+
+- **Shell editor.** `LiveRoom::set_cell_text`/`set_range_text` replace this editor's previous run in
+  the cell or range and mirror the relay-resolved string into the replica through
+  `Replica::apply_cell_text`/`apply_range_text`. A re-entry replaces only the characters this editor
+  wrote (`TextDraft::replace`); a peer's concurrent run is not named and survives, so two editors
+  converge. `ensure_writable` refuses a viewer or commenter before a draft changes; the transport
+  refuses the same call.
+- **No version, no lock.** A text entry applies outside the ordered journal: the replica's version
+  stays put and the relay's per-document head is unchanged, so the next ordered set still lands at
+  `head + 1`.
+- **Tests.** App room 17 (13 before: cell re-entry replaces and converges, range re-entry, a
+  commenter reads but cannot write, and a text entry moves no version and leaves the next ordered
+  set free). Adapter conformance 66 (65 before:
+  `a_formula_bar_replacement_tombstones_only_the_drafts_run_and_converges` — ann's re-entry
+  tombstones her own `hel`, bob's `lo` survives, both stores agree in any order and on a replay,
+  and mirroring the resolved string moves no version).
+- **Drift.** `origin/main` `d5c81bc2` (43 commits, 7 files, the finance-function batch; no workflow
+  files in `a13d6261..d5c81bc2`) is content-merged as `db63a126`; the tree is `main` + the collab
+  files and `.github` stays on the branch base.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5705 tests run / 5705 passed, 0 failed, 5 skipped; parity
+  282/296). Feature runs with `collab`: app room 17/17; adapter unit 4 + conformance 66. Pushed to
+  `fork:collab/integration`; `#5230` (`c67cb589`) untouched, pin `bd573ed6` and `.github` untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the egui formula bar's commit onto this surface (skipping the ordered
+feed for the text target), then the next RFC-0020 slice.
