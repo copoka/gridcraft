@@ -592,3 +592,37 @@ Truth line `collab/integration`, parent `0d86147c`.
 
 Queue: (a) re-pin `craft-live` when `#8139` merges; (b) `#5230` manual merge or a workflow-scoped
 rebase; (c) keep truth green on the next drift.
+
+## 58. Increment 14: the app opens a live room (2026-12-12)
+
+Increment 14 is the first app-side consumer of the adapter. The `collab` feature is off by default;
+`GRIDCRAFT_LIVE_ROOM` (with optional `GRIDCRAFT_LIVE_ACTOR`/`GRIDCRAFT_LIVE_ROLE`) opens a room, and
+a build without the feature has no room, no panel and no gate.
+
+- **Feed/pump on the app's tick.** `apps/gridcraft/src/live.rs` keeps one `Replica` per room and runs
+  every 250 ms: pump the relay's tail after the replica's version (`Join::After`, because the
+  contract has no subscription yet), then diff the engine workbook against the replica and submit
+  one ordered set (`Replica::submit`, a versionless `Proposal` under `CHANGE_SCOPE`). A tick with
+  no difference publishes nothing; a tick while the link is `Connecting`/`Down` is refused
+  (`LiveError::NotLive`); the shell marks `Down` on a relay or gap error and rejoins with
+  `Join::Session` before the next feed.
+- **What travels.** Cells (value text, formulas, blanks) and sheet add/rename/delete/move. Not yet on
+  the wire: formatting, pictures, merges, Python cells, and a text value the formula bar would parse
+  as a number. A remote apply replaces the active workbook, rebuilds the calc index and clears the
+  local undo/redo, because the room's images are the only structural history it holds.
+- **Panel and presence.** `crates/ui-egui/src/collab.rs` draws the participant window from the
+  shell's `View` (name, role, place, version). Presence is the adapter's `PresenceValue`, published
+  per kind only when it changes; the list is the relay's snapshot with self included.
+- **Viewer gate.** A `View`/`Comment` client is refused every `undoable` command and
+  `edit.undo`/`edit.redo` in `SheetApp::run`, so ribbon, grid, control channel and scripts cannot
+  edit cells; the room also refuses the feed and `MockHub` refuses the submit. The resize-cancel
+  undo, column/row resize and a form control now go through `SheetApp::run` instead of `session.run`.
+- **Tests.** Six room tests over one `MockHub` (two editors converge both ways, an unchanged
+  workbook publishes nothing, a viewer is refused and publishes nothing, a down link refuses,
+  presence is published once and read back, an added sheet and its cells travel) and two UI tests
+  (the gate refuses document commands and passes view/save; single-user is ungated).
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`; `fork:collab/integration` pushed.
+
+Limits: the relay is the in-process `MockHub`; the transport (WebSocket, JWT, journal) is the next
+increment, and a viewer joining a room with history adopts the room's copy, not its own file.

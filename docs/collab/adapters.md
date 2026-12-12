@@ -341,6 +341,22 @@ is a gap, and a compacted `Commit` snapshot carries the relay version.
 
 Anything that needs a new contract surface is an issue on `craft-libs`, not a local fork.
 
+## Increment 14 in this branch: the app opens a room
+
+The first consumer of the adapter is the app itself, behind the `collab` feature (off by default;
+`GRIDCRAFT_LIVE_ROOM` names the document, `GRIDCRAFT_LIVE_ACTOR`/`_ROLE` the client).
+
+| piece | what it does |
+|---|---|
+| `apps/gridcraft/src/live.rs` | `LiveRoom`: one `Replica` per room, connected over `craft_live::MockHub`. A 250 ms tick pumps the relay tail (`Join::After`; the contract has no subscription yet), then diffs the engine workbook against the replica and submits one ordered set through `Replica::submit`. No difference — no publish; a `Connecting`/`Down` link refuses the tick, and a relay error marks the link down and rejoins with `Join::Session`. |
+| feed scope | cells (value text, formulas, blanks) and sheet add/rename/delete/move. Not on the wire yet: formatting, pictures, merges, Python cells, and text the formula bar would parse as a number. A remote apply replaces the active workbook, rebuilds the calc index and clears local undo/redo. |
+| `crates/ui-egui/src/collab.rs` | the participant window from the shell's `View` (name, role, place, version) and the view-only gate: a `View`/`Comment` client is refused every `undoable` command and `edit.undo`/`edit.redo` in `SheetApp::run`. |
+| presence | the adapter's `PresenceValue`, published per kind only when it changes; the panel reads the relay's snapshot. |
+| tests | six room cases over one `MockHub` and two UI gate cases. |
+
+The transport is still the in-process hub; WebSocket/JWT is the next increment. A viewer joining a
+room with history adopts the room's document rather than its own file.
+
 ## Mapping of the closed `#3613` branch
 
 | branch module | under this adapter |
@@ -361,3 +377,5 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
    Per-user history is in `Replica` (increment 12); version assignment and replay dedupe moved onto
    the relay behind `craft_live::Session` in increment 13 (`Replica::submit`, `apply_entry`).
 3. Keep the truth line green on each `main` drift and re-pin `craft-live` after `#8139` merges.
+4. Move the app room's relay from `MockHub` onto the transport (WebSocket, JWT, journal) and widen
+   the feed beyond cells and sheet structure.
