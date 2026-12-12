@@ -1,5 +1,6 @@
 use craft_live::{
-    Access, Body, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome, Role, Sequence, Session,
+    Access, Body, ConversationError, Conversations, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome,
+    Role, Sequence, Session,
 };
 use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
@@ -428,4 +429,72 @@ fn an_expired_invite_still_previews_but_refuses_redemption() {
 fn an_unknown_invite_key_is_refused_at_the_handshake() {
     let (server, _document) = start("book");
     assert!(RemoteSession::connect_guest(&server.url(), "no-such-key").is_err(), "the handshake refuses an unknown key");
+}
+
+/// A document maps to one conversation: an editor posts, the author is the session display (not
+/// the wire), and a reader's cursor replays exactly the messages it has not seen.
+#[test]
+fn a_conversation_posts_reads_and_replays_over_the_transport() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+
+    let conversation = Conversations::conversation_for(&ann, &document).expect("the document maps").expect("the relay has a conversation");
+    assert_eq!(Conversations::conversation_for(&ann, &document).expect("the mapping is stable"), Some(conversation.clone()));
+    assert!(Conversations::read(&ann, &conversation, None).expect("a fresh conversation is empty").is_empty());
+
+    let first = Conversations::post(&ann, &conversation, "ann", "hello").expect("the editor posts");
+    assert_eq!(first.author, "ann");
+    assert_eq!(first.body, "hello");
+    assert_eq!(first.id, 1, "the first message id is 1, so a `since` cursor reads it");
+    // The wire's author argument is not trusted: the admitted session's display names the post.
+    let second = Conversations::post(&ann, &conversation, "mallory", "again").expect("the editor posts again");
+    assert_eq!(second.author, "ann", "a client cannot post as somebody else");
+    assert!(second.id > first.id);
+
+    // A reader with a view role lists the record and replays only what follows its cursor.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::View, "s-bob"), document.clone()).expect("bob connects");
+    let _ = join(&bob, &document, "bob", Join::New);
+    let listed = Conversations::read(&bob, &conversation, None).expect("a viewer may read");
+    assert_eq!(listed, vec![first.clone(), second.clone()], "the whole record is in order");
+    assert_eq!(Conversations::read(&bob, &conversation, Some(first.id)).expect("the cursor replays the tail"), vec![second.clone()]);
+    assert!(Conversations::read(&bob, &conversation, Some(second.id)).expect("nothing after the head").is_empty());
+
+    // A viewer may read but not post; the transport refuses before the relay sees the call.
+    assert_eq!(Conversations::post(&bob, &conversation, "bob", "nope"), Err(ConversationError::Refused), "a viewer cannot post");
+}
+
+/// A commenter is not an editor either: it reads the conversation and is refused a post.
+#[test]
+fn a_commenter_reads_but_does_not_post() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let conversation = Conversations::conversation_for(&ann, &document).expect("maps").expect("a conversation");
+    Conversations::post(&ann, &conversation, "ann", "hello").expect("the editor posts");
+
+    let commenter = RemoteSession::connect(&server.url(), &token("cal", "book", Role::Comment, "s-cal"), document.clone()).expect("cal connects");
+    let _ = join(&commenter, &document, "cal", Join::New);
+    assert_eq!(Conversations::read(&commenter, &conversation, None).expect("a commenter reads").len(), 1);
+    assert_eq!(Conversations::post(&commenter, &conversation, "cal", "nope"), Err(ConversationError::Refused), "a commenter cannot post");
+}
+
+/// A guest that redeemed an edit invite posts as its joining display, so the guest path needs no
+/// cabinet account and still cannot spoof an author.
+#[test]
+fn a_guest_with_edit_access_posts_under_its_display() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (_, key) = Invites::mint(&ann, &document, Access::Edit, None).expect("the editor mints");
+
+    let (guest, _) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the guest dials with the key");
+    Invites::open(&guest, &key, "alice").expect("the guest redeems");
+    Session::join(&guest, &document, &JoinRequest { display: "alice".into(), role: Role::Edit, resume: Join::New })
+        .expect("the guest joins after redeeming");
+
+    let conversation = Conversations::conversation_for(&guest, &document).expect("maps").expect("a conversation");
+    let message = Conversations::post(&guest, &conversation, "alice", "hi from a guest").expect("an edit guest posts");
+    assert_eq!(message.author, "alice");
+    assert_eq!(message.body, "hi from a guest");
 }

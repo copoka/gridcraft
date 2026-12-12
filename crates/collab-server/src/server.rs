@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use craft_live::{DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId};
+use craft_live::{ConversationId, Conversations, DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId};
 use sha1::{Digest, Sha1};
 
 use crate::auth::{self, Claims};
@@ -323,7 +323,7 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
         // the call names the session it shares from, and the relay reports that session's role.
         Call::Mint { session, access, expires_at_ms, .. } => {
             let session = SessionId::new(session);
-            editor(relay, &session).and_then(|()| {
+            editor(relay, &session, "share this room").and_then(|()| {
                 let access = protocol::access_in(&access).map_err(|message| ("invalid", message))?;
                 relay
                     .mint(&document, access, expires_at_ms)
@@ -353,17 +353,39 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
             .map_err(|error| (protocol::invite_error_kind(&error), error.to_string())),
         Call::Revoke { session, invite, .. } => {
             let session = SessionId::new(session);
-            editor(relay, &session).and_then(|()| {
+            editor(relay, &session, "share this room").and_then(|()| {
                 relay.revoke(&InviteId::new(invite)).map(|()| Reply::Done).map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
             })
         }
         Call::RevokeGrant { session, grant, .. } => {
             let session = SessionId::new(session);
-            editor(relay, &session).and_then(|()| {
+            editor(relay, &session, "share this room").and_then(|()| {
                 relay
                     .revoke_grant(&GrantId::new(grant))
                     .map(|()| Reply::Done)
                     .map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
+            })
+        }
+        // The conversation contract carries no session: a viewer may read, but posting is an
+        // editor action, so the transport names the session and the relay reports its role.
+        Call::Conversation { .. } => relay
+            .conversation_for(&document)
+            .map(|conversation| Reply::Conversation { conversation: conversation.map(|id| id.as_str().to_owned()) })
+            .map_err(|error| (protocol::conversation_error_kind(&error), error.to_string())),
+        Call::ReadConversation { conversation, since, .. } => relay
+            .read(&ConversationId::new(conversation), since)
+            .map(|messages| Reply::Messages { messages: messages.iter().map(protocol::message_out).collect() })
+            .map_err(|error| (protocol::conversation_error_kind(&error), error.to_string())),
+        Call::Post { session, conversation, body, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session, "post to this room's conversation").and_then(|()| {
+                // The author is the joining display, not the wire: a client cannot post as
+                // somebody else, and a guest inherits the display it joined with.
+                let author = relay.author_of(&session).unwrap_or_else(|| claims.sub.clone());
+                relay
+                    .post(&ConversationId::new(conversation), &author, &body)
+                    .map(|message| Reply::Posted { message: protocol::message_out(&message) })
+                    .map_err(|error| (protocol::conversation_error_kind(&error), error.to_string()))
             })
         }
     };
@@ -374,11 +396,11 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
 }
 
 /// Whether this session joined as an editor. A viewer or commenter may read the room but not
-/// mint or revoke an invite.
-fn editor(relay: &LiveRelay, session: &SessionId) -> Result<(), (&'static str, String)> {
+/// mint or revoke an invite, nor post to its conversation.
+fn editor(relay: &LiveRelay, session: &SessionId, what: &str) -> Result<(), (&'static str, String)> {
     match relay.role_of(session) {
         Some(Role::Edit) => Ok(()),
-        _ => Err(("read_only", "only an editor may share this room".to_owned())),
+        _ => Err(("read_only", format!("only an editor may {what}"))),
     }
 }
 

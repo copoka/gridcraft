@@ -3,8 +3,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    Access, Body, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, Join, JoinRequest, Joined, Lock, Peer, PeerPresence,
-    PresenceError, Preview, Role, Scope, Sequence, SessionError, SessionId,
+    Access, Body, ConversationError, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, Join, JoinRequest, Joined, Lock,
+    Message, Peer, PeerPresence, PresenceError, Preview, Role, Scope, Sequence, SessionError, SessionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +97,28 @@ pub(crate) enum Call {
         session: String,
         grant: String,
     },
+    /// The conversation this document maps to. A backend with no chat answers `None`, so the
+    /// host draws no conversation surface at all.
+    Conversation {
+        document: String,
+        session: String,
+    },
+    /// Messages after `since`, in order. `None` reads the whole record; an id is the cursor a
+    /// client holds, so a reconnect replays only what it has not seen.
+    ReadConversation {
+        document: String,
+        session: String,
+        conversation: String,
+        since: Option<u64>,
+    },
+    /// Append a message. The author is the session's display name, never the wire; the transport
+    /// refuses a viewer or commenter before the relay sees it.
+    Post {
+        document: String,
+        session: String,
+        conversation: String,
+        body: String,
+    },
 }
 
 impl Call {
@@ -114,7 +136,10 @@ impl Call {
             | Call::Subscribe { document, .. }
             | Call::Mint { document, .. }
             | Call::Revoke { document, .. }
-            | Call::RevokeGrant { document, .. } => Some(document),
+            | Call::RevokeGrant { document, .. }
+            | Call::Conversation { document, .. }
+            | Call::ReadConversation { document, .. }
+            | Call::Post { document, .. } => Some(document),
             Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
@@ -131,7 +156,10 @@ impl Call {
             | Call::Subscribe { session, .. }
             | Call::Mint { session, .. }
             | Call::Revoke { session, .. }
-            | Call::RevokeGrant { session, .. } => Some(session),
+            | Call::RevokeGrant { session, .. }
+            | Call::Conversation { session, .. }
+            | Call::ReadConversation { session, .. }
+            | Call::Post { session, .. } => Some(session),
             Call::Join { .. } | Call::Snapshot { .. } | Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
@@ -207,6 +235,14 @@ pub(crate) struct GrantDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MessageDto {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum Response {
     Ok { id: u64, reply: Reply },
@@ -269,6 +305,18 @@ pub(crate) enum Reply {
     Opened {
         replayed: bool,
         grant: GrantDto,
+    },
+    /// The conversation this room maps to, or `None` when the backend has none.
+    Conversation {
+        conversation: Option<String>,
+    },
+    /// Messages after the client's cursor, in order.
+    Messages {
+        messages: Vec<MessageDto>,
+    },
+    /// The message the relay appended, with its assigned id and the relay's clock.
+    Posted {
+        message: MessageDto,
     },
 }
 
@@ -377,6 +425,23 @@ pub(crate) fn grant_in(grant: &GrantDto) -> Result<Grant, InviteError> {
         access: access_in(&grant.access).map_err(|_| InviteError::Unknown)?,
         redeemer: grant.redeemer.clone(),
     })
+}
+
+pub(crate) fn message_out(message: &Message) -> MessageDto {
+    MessageDto { id: message.id, author: message.author.clone(), body: message.body.clone(), at_ms: message.at_ms }
+}
+
+pub(crate) fn message_in(message: &MessageDto) -> Message {
+    Message { id: message.id, author: message.author.clone(), body: message.body.clone(), at_ms: message.at_ms }
+}
+
+pub(crate) fn conversation_error_kind(error: &ConversationError) -> &'static str {
+    match error {
+        ConversationError::Absent => "absent",
+        ConversationError::Unsupported => "unsupported",
+        ConversationError::Unknown => "unknown",
+        ConversationError::Refused => "refused",
+    }
 }
 
 pub(crate) fn invite_error_kind(error: &InviteError) -> &'static str {

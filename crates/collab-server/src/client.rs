@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    Access, Body, DocumentId, Entry, Frame, GrantId, Invite, InviteError, InviteId, InviteKey, Invites, JoinRequest, Joined, Lock, OpenOutcome,
-    PeerPresence, Presence, PresenceError, Preview, Scope, Sequence, Session as Contract, SessionError, SessionId,
+    Access, Body, ConversationError, ConversationId, Conversations, DocumentId, Entry, Frame, GrantId, Invite, InviteError, InviteId, InviteKey,
+    Invites, JoinRequest, Joined, Lock, Message, OpenOutcome, PeerPresence, Presence, PresenceError, Preview, Scope, Sequence, Session as Contract,
+    SessionError, SessionId,
 };
 use sha1::{Digest, Sha1};
 
@@ -341,7 +342,56 @@ impl Invites for RemoteSession {
     }
 }
 
+/// The conversation contract over the socket. The connection's admitted session names the
+/// reader and the poster; the relay refuses a non-editor post and always takes the author from
+/// the session display, so `author` is only the contract's local label here.
+impl Conversations for RemoteSession {
+    fn conversation_for(&self, document: &DocumentId) -> Result<Option<ConversationId>, ConversationError> {
+        if document != &self.document {
+            return Err(ConversationError::Absent);
+        }
+        let session = self.conversation_session()?;
+        let call = Call::Conversation { document: document.as_str().to_owned(), session: session.as_str().to_owned() };
+        match self.call(call).map_err(conversation_transport)? {
+            Reply::Conversation { conversation } => Ok(conversation.map(ConversationId::new)),
+            _ => Err(ConversationError::Absent),
+        }
+    }
+
+    fn read(&self, conversation: &ConversationId, since: Option<u64>) -> Result<Vec<Message>, ConversationError> {
+        let session = self.conversation_session()?;
+        let call = Call::ReadConversation {
+            document: self.document.as_str().to_owned(),
+            session: session.as_str().to_owned(),
+            conversation: conversation.as_str().to_owned(),
+            since,
+        };
+        match self.call(call).map_err(conversation_transport)? {
+            Reply::Messages { messages } => Ok(messages.iter().map(protocol::message_in).collect()),
+            _ => Err(ConversationError::Absent),
+        }
+    }
+
+    fn post(&self, conversation: &ConversationId, _author: &str, body: &str) -> Result<Message, ConversationError> {
+        let session = self.conversation_session()?;
+        let call = Call::Post {
+            document: self.document.as_str().to_owned(),
+            session: session.as_str().to_owned(),
+            conversation: conversation.as_str().to_owned(),
+            body: body.to_owned(),
+        };
+        match self.call(call).map_err(conversation_transport)? {
+            Reply::Posted { message } => Ok(protocol::message_in(&message)),
+            _ => Err(ConversationError::Absent),
+        }
+    }
+}
+
 impl RemoteSession {
+    fn conversation_session(&self) -> Result<SessionId, ConversationError> {
+        self.session_slot().clone().ok_or(ConversationError::Absent)
+    }
+
     /// The ordered tail after `after`, served on the already-admitted `session`. This is the tail
     /// subscription the app polls each tick: no join is minted or dropped, and a client below the
     /// relay's compaction point still receives the split snapshot first. The returned entries are
@@ -424,6 +474,19 @@ fn transport(error: ClientError) -> SessionError {
         ClientError::Protocol(message) if message.starts_with("read_only") => SessionError::ReadOnly,
         ClientError::Protocol(message) if message.starts_with("unknown_session") => SessionError::UnknownSession,
         other => SessionError::Invalid(other.to_string()),
+    }
+}
+
+/// Map a transport refusal onto the conversation contract. `Refused` covers an authorization
+/// refusal (a non-editor post) and a body the relay will not take; `Unknown` a foreign id.
+fn conversation_transport(error: ClientError) -> ConversationError {
+    match error {
+        ClientError::Auth => ConversationError::Absent,
+        ClientError::Protocol(message) if message.starts_with("refused") || message.starts_with("read_only") => ConversationError::Refused,
+        ClientError::Protocol(message) if message.starts_with("unknown") => ConversationError::Unknown,
+        ClientError::Protocol(message) if message.starts_with("unsupported") => ConversationError::Unsupported,
+        ClientError::Protocol(message) if message.starts_with("absent") => ConversationError::Absent,
+        _ => ConversationError::Absent,
     }
 }
 

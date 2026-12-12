@@ -29,8 +29,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use craft_live::{
-    Access, DocumentId, Entry, Invite, InviteError, InviteKey, Invites, Join, JoinRequest, Presence as PresenceContract, Role, Sequence,
-    Session as SessionContract, SessionError, SessionId,
+    Access, ConversationId, Conversations, DocumentId, Entry, Invite, InviteError, InviteKey, Invites, Join, JoinRequest, Message,
+    Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionError, SessionId,
 };
 use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
 use gridcraft_collab_server::command_tail;
@@ -90,9 +90,10 @@ pub(crate) struct Tick {
     pub published: bool,
 }
 
-/// What the room needs from a relay: the two contract traits it is written against, plus a tail
-/// subscription so a poll does not mint and drop a join every tick.
-pub(crate) trait Relay: SessionContract + PresenceContract {
+/// What the room needs from a relay: the contract traits it is written against, plus a tail
+/// subscription so a poll does not mint and drop a join every tick. Chat is one more optional
+/// contract surface: a room that maps no conversation simply draws no panel.
+pub(crate) trait Relay: SessionContract + PresenceContract + Conversations {
     /// The ordered tail after `after`, served on the already-admitted `session`. A backend with a
     /// subscription (the WebSocket relay) asks for the tail directly; the in-process `MockHub`,
     /// which has none, falls back to a short-lived `Join::After`.
@@ -156,6 +157,12 @@ pub(crate) struct LiveRoom {
     /// The last presence value published per kind, so a repeated value is not sent again and two
     /// kinds announced in one tick do not displace each other.
     announced: BTreeMap<PresenceKind, PresenceValue>,
+    /// The room's conversation, resolved once on the first tick. `None` means the backend has
+    /// none, so the app draws no conversation surface.
+    conversation: Option<ConversationId>,
+    /// Every message the room has read, in id order. `read` is asked from the last id, so a
+    /// reconnecting client replays only what it has not seen.
+    messages: Vec<Message>,
 }
 
 impl LiveRoom {
@@ -198,6 +205,8 @@ impl LiveRoom {
             link: Link::Live,
             pending,
             announced: BTreeMap::new(),
+            conversation: None,
+            messages: Vec::new(),
         })
     }
 
@@ -257,6 +266,59 @@ impl LiveRoom {
             return Err(LiveError::Viewer);
         }
         self.relay.mint_invite(&self.document, access, expires_at_ms).map(|(_, key)| key).map_err(relay_error)
+    }
+
+    /// The room's conversation, resolved on the first call. `None` means the backend has no chat,
+    /// so the app draws no conversation surface rather than a control that always fails.
+    pub fn conversation(&mut self) -> Result<Option<ConversationId>, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if self.conversation.is_none() {
+            self.conversation = Conversations::conversation_for(&*self.relay, &self.document).map_err(relay_error)?;
+        }
+        Ok(self.conversation.clone())
+    }
+
+    pub fn conversation_id(&self) -> Option<&ConversationId> {
+        self.conversation.as_ref()
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Read the messages after the last id this room holds. A first call with no cursor reads the
+    /// whole record; later calls are exactly the replay a reconnect needs.
+    pub fn refresh_messages(&mut self) -> Result<usize, LiveError> {
+        let Some(conversation) = self.conversation()? else {
+            return Ok(0);
+        };
+        let since = self.messages.last().map(|message| message.id);
+        let fresh = Conversations::read(&*self.relay, &conversation, since).map_err(relay_error)?;
+        let count = fresh.len();
+        self.messages.extend(fresh);
+        Ok(count)
+    }
+
+    /// Post a message as this client. Only an editor may; the transport enforces the same rule,
+    /// so this local check is a shortcut, never the authorization.
+    pub fn post_message(&mut self, body: &str) -> Result<(), LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        let Some(conversation) = self.conversation()? else {
+            return Err(LiveError::Relay("this room has no conversation".to_owned()));
+        };
+        let actor = self.actor.clone();
+        let message = Conversations::post(&*self.relay, &conversation, &actor, body).map_err(relay_error)?;
+        if self.messages.last().is_none_or(|held| held.id < message.id) {
+            self.messages.push(message);
+        }
+        Ok(())
     }
 
     /// Publish the active sheet for this session's presence, when the replica knows its key.
@@ -774,6 +836,22 @@ mod tests {
         let a1 = bob_sheet.cell(CellRef::parse("A1").expect("cell address")).expect("A1 survived the merge");
         assert!(seen.styles.get(a1.style).font.bold, "the bold style reached bob as a value, not an id");
         assert_eq!(bob_sheet.merges, vec![merged], "the merge reached bob");
+    }
+
+    #[test]
+    fn a_conversation_resolves_and_only_an_editor_posts() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let conversation = ann.conversation().expect("the room maps a conversation").expect("the hub has one");
+        assert_eq!(ann.conversation_id(), Some(&conversation));
+        ann.post_message("hello").expect("the editor posts");
+        let posted = ann.messages().last().expect("the post is held");
+        assert_eq!(posted.author, "ann");
+        assert_eq!(posted.body, "hello");
+
+        let mut viewer = room(&hub, "vic", Role::View, &Workbook::new());
+        let _ = viewer.conversation().expect("the viewer maps the conversation too");
+        assert_eq!(viewer.post_message("nope"), Err(LiveError::Viewer), "a viewer cannot post");
     }
 
     #[test]

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use craft_live::{
-    Access, Body, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, Joined, Lock,
-    OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId, ReplicaId, Scope, Sequence, Session, SessionError, SessionId,
+    Access, Body, ConversationError, ConversationId, Conversations, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId,
+    InviteKey, Invites, Join, JoinRequest, Joined, Lock, Message, OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId,
+    ReplicaId, Scope, Sequence, Session, SessionError, SessionId,
 };
 use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
@@ -41,6 +42,19 @@ struct JournalEntry {
     change: ChangeSet,
 }
 
+/// The room's chat record. Message ids start at 1, so `read(None)` returns the whole record and
+/// `read(Some(id))` is the exact cursor a client holds: everything after `id`.
+struct ConversationRecord {
+    next: u64,
+    messages: Vec<Message>,
+}
+
+impl Default for ConversationRecord {
+    fn default() -> Self {
+        ConversationRecord { next: 1, messages: Vec::new() }
+    }
+}
+
 struct State {
     document: DocumentId,
     relay: RelayId,
@@ -67,6 +81,7 @@ struct State {
     next_grant: u64,
     invites: BTreeMap<InviteId, InviteRecord>,
     grants: BTreeMap<GrantId, Grant>,
+    conversations: BTreeMap<ConversationId, ConversationRecord>,
     journal: VecDeque<JournalEntry>,
 }
 
@@ -82,6 +97,12 @@ impl State {
         } else {
             Err(SessionError::Invalid(format!("this relay serves `{}`, not `{document}`", self.document)))
         }
+    }
+
+    /// The one conversation a document maps to. It is derived from the room key, so a reconnect
+    /// finds the same record and a second relay for another document cannot collide with it.
+    fn conversation(&self) -> ConversationId {
+        ConversationId::new(format!("conversation:{}", self.document))
     }
 
     fn admitted(&self, session: &SessionId) -> Result<Admitted, SessionError> {
@@ -171,6 +192,7 @@ impl LiveRelay {
                 next_grant: 0,
                 invites: BTreeMap::new(),
                 grants: BTreeMap::new(),
+                conversations: BTreeMap::new(),
                 journal: VecDeque::new(),
             }),
         }
@@ -202,6 +224,12 @@ impl LiveRelay {
     /// carries no session, so the transport uses this to enforce "only an editor mints".
     pub fn role_of(&self, session: &SessionId) -> Option<Role> {
         self.lock().sessions.get(session).map(|admitted| admitted.peer.role)
+    }
+
+    /// The display name a session joined with. The conversation contract carries an author but no
+    /// session, so the transport derives the author here rather than trusting the wire.
+    pub fn author_of(&self, session: &SessionId) -> Option<String> {
+        self.lock().sessions.get(session).map(|admitted| admitted.peer.display.clone())
     }
 
     pub fn bind(&self, session: &SessionId, sid: &str) {
@@ -496,3 +524,50 @@ impl Invites for LiveRelay {
         Ok(())
     }
 }
+
+impl Conversations for LiveRelay {
+    fn conversation_for(&self, document: &DocumentId) -> Result<Option<ConversationId>, ConversationError> {
+        let state = self.lock();
+        if document != &state.document {
+            return Err(ConversationError::Absent);
+        }
+        Ok(Some(state.conversation()))
+    }
+
+    fn read(&self, conversation: &ConversationId, since: Option<u64>) -> Result<Vec<Message>, ConversationError> {
+        let state = self.lock();
+        if conversation != &state.conversation() {
+            return Err(ConversationError::Unknown);
+        }
+        let Some(record) = state.conversations.get(conversation) else {
+            return Ok(Vec::new());
+        };
+        let after = since.unwrap_or(0);
+        Ok(record.messages.iter().filter(|message| message.id > after).cloned().collect())
+    }
+
+    /// Append a message at the relay's clock. The transport checks the session role; the contract
+    /// itself carries none, so an empty or oversized body is the only refusal here.
+    fn post(&self, conversation: &ConversationId, author: &str, body: &str) -> Result<Message, ConversationError> {
+        if author.trim().is_empty() {
+            return Err(ConversationError::Refused);
+        }
+        if body.trim().is_empty() || body.len() > MAX_MESSAGE_BYTES {
+            return Err(ConversationError::Refused);
+        }
+        let mut state = self.lock();
+        if conversation != &state.conversation() {
+            return Err(ConversationError::Unknown);
+        }
+        let now = state.now_ms;
+        let record = state.conversations.entry(conversation.clone()).or_default();
+        let message = Message { id: record.next, author: author.to_owned(), body: body.to_owned(), at_ms: now };
+        record.next = record.next.saturating_add(1);
+        record.messages.push(message.clone());
+        Ok(message)
+    }
+}
+
+/// The largest message one post may carry. The relay bounds work so a client cannot make the
+/// room's state grow without limit through the chat surface.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024;

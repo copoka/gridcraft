@@ -157,6 +157,30 @@ impl App {
                 }
             }
         }
+        // The conversation panel is a pure view too: resolve the room's conversation once, poll it
+        // while the panel is open, and perform the post a button asked for. The draft stays in the
+        // panel state between ticks, so a slow relay never blocks the frame.
+        let previous_conversation = self.app.collab.as_ref().and_then(|view| view.conversation.clone());
+        let conversation_open = previous_conversation.as_ref().is_none_or(|conversation| conversation.open);
+        let mut conversation_draft = previous_conversation.as_ref().map(|conversation| conversation.draft.clone()).unwrap_or_default();
+        let mut conversation_error = previous_conversation.as_ref().and_then(|conversation| conversation.error.clone());
+        if let Some(room) = self.live.as_mut() {
+            if let Err(error) = room.conversation() {
+                log::debug!("collab: conversation not resolved: {error}");
+            }
+            if conversation_open && let Err(error) = room.refresh_messages() {
+                log::debug!("collab: conversation not read: {error}");
+            }
+            if let Some(pending) = previous_conversation.as_ref().and_then(|conversation| conversation.pending.clone()) {
+                match room.post_message(&pending) {
+                    Ok(()) => {
+                        conversation_draft.clear();
+                        conversation_error = None;
+                    }
+                    Err(error) => conversation_error = Some(error.to_string()),
+                }
+            }
+        }
         let Some(room) = self.live.as_ref() else { return };
         let access = ui_access(room.role());
         let open = self.app.collab.as_ref().is_none_or(|view| view.open);
@@ -179,6 +203,22 @@ impl App {
             .into_iter()
             .map(|person| gridcraft_ui_egui::collab::Participant { name: person.name, access: ui_access(person.role), at: person.at })
             .collect();
+        let conversation = room.conversation_id().map(|id| gridcraft_ui_egui::collab::Conversation {
+            id: id.as_str().to_owned(),
+            messages: room
+                .messages()
+                .iter()
+                .map(|message| gridcraft_ui_egui::collab::ChatMessage {
+                    author: message.author.clone(),
+                    body: message.body.clone(),
+                    at_ms: message.at_ms,
+                })
+                .collect(),
+            draft: conversation_draft,
+            pending: None,
+            error: conversation_error,
+            open: conversation_open,
+        });
         self.app.collab = Some(gridcraft_ui_egui::collab::View {
             document: room.document().as_str().to_owned(),
             me: room.actor().to_owned(),
@@ -188,6 +228,7 @@ impl App {
             participants,
             open,
             share,
+            conversation,
         });
     }
 }

@@ -286,6 +286,7 @@ impl SheetApp {
         #[cfg(feature = "collab")]
         if let Some(view) = self.collab.as_mut() {
             super::collab::panel(view, &ctx);
+            super::collab::conversation_panel(view, &ctx);
         }
         // Last, so its resize cursors win over the widgets under the window edges.
         ribbon::window_frame(self, &ctx);

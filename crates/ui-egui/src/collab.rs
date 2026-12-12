@@ -51,6 +51,26 @@ pub struct Share {
     pub error: Option<String>,
 }
 
+/// One message in the room's conversation, as the relay reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub author: String,
+    pub body: String,
+    pub at_ms: u64,
+}
+
+/// The conversation surface's state. Like [`Share`], a button sets `pending` and the app shell
+/// performs the post on its next tick; the shell reports the messages and any error back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: String,
+    pub messages: Vec<ChatMessage>,
+    pub draft: String,
+    pub pending: Option<String>,
+    pub error: Option<String>,
+    pub open: bool,
+}
+
 /// The room as the app shell reports it, refreshed each tick. It carries no session: the panel
 /// only draws, and the gate only reads `access`.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +86,8 @@ pub struct View {
     pub open: bool,
     /// The host sharing surface (an editor only). The shell performs the mint a button asks for.
     pub share: Share,
+    /// The room's conversation when the backend has one; `None` draws no conversation surface.
+    pub conversation: Option<Conversation>,
 }
 
 impl View {
@@ -117,6 +139,12 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
                     }
                 });
             }
+            if let Some(conversation) = view.conversation.as_mut() {
+                ui.separator();
+                if ui.button(language.tr("Conversation")).clicked() {
+                    conversation.open = true;
+                }
+            }
             if access == Access::Edit {
                 ui.separator();
                 ui.label(language.tr("Share"));
@@ -146,6 +174,61 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
             }
         });
     view.open = open;
+}
+
+/// Draw the conversation panel for this window's viewport. The panel only reports; the shell
+/// performs the read and the post on its own tick, so a slow relay never blocks a frame.
+pub fn conversation_panel(view: &mut View, ctx: &egui::Context) {
+    let connected = view.connected;
+    let access = view.access;
+    let language = i18n::current(ctx);
+    let Some(conversation) = view.conversation.as_mut() else {
+        return;
+    };
+    if !conversation.open {
+        return;
+    }
+    let mut open = conversation.open;
+    egui::Window::new(language.tr("Conversation"))
+        .id(egui::Id::unique("gridcraft-collab-conversation"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+        .default_size([320.0, 260.0])
+        .resizable(true)
+        .collapsible(true)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if !connected {
+                ui.label(language.tr("Not connected to the live room."));
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
+                if conversation.messages.is_empty() {
+                    ui.weak(language.tr("No messages yet."));
+                }
+                for message in &conversation.messages {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(message.author.as_str());
+                        ui.label(message.body.as_str());
+                    });
+                }
+            });
+            ui.separator();
+            if access == Access::Edit {
+                ui.horizontal(|ui| {
+                    let entry = ui.add(egui::TextEdit::singleline(&mut conversation.draft).hint_text(language.tr("Write a message")));
+                    let entered = entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if (ui.button(language.tr("Send")).clicked() || entered) && !conversation.draft.trim().is_empty() {
+                        conversation.pending = Some(conversation.draft.trim().to_owned());
+                    }
+                });
+            } else {
+                ui.weak(language.tr("You can read this live conversation but not post to it."));
+            }
+            if let Some(error) = &conversation.error {
+                ui.label(error);
+            }
+        });
+    conversation.open = open;
 }
 
 /// The refusal a view-only client gets for a command that would change the document, if any.
@@ -178,6 +261,7 @@ mod tests {
             participants: Vec::new(),
             open: true,
             share: Share::default(),
+            conversation: None,
         });
         app
     }
