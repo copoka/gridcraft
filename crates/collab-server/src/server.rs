@@ -125,8 +125,18 @@ fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims) {
             Ok(Some((0x1 | 0x2, payload))) => {
                 let Ok(text) = std::str::from_utf8(&payload) else { break };
                 let Ok(request) = serde_json::from_str::<Request>(text) else { break };
-                let Ok(bytes) = serde_json::to_vec(&dispatch(relay, claims, request)) else { break };
-                if write_frame(&mut stream, 0x1, &bytes, false).is_err() {
+                let mut broken = false;
+                for response in expand(dispatch(relay, claims, request)) {
+                    let Ok(bytes) = serde_json::to_vec(&response) else {
+                        broken = true;
+                        break;
+                    };
+                    if write_frame(&mut stream, 0x1, &bytes, false).is_err() {
+                        broken = true;
+                        break;
+                    }
+                }
+                if broken {
                     break;
                 }
             }
@@ -143,6 +153,59 @@ fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims) {
             Err(_) => break,
         }
     }
+}
+
+/// One reply, or a run of snapshot parts followed by the reply that names the tail. A snapshot
+/// above one frame travels as [`Reply::SnapshotPart`] messages so no single message can exceed the
+/// transport's frame limit; a client reads them, assembles the snapshot and then reads the final
+/// reply. Every other call is one message.
+fn expand(response: Response) -> Vec<Response> {
+    let Response::Ok { id, reply } = response else {
+        return vec![response];
+    };
+    match reply {
+        Reply::Joined { session, peer, relay, sequence, replica, resumed, tail, locks, protocol: spoken } => {
+            let (parts, entries) = split_parts(tail);
+            let mut out: Vec<Response> = parts.into_iter().map(|reply| Response::Ok { id, reply }).collect();
+            out.push(Response::Ok {
+                id,
+                reply: Reply::Joined { session, peer, relay, sequence, replica, resumed, tail: entries, locks, protocol: spoken },
+            });
+            out
+        }
+        Reply::Tail { sequence, entries } => {
+            let (parts, entries) = split_parts(entries);
+            let mut out: Vec<Response> = parts.into_iter().map(|reply| Response::Ok { id, reply }).collect();
+            out.push(Response::Ok { id, reply: Reply::Tail { sequence, entries } });
+            out
+        }
+        other => vec![Response::Ok { id, reply: other }],
+    }
+}
+
+/// Separate snapshot parts from the ordinary tail entries. A part is recognised by the relay's
+/// binary header inside its frame; everything else (a change set, an inline small snapshot) stays
+/// in the tail and is read by the adapter as before.
+fn split_parts(entries: Vec<protocol::EntryDto>) -> (Vec<Reply>, Vec<protocol::EntryDto>) {
+    let mut parts = Vec::new();
+    let mut rest = Vec::new();
+    for entry in entries {
+        if let protocol::BodyDto::Frame { payload } = &entry.body
+            && let Ok(bytes) = protocol::decode(payload)
+            && let Some(part) = crate::snapshot::parse(&bytes)
+        {
+            parts.push(Reply::SnapshotPart {
+                sequence: entry.sequence,
+                version: part.version,
+                index: part.index,
+                total: part.total,
+                payload: protocol::encode(&part.slice),
+            });
+        } else {
+            rest.push(entry);
+        }
+    }
+    (parts, rest)
 }
 
 fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
@@ -205,6 +268,10 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
         Call::PresenceLeave { session, .. } => Presence::leave(relay, &document, &SessionId::new(session))
             .map(|()| Reply::Done)
             .map_err(|error| (protocol::presence_kind(&error), "the presence leave was refused".to_owned())),
+        Call::Subscribe { session, after, .. } => relay
+            .subscribe(&document, &SessionId::new(session), after)
+            .map(|(sequence, tail)| Reply::Tail { sequence: sequence.0, entries: tail.iter().map(protocol::entry_out).collect() })
+            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
     };
     match result {
         Ok(reply) => Response::Ok { id, reply },

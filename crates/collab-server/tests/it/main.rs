@@ -21,6 +21,15 @@ fn start_with_journal(document: &str, max_journal: usize) -> (Server, DocumentId
     (server, document)
 }
 
+/// A relay whose snapshots split at `part` bytes, so a small workbook exercises the multi-frame
+/// path a room above one frame takes.
+fn start_with_part(document: &str, max_journal: usize, part: usize) -> (Server, DocumentId) {
+    let document = DocumentId::new(document);
+    let relay = LiveRelay::with_snapshot_part(document.clone(), max_journal, part);
+    let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+    (server, document)
+}
+
 fn join(client: &RemoteSession, document: &DocumentId, display: &str, resume: Join) -> (craft_live::SessionId, Vec<craft_live::Entry>) {
     let joined =
         Session::join(client, document, &JoinRequest { display: display.into(), role: Role::Edit, resume }).expect("the relay admits the session");
@@ -107,6 +116,125 @@ fn a_compacted_journal_catches_a_lagging_client_up_without_moving_versions() {
     let (_, inside) = join(&ann, &document, "ann", Join::After(Sequence(1)));
     assert!(inside.iter().all(|entry| matches!(entry.body, Body::Frame(_))));
     assert_eq!(inside.iter().map(|entry| entry.sequence.0).collect::<Vec<_>>(), vec![2, 3]);
+}
+
+#[test]
+fn the_relay_splits_a_snapshot_above_one_part_at_the_base_version() {
+    let document = DocumentId::new("book");
+    // A journal of one and a 16-byte part: after three writes the relay holds base 2 with the
+    // snapshot spanning several parts, and the retained set 3 after it.
+    let relay = LiveRelay::with_snapshot_part(document.clone(), 1, 16);
+    let joined = Session::join(&relay, &document, &JoinRequest { display: "ann".into(), role: Role::Edit, resume: Join::New })
+        .expect("the relay admits the session");
+    let session = joined.session;
+    let mut replica = Replica::blank("ann", Role::Edit);
+    for (at, input) in [("A1", "1"), ("B1", "2"), ("C1", "3")] {
+        let at = CellRef::parse(at).expect("a cell address");
+        replica
+            .submit(&relay, &document, &session, "ann", vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto(input.into()) }])
+            .expect("the relay sequences the set");
+    }
+    let (head, tail) = relay.subscribe(&document, &session, 0).expect("the session subscribes");
+    assert_eq!(head, Sequence(3), "the subscription reports the head");
+
+    let mut part_sequences = Vec::new();
+    for entry in &tail {
+        if let Body::Frame(frame) = &entry.body
+            && frame.bytes().starts_with(b"GCSP")
+        {
+            part_sequences.push(entry.sequence);
+            assert_eq!(&frame.bytes()[..4], b"GCSP", "every part carries the part magic");
+            assert_eq!(u64::from_be_bytes(frame.bytes()[4..12].try_into().expect("a version")), 2, "parts carry the base version");
+        }
+    }
+    assert!(part_sequences.len() >= 2, "the snapshot is split into parts");
+    assert!(part_sequences.iter().all(|sequence| *sequence == Sequence(2)), "every part keeps the base sequence");
+    assert_eq!(tail.last().map(|entry| entry.sequence), Some(Sequence(3)), "the retained set keeps its own version");
+}
+
+#[test]
+fn a_room_above_one_frame_is_caught_up_at_a_lagging_client_without_loss() {
+    let (server, document) = start_with_part("book", 1, 16);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "B1", "2");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "C1", "3");
+
+    // Bob at 0 is below the compaction point: his join reply streams the snapshot as several
+    // parts, which the client assembles into one snapshot before the retained set 3.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (_bob_session, tail) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+    assert_eq!(tail.len(), 2, "one assembled snapshot and the retained set");
+    assert!(matches!(tail[0].body, Body::Frame(_)), "the assembled snapshot leads the tail");
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the snapshot and the set apply");
+    assert_eq!(bob_replica.version(), 3, "versions never move");
+    assert_eq!(ann_replica.version(), 3, "the author's version is untouched");
+    for (at, value) in [("A1", 1.0), ("B1", 2.0), ("C1", 3.0)] {
+        assert_eq!(bob_replica.value(SheetKey(0), at), Some(Value::Number(value)), "{at} survived the split snapshot");
+    }
+}
+
+#[test]
+fn a_reconnect_after_compaction_reloads_the_split_snapshot() {
+    let (server, document) = start_with_part("book", 1, 16);
+    // Bob joins an empty room (ack 0), then the journal compacts past him.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::New);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "B1", "2");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "C1", "3");
+
+    // A resume from the acknowledged 0 is below the compaction point: the relay re-hands the
+    // snapshot (in parts) and the retained tail, without moving any version.
+    bob.reconnect().expect("the socket dials again");
+    let (_, tail) = join(&bob, &document, "bob", Join::Session(bob_session.clone()));
+    assert!(matches!(tail.first().map(|entry| &entry.body), Some(Body::Frame(_))), "the snapshot leads the resumed tail");
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the resumed snapshot and tail apply");
+    assert_eq!(bob_replica.version(), 3);
+    for (at, value) in [("A1", 1.0), ("B1", 2.0), ("C1", 3.0)] {
+        assert_eq!(bob_replica.value(SheetKey(0), at), Some(Value::Number(value)), "{at} survived the reconnect");
+    }
+
+    // The resume acknowledged the tail; the next resume has nothing left.
+    let (_, again) = join(&bob, &document, "bob", Join::Session(bob_session));
+    assert!(again.is_empty(), "the second resume is empty");
+}
+
+#[test]
+fn a_tail_subscription_catches_up_on_the_admitted_session() {
+    let (server, document) = start("book");
+    // Bob joins an empty room so his acknowledged version is 0; ann then writes set 1.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::New);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+
+    // The subscription serves the tail on bob's own session, with no join minted or dropped.
+    let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("the session subscribes");
+    assert_eq!(tail.len(), 1, "one set, no snapshot");
+    assert_eq!(tail[0].sequence, Sequence(1));
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the subscription tail applies");
+    assert_eq!(bob_replica.version(), 1);
+    assert_eq!(bob_replica.value(SheetKey(0), "A1"), Some(Value::Number(1.0)));
+
+    // The subscription advanced the acknowledged version, so a resume of the same session is
+    // empty: no second join was needed to learn where bob stood.
+    let (_, resume) = join(&bob, &document, "bob", Join::Session(bob_session));
+    assert!(resume.is_empty(), "the subscription moved the ack without a new join");
+
+    // Nothing new: an empty subscription publishes nothing.
+    let empty = bob.subscribe(&document, &craft_live::SessionId::new("no-such-session"), Sequence(1));
+    assert!(empty.is_err(), "an unknown session cannot subscribe");
 }
 
 #[test]

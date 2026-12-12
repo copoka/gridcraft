@@ -17,6 +17,7 @@ mod client;
 mod protocol;
 mod relay;
 mod server;
+mod snapshot;
 mod wire;
 
 pub use auth::{APP, AuthError, Claims, sign, verify};

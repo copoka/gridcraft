@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use craft_live::{DocumentId, Join, JoinRequest, Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionId};
+use craft_live::{
+    DocumentId, Entry, Join, JoinRequest, Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionError, SessionId,
+};
 use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
 use gridcraft_collab_server::command_tail;
 use gridcraft_engine::core::parse::parse_input;
@@ -87,9 +89,45 @@ pub(crate) struct Tick {
     pub published: bool,
 }
 
-/// What the room needs from a relay: the two contract traits it is written against.
-pub(crate) trait Relay: SessionContract + PresenceContract {}
-impl<T: SessionContract + PresenceContract> Relay for T {}
+/// What the room needs from a relay: the two contract traits it is written against, plus a tail
+/// subscription so a poll does not mint and drop a join every tick.
+pub(crate) trait Relay: SessionContract + PresenceContract {
+    /// The ordered tail after `after`, served on the already-admitted `session`. A backend with a
+    /// subscription (the WebSocket relay) asks for the tail directly; the in-process `MockHub`,
+    /// which has none, falls back to a short-lived `Join::After`.
+    fn tail_after(&self, document: &DocumentId, session: &SessionId, after: Sequence, role: Role, display: &str) -> Result<Vec<Entry>, SessionError>;
+}
+
+impl Relay for craft_live::MockHub {
+    fn tail_after(
+        &self,
+        document: &DocumentId,
+        _session: &SessionId,
+        after: Sequence,
+        role: Role,
+        display: &str,
+    ) -> Result<Vec<Entry>, SessionError> {
+        let request = JoinRequest { display: display.to_owned(), role, resume: Join::After(after) };
+        let poll = SessionContract::join(self, document, &request)?;
+        let tail = poll.tail.clone();
+        // A failed leave only leaves an idle session; the tail is already the relay's answer.
+        let _ = SessionContract::leave(self, document, &poll.session);
+        Ok(tail)
+    }
+}
+
+impl Relay for gridcraft_collab_server::RemoteSession {
+    fn tail_after(
+        &self,
+        document: &DocumentId,
+        session: &SessionId,
+        after: Sequence,
+        _role: Role,
+        _display: &str,
+    ) -> Result<Vec<Entry>, SessionError> {
+        self.subscribe(document, session, after)
+    }
+}
 
 /// The live room: one replica in step with a `craft_live::Session`.
 pub(crate) struct LiveRoom {
@@ -216,15 +254,11 @@ impl LiveRoom {
         if let Some(applied) = self.pending.take() {
             return Ok(Tick { applied: Some(applied), published: false });
         }
-        // Pump: a poll session joins after the held version and is dropped again; the ordered
-        // tail is all this contract exposes without a subscription.
-        let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::After(Sequence(self.replica.version())) };
-        let poll = SessionContract::join(&*self.relay, &self.document, &request).map_err(relay_error)?;
-        let tail = poll.tail.clone();
-        if let Err(error) = SessionContract::leave(&*self.relay, &self.document, &poll.session) {
-            // The tail is still the relay's answer; a failed leave only leaves an idle session.
-            let _ = error;
-        }
+        // Pump: subscribe the admitted session for the tail after the held version. A client below
+        // the relay's compaction point receives the split snapshot first, then the retained sets;
+        // no join is minted or dropped each tick.
+        let tail =
+            self.relay.tail_after(&self.document, &self.session, Sequence(self.replica.version()), self.role, &self.actor).map_err(relay_error)?;
         if !tail.is_empty() {
             let applied = self.replica.apply_entries(&command_tail(&tail)).map_err(entries_error)?;
             if applied.iter().any(|step| !step.duplicate) {

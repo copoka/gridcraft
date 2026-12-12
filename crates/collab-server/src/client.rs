@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    DocumentId, JoinRequest, Joined, Lock, PeerPresence, Presence, PresenceError, Scope, Sequence, Session as Contract, SessionError, SessionId,
+    Body, DocumentId, Entry, Frame, JoinRequest, Joined, Lock, PeerPresence, Presence, PresenceError, Scope, Sequence, Session as Contract,
+    SessionError, SessionId,
 };
 use sha1::{Digest, Sha1};
 
@@ -113,6 +114,13 @@ impl RemoteSession {
     }
 
     fn call(&self, call: Call) -> Result<Reply, ClientError> {
+        self.exchange(call).map(|(reply, _)| reply)
+    }
+
+    /// Send one request and read its reply, collecting any snapshot parts the relay streams ahead
+    /// of it. A join or a subscription below the relay's compaction point receives the snapshot
+    /// split across several messages; every other call sees exactly one reply and no parts.
+    fn exchange(&self, call: Call) -> Result<(Reply, Vec<Reply>), ClientError> {
         let mut slot = self.lock();
         if slot.is_none() {
             *slot = Some(self.open()?);
@@ -121,17 +129,25 @@ impl RemoteSession {
         let id = link.next;
         link.next = link.next.saturating_add(1);
         let bytes = serde_json::to_vec(&Request { id, call }).map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let outcome = wire::write_frame(&mut link.stream, 0x1, &bytes, true)
-            .map_err(|error| ClientError::Io(error.to_string()))
-            .and_then(|()| read_message(&mut link.stream))
-            .and_then(|reply| {
+        let outcome = (|| {
+            wire::write_frame(&mut link.stream, 0x1, &bytes, true).map_err(|error| ClientError::Io(error.to_string()))?;
+            let mut parts = Vec::new();
+            loop {
+                let reply = read_message(&mut link.stream)?;
                 let response: Response = serde_json::from_slice(&reply).map_err(|error| ClientError::Protocol(error.to_string()))?;
                 match response {
-                    Response::Ok { id: answered, reply } if answered == id => Ok(reply),
-                    Response::Ok { .. } => Err(ClientError::Protocol("the relay answered another request".to_owned())),
-                    Response::Error { kind, message, .. } => Err(ClientError::Protocol(format!("{kind}: {message}"))),
+                    Response::Ok { id: answered, reply } if answered == id => {
+                        if let Reply::SnapshotPart { .. } = &reply {
+                            parts.push(reply);
+                            continue;
+                        }
+                        return Ok((reply, parts));
+                    }
+                    Response::Ok { .. } => return Err(ClientError::Protocol("the relay answered another request".to_owned())),
+                    Response::Error { kind, message, .. } => return Err(ClientError::Protocol(format!("{kind}: {message}"))),
                 }
-            });
+            }
+        })();
         if outcome.is_err() {
             // A broken or refused call makes the socket unusable; the next call dials again.
             *slot = None;
@@ -154,12 +170,17 @@ impl Contract for RemoteSession {
             role: protocol::role_out(request.role).to_owned(),
             resume,
         };
-        match self.call(call).map_err(transport)? {
-            reply @ Reply::Joined { .. } => protocol::joined_in(&reply).map_err(SessionError::Invalid),
+        match self.exchange(call).map_err(transport)? {
+            (reply @ Reply::Joined { .. }, parts) => {
+                let mut joined = protocol::joined_in(&reply).map_err(SessionError::Invalid)?;
+                if let Some(snapshot) = assemble(parts)? {
+                    joined.tail.insert(0, snapshot);
+                }
+                Ok(joined)
+            }
             _ => Err(SessionError::Invalid("the relay did not answer a join".to_owned())),
         }
     }
-
     fn acquire(&self, document: &DocumentId, session: &SessionId, scope: &Scope, ttl_ms: u64) -> Result<Lock, SessionError> {
         self.same_document(document)?;
         let call =
@@ -236,6 +257,25 @@ impl Presence for RemoteSession {
 }
 
 impl RemoteSession {
+    /// The ordered tail after `after`, served on the already-admitted `session`. This is the tail
+    /// subscription the app polls each tick: no join is minted or dropped, and a client below the
+    /// relay's compaction point still receives the split snapshot first. The returned entries are
+    /// in the relay's frames (a snapshot part run is assembled into one inline snapshot), so
+    /// [`gridcraft_collab_server::command_tail`] wraps them exactly like a join tail.
+    pub fn subscribe(&self, document: &DocumentId, session: &SessionId, after: Sequence) -> Result<Vec<Entry>, SessionError> {
+        self.same_document(document)?;
+        let call = Call::Subscribe { document: document.as_str().to_owned(), session: session.as_str().to_owned(), after: after.0 };
+        let (reply, parts) = self.exchange(call).map_err(transport)?;
+        let mut entries = match reply {
+            Reply::Tail { entries, .. } => entries.iter().map(protocol::entry_in).collect::<Result<Vec<_>, _>>().map_err(SessionError::Invalid)?,
+            _ => return Err(SessionError::Invalid("the relay did not answer a tail".to_owned())),
+        };
+        if let Some(snapshot) = assemble(parts)? {
+            entries.insert(0, snapshot);
+        }
+        Ok(entries)
+    }
+
     fn same_document(&self, document: &DocumentId) -> Result<(), SessionError> {
         if document == &self.document {
             Ok(())
@@ -257,6 +297,28 @@ impl RemoteSession {
             _ => Err(SessionError::Invalid("the relay did not acknowledge".to_owned())),
         }
     }
+}
+
+/// Assemble the snapshot parts the relay streamed ahead of a join or tail reply into one inline
+/// snapshot entry. `None` means no parts (a snapshot within one frame stays inline); an incomplete
+/// or mismatched run is refused rather than installed truncated.
+fn assemble(parts: Vec<Reply>) -> Result<Option<Entry>, SessionError> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut sequence = None;
+    let mut parsed = Vec::new();
+    for reply in parts {
+        let Reply::SnapshotPart { sequence: at, version, index, total, payload } = reply else {
+            continue;
+        };
+        let slice = protocol::decode(&payload).map_err(SessionError::Invalid)?;
+        sequence.get_or_insert(at);
+        parsed.push(crate::snapshot::Part { version, index, total, slice });
+    }
+    let at = sequence.ok_or_else(|| SessionError::Invalid("the snapshot parts carry no sequence".to_owned()))?;
+    let bytes = crate::snapshot::assemble(&parsed).ok_or_else(|| SessionError::Invalid("the snapshot parts are incomplete".to_owned()))?;
+    Ok(Some(Entry { sequence: Sequence(at), body: Body::Frame(Frame::new(bytes)) }))
 }
 
 fn transport(error: ClientError) -> SessionError {

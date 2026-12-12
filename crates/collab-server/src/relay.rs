@@ -43,6 +43,9 @@ struct State {
     /// for a version at or below this one is caught up with a snapshot.
     base: u64,
     max_journal: usize,
+    /// The most snapshot bytes one part carries. A snapshot of more than this is handed out as
+    /// several parts, each small enough for a single transport frame.
+    max_snapshot_part: usize,
     now_ms: u64,
     next_session: u64,
     next_replica: u64,
@@ -86,7 +89,16 @@ impl State {
         if after < self.base {
             let snapshot = Snapshot::new(self.base_replica.document().image());
             let bytes = snapshot.encode().map_err(|error| SessionError::Invalid(format!("the snapshot does not encode: {error}")))?;
-            out.push(Entry { sequence: Sequence(self.base), body: Body::Frame(Frame::new(bytes)) });
+            if bytes.len() <= self.max_snapshot_part {
+                out.push(Entry { sequence: Sequence(self.base), body: Body::Frame(Frame::new(bytes)) });
+            } else {
+                // A snapshot above one frame is split into parts; each carries the compaction
+                // version in its header, so the receiver assembles the same bytes at the same
+                // version. Parts keep the base sequence, so they are not renumbered either.
+                for part in crate::snapshot::split(&bytes, self.base, self.max_snapshot_part) {
+                    out.push(Entry { sequence: Sequence(self.base), body: Body::Frame(Frame::new(part)) });
+                }
+            }
             from = self.base;
         }
         for entry in self.journal.iter().filter(|entry| entry.version > from) {
@@ -116,6 +128,13 @@ pub struct LiveRelay {
 
 impl LiveRelay {
     pub fn new(document: DocumentId, max_journal: usize) -> Self {
+        LiveRelay::with_snapshot_part(document, max_journal, crate::snapshot::MAX_PART_BYTES)
+    }
+
+    /// A relay whose snapshots split at `max_snapshot_part` bytes. The default is
+    /// [`MAX_PART_BYTES`](crate::snapshot::MAX_PART_BYTES); a small part in a test exercises the
+    /// split-and-assemble path without a multi-megabyte workbook.
+    pub fn with_snapshot_part(document: DocumentId, max_journal: usize, max_snapshot_part: usize) -> Self {
         let relay = RelayId::new(format!("relay:{document}"));
         LiveRelay {
             state: Mutex::new(State {
@@ -126,6 +145,7 @@ impl LiveRelay {
                 head: 0,
                 base: 0,
                 max_journal: max_journal.max(1),
+                max_snapshot_part: max_snapshot_part.max(1),
                 now_ms: 0,
                 next_session: 0,
                 next_replica: 0,
@@ -135,6 +155,23 @@ impl LiveRelay {
                 journal: VecDeque::new(),
             }),
         }
+    }
+
+    /// The ordered tail after `after`, served on an already-admitted session. This is the tail
+    /// subscription: a client polls it with its own session id instead of minting and dropping a
+    /// join every tick. A client below the compaction point receives the snapshot parts and the
+    /// retained tail; the session's acknowledged version moves to the head afterwards, exactly as
+    /// a resume does, so a later reconnect still asks only for what it has not seen.
+    pub fn subscribe(&self, document: &DocumentId, session: &SessionId, after: u64) -> Result<(Sequence, Vec<Entry>), SessionError> {
+        let mut state = self.lock();
+        state.same_document(document)?;
+        state.admitted(session)?;
+        let tail = state.tail(after)?;
+        let head = state.head;
+        if let Some(record) = state.sessions.get_mut(session) {
+            record.ack = head;
+        }
+        Ok((Sequence(head), tail))
     }
 
     /// Whether `session` was minted for the cabinet session `sid`.

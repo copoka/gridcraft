@@ -28,6 +28,7 @@ pub(crate) enum Call {
     Publish { document: String, session: String, kind: String, payload: String },
     Snapshot { document: String },
     PresenceLeave { document: String, session: String },
+    Subscribe { document: String, session: String, after: u64 },
 }
 
 impl Call {
@@ -41,7 +42,8 @@ impl Call {
             | Call::Leave { document, .. }
             | Call::Publish { document, .. }
             | Call::Snapshot { document }
-            | Call::PresenceLeave { document, .. } => document,
+            | Call::PresenceLeave { document, .. }
+            | Call::Subscribe { document, .. } => document,
         }
     }
 
@@ -53,7 +55,8 @@ impl Call {
             | Call::Submit { session, .. }
             | Call::Leave { session, .. }
             | Call::Publish { session, .. }
-            | Call::PresenceLeave { session, .. } => Some(session),
+            | Call::PresenceLeave { session, .. }
+            | Call::Subscribe { session, .. } => Some(session),
             Call::Join { .. } | Call::Snapshot { .. } => None,
         }
     }
@@ -135,6 +138,21 @@ pub(crate) enum Reply {
     Done,
     Presence {
         peers: Vec<PresenceDto>,
+    },
+    /// The ordered tail after a subscription's version, without minting a session. A client below
+    /// the compaction point receives the snapshot as [`Reply::SnapshotPart`] messages first.
+    Tail {
+        sequence: u64,
+        entries: Vec<EntryDto>,
+    },
+    /// One part of a compaction snapshot. `payload` is base64 of the part's snapshot slice; the
+    /// receiver joins the slices in `index` order and checks they are one `version` and `total`.
+    SnapshotPart {
+        sequence: u64,
+        version: u64,
+        index: u32,
+        total: u32,
+        payload: String,
     },
 }
 
