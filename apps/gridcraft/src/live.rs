@@ -380,9 +380,10 @@ impl LiveRoom {
     }
 
     /// Append characters to a cell's text and mirror the resolved string into the room's replica.
-    /// A viewer is refused before anything reaches the relay; the transport checks the same rule.
+    /// A viewer or commenter is refused before the draft changes; the transport checks the rule too.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn append_cell_text(&mut self, sheet: SheetKey, at: CellRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        self.ensure_writable()?;
         let id = cell_text_id(sheet, at);
         let ops = self.draft(&id).append(text);
         let resolved = self.apply_text(&id, &ops)?;
@@ -394,11 +395,52 @@ impl LiveRoom {
     /// room's replica cells.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn append_range_text(&mut self, sheet: SheetKey, range: RangeRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        self.ensure_writable()?;
         let id = range_text_id(sheet, range);
         let ops = self.draft(&id).append(text);
         let resolved = self.apply_text(&id, &ops)?;
         self.replica.apply_range_text(sheet, &range.a1(), &resolved).map_err(relay_error)?;
         Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// Enter a cell's formula-bar text as one entry: this editor's previous run in the cell is
+    /// replaced, while a peer's concurrent run survives, and the resolved string mirrors into the
+    /// room's replica. A viewer or commenter is refused before the draft changes; the text moves no
+    /// ordered version and takes no lock, as `Texts` is lock-free by contract.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_cell_text(&mut self, sheet: SheetKey, at: CellRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        self.ensure_writable()?;
+        let id = cell_text_id(sheet, at);
+        let ops = self.draft(&id).replace(text);
+        let resolved = self.apply_text(&id, &ops)?;
+        self.replica.apply_cell_text(sheet, &at.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// Enter a range's tab-separated formula-bar block as one entry, replacing this editor's
+    /// previous run in the range while a peer's run survives; the resolved block mirrors into the
+    /// room's replica cells. A viewer or commenter is refused and the block moves no version.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_range_text(&mut self, sheet: SheetKey, range: RangeRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        self.ensure_writable()?;
+        let id = range_text_id(sheet, range);
+        let ops = self.draft(&id).replace(text);
+        let resolved = self.apply_text(&id, &ops)?;
+        self.replica.apply_range_text(sheet, &range.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// The link is up and this client may write. Text entry checks this before it touches a draft,
+    /// so a refused viewer leaves its drafts untouched; the transport enforces the same rule.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn ensure_writable(&self) -> Result<(), LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1076,5 +1118,88 @@ mod tests {
         let sheet = viewer.replica.sheet_key("Sheet1").expect("the first sheet key");
         assert_eq!(viewer.read_cell_text(sheet, at).expect("read").as_deref(), Some("hi"));
         assert_eq!(viewer.append_cell_text(sheet, at, "!"), Err(LiveError::Viewer), "a viewer cannot write a text");
+    }
+
+    #[test]
+    fn a_formula_bar_cell_entry_replaces_the_drafts_run_and_converges() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let _ = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+        let start = ann.version();
+
+        // Ann enters `hel`, then re-enters the cell as `hello`: the second entry replaces the run
+        // her first entry wrote instead of appending to it. Bob types into the same cell meanwhile.
+        ann.set_cell_text(sheet, at, "hel").expect("ann's first entry");
+        ann.set_cell_text(sheet, at, "hello").expect("ann's re-entry replaces her own run");
+        bob.set_cell_text(sheet, at, "lo").expect("bob's entry");
+
+        let from_ann = ann.read_cell_text(sheet, at).expect("read").expect("a text");
+        let from_bob = bob.read_cell_text(sheet, at).expect("read").expect("a text");
+        assert_eq!(from_ann, from_bob, "both editors read the same merged text");
+        assert!(!from_ann.contains("helhello"), "the re-entry replaced the first run, it did not append: {from_ann}");
+        assert!(from_ann.contains("hello") && from_ann.contains("lo"), "the peer's run survives beside ann's entry: {from_ann}");
+        assert_eq!(ann.version(), start, "a text entry moves no ordered version");
+        assert_eq!(bob.version(), start, "the peer's version is unchanged too");
+
+        // Pulling the relay text mirrors it into each replica.
+        let ann_doc = ann.adopt_cell_text(sheet, at).expect("pull").expect("a text");
+        let bob_doc = bob.adopt_cell_text(sheet, at).expect("pull").expect("a text");
+        assert_eq!(value(&ann_doc, "A1"), Some(Value::text(from_ann.clone())));
+        assert_eq!(value(&bob_doc, "A1"), Some(Value::text(from_ann)));
+    }
+
+    #[test]
+    fn a_formula_bar_range_entry_replaces_the_block() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &Workbook::new());
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let range = RangeRef::parse("A1:B2").expect("a range address");
+
+        ann.set_range_text(sheet, range, "x\ty\n1\t2").expect("the first block");
+        ann.set_range_text(sheet, range, "p\tq\n3\t4").expect("a re-entry replaces the block");
+        assert_eq!(ann.read_range_text(sheet, range).expect("read").as_deref(), Some("p\tq\n3\t4"));
+        let adopted = ann.adopt_range_text(sheet, range).expect("pull").expect("a block");
+        assert_eq!(value(&adopted, "A1"), Some(Value::text("p")));
+        assert_eq!(value(&adopted, "B2"), Some(Value::Number(4.0)));
+    }
+
+    #[test]
+    fn a_commenter_reads_a_text_but_cannot_write_it() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+        ann.set_cell_text(sheet, at, "hi").expect("the editor writes");
+
+        let mut com = room(&hub, "com", Role::Comment, &Workbook::new());
+        let _ = com.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = com.replica.sheet_key("Sheet1").expect("the first sheet key");
+        assert_eq!(com.read_cell_text(sheet, at).expect("read").as_deref(), Some("hi"));
+        assert_eq!(com.set_cell_text(sheet, at, "!"), Err(LiveError::Viewer), "a commenter cannot enter a cell text");
+        let range = RangeRef::parse("A1:B1").expect("a range address");
+        assert_eq!(com.set_range_text(sheet, range, "x\ty"), Err(LiveError::Viewer), "nor a range block");
+    }
+
+    #[test]
+    fn a_text_edit_moves_no_version_and_takes_no_lock() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let joined = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+        let before = ann.version();
+
+        ann.set_cell_text(sheet, at, "abc").expect("a text entry");
+        assert_eq!(ann.version(), before, "the text moves no ordered version");
+
+        // The ordered journal is still free: bob's next set lands exactly one past the relay head.
+        let mut changed = joined;
+        Arc::make_mut(&mut changed.sheets[0]).set_cell(CellRef::parse("B1").expect("cell address"), cell("B1", "2"));
+        assert!(bob.tick(&changed).expect("feed").published);
+        assert_eq!(bob.version(), before + 1, "the text entry held no lock on the next ordered set");
     }
 }

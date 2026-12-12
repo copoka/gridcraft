@@ -1543,3 +1543,47 @@ fn a_resolved_text_writes_a_cell_and_a_range_outside_the_journal() {
     assert_eq!(replica.range_input_text(key(0), "B1:C2"), Some("x\ty\n1\t2".to_owned()));
     assert_eq!(replica.version(), 0, "the block write moves no version either");
 }
+
+#[test]
+fn a_formula_bar_replacement_tombstones_only_the_drafts_run_and_converges() {
+    use craft_live::{DocumentId, ReplicaId, Texts};
+    use gridcraft_collab_adapter::{TextDraft, TextStore, cell_text_id};
+
+    let document = DocumentId::new("book");
+    let text = cell_text_id(key(0), at("A1"));
+    let left = TextStore::new(document.clone());
+    let right = TextStore::new(document.clone());
+    left.create(&document, &text).expect("the left text exists");
+    right.create(&document, &text).expect("the right text exists");
+
+    let mut ann = TextDraft::new(text.clone(), ReplicaId(1));
+    let mut bob = TextDraft::new(text.clone(), ReplicaId(2));
+    // Ann enters `hel`, then re-enters the cell as `hello`: the entry replaces the run she wrote,
+    // as the formula bar's second commit does. Bob types into the same cell concurrently.
+    let first = ann.append("hel");
+    let reentry = ann.replace("hello");
+    let peer = bob.append("lo");
+
+    for op in first.iter().chain(reentry.iter()).chain(peer.iter()) {
+        left.apply(&document, &text, op).expect("the left store merges");
+    }
+    for op in peer.iter().rev().chain(reentry.iter().rev()).chain(first.iter().rev()) {
+        right.apply(&document, &text, op).expect("the right store merges");
+    }
+    let merged = left.text(&document, &text).expect("the text reads");
+    assert_eq!(right.text(&document, &text), Ok(merged.clone()), "the engine merges in any order");
+    assert!(!merged.contains("helhello"), "the re-entry replaced ann's first run, it did not append: {merged}");
+    assert!(merged.contains("hello") && merged.contains("lo"), "both runs survive: {merged}");
+
+    // A relay-resolved replay changes nothing.
+    for op in first.iter().chain(reentry.iter()).chain(peer.iter()) {
+        left.apply(&document, &text, op).expect("a replay is accepted");
+    }
+    assert_eq!(left.text(&document, &text), Ok(merged.clone()), "a repeat does not duplicate a character");
+
+    // Mirroring the resolved string writes the cell outside the journal and moves no version.
+    let mut replica = Replica::blank("ann", Role::Edit);
+    replica.apply_cell_text(key(0), "A1", &merged).expect("the resolved entry mirrors into the replica");
+    assert_eq!(replica.input_text(key(0), "A1"), Some(merged));
+    assert_eq!(replica.version(), 0, "a formula-bar text entry moves no version");
+}
