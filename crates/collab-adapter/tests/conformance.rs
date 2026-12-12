@@ -8,8 +8,8 @@ use gridcraft_collab_adapter::{
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PreservedXml, PyCode, Series,
-    Table, TableColumn, TotalsFn, Workbook,
+    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Font, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PreservedXml, PyCode,
+    Series, Style, Table, TableColumn, TotalsFn, Workbook,
 };
 use std::sync::Arc;
 
@@ -153,6 +153,54 @@ fn a_merge_clears_every_cell_but_the_anchor_and_converges() {
     commit(&mut ann, &mut bob, vec![Op::Unmerge { sheet: key(0), range }]);
     assert_eq!(ann.workbook().sheet(0).map(|sheet| sheet.merges.len()), Some(0));
     assert_eq!(bob.workbook().sheet(0).map(|sheet| sheet.merges.len()), Some(0));
+}
+
+#[test]
+fn styles_pictures_and_python_cells_travel_by_value() {
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
+    commit(&mut ann, &mut bob, vec![cell(0, "A1", "7")]);
+
+    let bold = Style { font: Font { bold: true, ..Font::default() }, ..Style::default() };
+    let picture = Arc::new(CellPicture { data: vec![9, 8, 7], mime: "image/png".into(), alt: "logo".into() });
+    let code = PyCode::new("1 + 1");
+    commit(
+        &mut ann,
+        &mut bob,
+        vec![
+            Op::SetStyle { sheet: key(0), at: at("A1"), style: Some(bold.clone()) },
+            Op::SetPicture { sheet: key(0), at: at("B2"), picture: Some(Arc::clone(&picture)) },
+            Op::SetPython { sheet: key(0), at: at("C3"), py: Some(code.clone()) },
+        ],
+    );
+
+    for replica in [&ann, &bob] {
+        let workbook = replica.workbook();
+        let sheet = workbook.sheet(0).expect("a sheet");
+        // The style is carried as a value and interned by the receiver, not by id.
+        let styled = sheet.cell(at("A1")).expect("A1").style;
+        assert!(workbook.styles.get(styled).font.bold);
+        assert_eq!(sheet.cell_pictures.get(&at("B2")), Some(&picture));
+        assert_eq!(sheet.cell(at("C3")).and_then(|cell| cell.py.as_deref()).map(|py| py.code.clone()), Some("1 + 1".to_owned()));
+    }
+
+    commit(
+        &mut ann,
+        &mut bob,
+        vec![
+            Op::SetStyle { sheet: key(0), at: at("A1"), style: None },
+            Op::SetPicture { sheet: key(0), at: at("B2"), picture: None },
+            Op::SetPython { sheet: key(0), at: at("C3"), py: None },
+        ],
+    );
+    for replica in [&ann, &bob] {
+        let workbook = replica.workbook();
+        let sheet = workbook.sheet(0).expect("a sheet");
+        let styled = sheet.cell(at("A1")).expect("A1").style;
+        assert!(!workbook.styles.get(styled).font.bold, "the style cleared to the default");
+        assert!(sheet.cell_pictures.is_empty(), "the picture cleared");
+        assert!(sheet.cell(at("C3")).is_none_or(|cell| cell.py.is_none()), "the Python code cleared");
+    }
 }
 
 #[test]

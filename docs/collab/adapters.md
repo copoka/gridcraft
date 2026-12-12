@@ -31,7 +31,7 @@ One crate, app side only, no protocol type and no transport:
 |---|---|
 | `SheetKey` | a session-stable sheet identity; the initial sheets are keyed by position, an added sheet carries the key the author chose. A rename or reorder does not retarget an edit. |
 | `ChangeSet` | the ordered unit: `version`, `actor`, `origin` (edit/undo/redo) and `ops`. JSON-serialisable as-is. |
-| `Op` | cell write (`Auto` input like the formula bar, or `Blank`), merge, unmerge, sheet rename, sheet add; `RestoreCell` is reserved for undo/redo. |
+| `Op` | cell write (`Auto` input like the formula bar, or `Blank`), merge, unmerge, style (`SetStyle`, carried as a value and interned by the receiver), picture (`SetPicture`), Python cell (`SetPython`, code and kept result), sheet rename, sheet add; `RestoreCell`/`RestoreStructure` are reserved for undo/redo. The envelope and `CHANGE_SCOPE` are unchanged: increment 16 only widened the operation set. |
 | `Document::apply_ops` (internal) | validates the whole set on a copy of the workbook, commits only if every op succeeds, then recalculates with `gridcraft_calc::Calc`. Callers enter through `Replica::author` or `Replica::apply_remote`. |
 | `Replica::author` / `apply_remote` | a viewer is refused locally; a remote version at or below the held one is a replay (duplicate), a gap is refused. |
 | per-actor history | cell-only sets are inverted from exact cell snapshots; a cell's picture travels with its snapshot, and a formula's or Python cell's cached result is not part of the comparison. An undo is a new ordered change set and is refused when a peer changed — or wrote and then reverted — one of its cells; any remote write clears the redo stack. |
@@ -350,8 +350,8 @@ increment 15 `GRIDCRAFT_LIVE_URL`/`_TOKEN` the relay).
 | piece | what it does |
 |---|---|
 | `apps/gridcraft/src/live.rs` | `LiveRoom`: one `Replica` per room, connected over the `craft-live` contract. A 250 ms tick pumps the relay tail (`Join::After`; the contract has no subscription yet), then diffs the engine workbook against the replica and submits one ordered set through `Replica::submit`. No difference — no publish; a `Connecting`/`Down` link refuses the tick, and a relay error marks the link down and rejoins with `Join::Session`. |
-| `crates/collab-server` | `LiveRelay`: the authoritative replica, the ordered journal (`Body::Frame`), locks and presence behind `Session`/`Presence`; `Server`: RFC 6455 + HS256 JWT host side; `RemoteSession`: the client half over the same traits. The app dials `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN`. |
-| feed scope | cells (value text, formulas, blanks) and sheet add/rename/delete/move. Not on the wire yet: formatting, pictures, merges, Python cells, and text the formula bar would parse as a number. A remote apply replaces the active workbook, rebuilds the calc index and clears local undo/redo. |
+| `crates/collab-server` | `LiveRelay`: the authoritative replica, the ordered journal (`Body::Frame`), locks and presence behind `Session`/`Presence`; `Server`: RFC 6455 + HS256 JWT host side; `RemoteSession`: the client half over the same traits. The app dials `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN`. The journal compacts from the front: an evicted set advances a base replica, and a client that resumes below the compaction point receives a `Snapshot` frame (`Replica::apply_snapshot`) before the remaining tail. Compaction keeps every set's version; only the journal's oldest retained set moves. |
+| feed scope | cells (value text, formulas, blanks), merges, styles, pictures, Python cells and sheet add/rename/delete/move. Text the formula bar would parse as a number is still skipped rather than retyped. A remote apply replaces the active workbook, rebuilds the calc index and clears local undo/redo. |
 | `crates/ui-egui/src/collab.rs` | the participant window from the shell's `View` (name, role, place, version) and the view-only gate: a `View`/`Comment` client is refused every `undoable` command and `edit.undo`/`edit.redo` in `SheetApp::run`. |
 | presence | the adapter's `PresenceValue`, published per kind only when it changes; the panel reads the relay's snapshot. |
 | tests | six room cases over one `MockHub`, three transport cases in `crates/collab-server/tests/it` and two UI gate cases. |
@@ -380,5 +380,9 @@ joining a room with history adopts the room's document rather than its own file.
    the relay behind `craft_live::Session` in increment 13 (`Replica::submit`, `apply_entry`).
 3. Keep the truth line green on each `main` drift and re-pin `craft-live` after `#8139` merges.
 4. ~~Move the app room's relay from `MockHub` onto the transport (WebSocket, JWT, journal).~~
-   Done in increment 15; `MockHub` stays in tests. Next: widen the feed beyond cells and sheet
-   structure and add snapshot compaction for a journal that has rolled past its base.
+   Done in increment 15; `MockHub` stays in tests.
+5. ~~Widen the feed beyond cells and sheet structure and compact a journal that rolled past its
+   base.~~ Done in increment 16: styles, pictures, merges and Python cells ride the feed, and the
+   relay hands a resume below the compaction point a `Snapshot` before the tail. A snapshot is
+   larger than one change set, so the transport's frame limit (16 MiB) bounds the largest room a
+   single snapshot can catch up.

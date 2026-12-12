@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use craft_live::{
-    Body, DocumentId, Entry, Join, JoinRequest, Joined, Lock, Peer, PeerId, PeerPresence, Presence, PresenceError, RelayId, ReplicaId, Scope,
+    Body, DocumentId, Entry, Frame, Join, JoinRequest, Joined, Lock, Peer, PeerId, PeerPresence, Presence, PresenceError, RelayId, ReplicaId, Scope,
     Sequence, Session, SessionError, SessionId,
 };
-use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role};
+use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
 use crate::frame_of;
 
@@ -34,7 +34,14 @@ struct State {
     document: DocumentId,
     relay: RelayId,
     replica: Replica,
+    /// A second replica kept one step behind the journal base. It applies each set the journal
+    /// evicts, so the relay can hand a snapshot of the compacted state to a client that fell
+    /// below the journal without replaying sets it no longer holds.
+    base_replica: Replica,
     head: u64,
+    /// The last compacted version. The journal's oldest entry is `base + 1`; a client that asks
+    /// for a version at or below this one is caught up with a snapshot.
+    base: u64,
     max_journal: usize,
     now_ms: u64,
     next_session: u64,
@@ -63,8 +70,10 @@ impl State {
         self.sessions.get(session).cloned().ok_or(SessionError::UnknownSession)
     }
 
-    /// The versions after `after` as relay frames; a version below the journal's base needs a
-    /// snapshot, which this increment does not carry.
+    /// The versions after `after` as relay frames. A client at or below the compaction point is
+    /// handed the compaction snapshot first and then the journal after it; a client inside the
+    /// journal just gets the journal. The snapshot is not a version: it carries the compaction
+    /// version, and the entries after it keep their own, so compaction never renumbers a set.
     fn tail(&self, after: u64) -> Result<Vec<Entry>, SessionError> {
         if after > self.head {
             return Err(SessionError::SequenceAhead);
@@ -72,19 +81,20 @@ impl State {
         if after == self.head {
             return Ok(Vec::new());
         }
-        let base = self.journal.front().map_or(self.head.saturating_add(1), |entry| entry.version.saturating_sub(1));
-        if after < base {
-            return Err(SessionError::Invalid(format!("this relay's journal starts after version {after} (at {base}); take a snapshot instead")));
+        let mut out = Vec::new();
+        let mut from = after;
+        if after < self.base {
+            let snapshot = Snapshot::new(self.base_replica.document().image());
+            let bytes = snapshot.encode().map_err(|error| SessionError::Invalid(format!("the snapshot does not encode: {error}")))?;
+            out.push(Entry { sequence: Sequence(self.base), body: Body::Frame(Frame::new(bytes)) });
+            from = self.base;
         }
-        self.journal
-            .iter()
-            .filter(|entry| entry.version > after)
-            .map(|entry| {
-                let frame = frame_of(&entry.change)
-                    .ok_or_else(|| SessionError::Invalid(format!("the change set of version {} does not encode", entry.version)))?;
-                Ok(Entry { sequence: Sequence(entry.version), body: Body::Frame(frame) })
-            })
-            .collect()
+        for entry in self.journal.iter().filter(|entry| entry.version > from) {
+            let frame = frame_of(&entry.change)
+                .ok_or_else(|| SessionError::Invalid(format!("the change set of version {} does not encode", entry.version)))?;
+            out.push(Entry { sequence: Sequence(entry.version), body: Body::Frame(frame) });
+        }
+        Ok(out)
     }
 
     fn held_locks(&self, session: &SessionId) -> Vec<Lock> {
@@ -112,7 +122,9 @@ impl LiveRelay {
                 document,
                 relay,
                 replica: Replica::blank("relay", Role::Edit),
+                base_replica: Replica::blank("relay", Role::Edit),
                 head: 0,
+                base: 0,
                 max_journal: max_journal.max(1),
                 now_ms: 0,
                 next_session: 0,
@@ -253,8 +265,18 @@ impl Session for LiveRelay {
         })?;
         let version = change.version;
         state.journal.push_back(JournalEntry { version, change });
+        // Compact from the front: apply each evicted set to the base replica so the relay keeps a
+        // snapshot of the compacted state, and advance the base to that set's version. The base
+        // replica moves one set at a time, so a snapshot's document and its version agree.
         while state.journal.len() > state.max_journal {
-            state.journal.pop_front();
+            let Some(evicted) = state.journal.pop_front() else {
+                break;
+            };
+            state
+                .base_replica
+                .apply_remote(&evicted.change)
+                .map_err(|error| SessionError::Invalid(format!("the relay could not compact version {}: {error}", evicted.version)))?;
+            state.base = evicted.version;
         }
         state.head = version;
         Ok(Sequence(version))

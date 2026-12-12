@@ -7,9 +7,11 @@
 //! on who applied it. Sheets are addressed by a session-stable [`SheetKey`], not by name or
 //! index, and a rename therefore cannot retarget a concurrent edit.
 //!
-//! The adapter: cell writes, merges and unmerges, sheet rename/add/delete/move,
-//! row/column insertion and deletion, ephemeral presence, the relay's authoritative role check, a
-//! `.xlsx` commit and reconnect catch-up, and the structural limits closed or refused by name.
+//! The adapter: cell writes, merges and unmerges, cell styles, pictures and Python cells, sheet
+//! rename/add/delete/move, row/column insertion and deletion, ephemeral presence, the relay's
+//! authoritative role check, a `.xlsx` commit and reconnect catch-up, and the structural limits
+//! closed or refused by name. A format travels as a [`Style`] value interned by the receiver, not
+//! as a workbook-local id, so two replicas need not share a style table.
 //! A line edit moves floating objects, PivotTables, table columns, Python `xl("…")` literals and
 //! the raw anchors of kept form controls and embedded objects through the same model rule the
 //! app's commands use, so the collaborative path and the command path produce one document. What
@@ -32,7 +34,10 @@
 //! implementation; the revision is the ADR-0016 §3 fork pin recorded in `docs/collab/adapters.md`.
 //! In a session the relay assigns each set's version: [`Replica::submit`] sends a versionless
 //! [`Proposal`] and applies the returned sequence, and [`Replica::apply_entry`] treats an entry at
-//! or below the held version as a replay by that same sequence.
+//! or below the held version as a replay by that same sequence. A relay that compacted its journal
+//! hands a lagging client a [`Snapshot`] (the whole document at the compaction point) ahead of the
+//! tail; [`Replica::apply_snapshot`] installs it in one step, so catch-up after compaction loses
+//! no change and moves no version.
 //! Undo is per user: a session that relays several people through one replica undoes the
 //! requesting user's last step and nobody else's.
 //!
@@ -52,7 +57,7 @@ use gridcraft_calc::Calc;
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust;
-use gridcraft_model::{Cell, CellPicture, Formula, Sheet, Visibility, Workbook};
+use gridcraft_model::{Cell, CellPicture, Formula, PyCode, Sheet, Style, StyleId, Visibility, Workbook};
 use gridcraft_xlsx::{KeptDrawingParts, KeptDrawings};
 use serde::{Deserialize, Serialize};
 
@@ -386,6 +391,35 @@ pub struct SheetKeptDrawings {
     pub parts: KeptDrawingParts,
 }
 
+/// A compacted room state: the whole document at one version.
+///
+/// A relay's journal only holds the tail after its compaction point; a client that resumes below
+/// that point cannot be caught up by change sets, because the sets it missed are gone. The relay
+/// hands such a client one snapshot instead, and a replica installs it wholesale through
+/// [`Replica::apply_snapshot`]. It is not a change set: it does not move through
+/// [`Replica::apply_remote`]'s one-at-a-time version rule, and it is never one a caller submits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub image: DocumentImage,
+}
+
+impl Snapshot {
+    pub fn new(image: DocumentImage) -> Snapshot {
+        Snapshot { image }
+    }
+
+    /// The JSON bytes a relay hands out as a frame.
+    pub fn encode(&self) -> Result<Vec<u8>, ContractError> {
+        serde_json::to_vec(self).map_err(|error| ContractError::Body(error.to_string()))
+    }
+
+    /// Read a frame as a snapshot. `None` means the bytes are not a snapshot (a change set, for
+    /// example), so the caller falls through to [`ChangeSet::from_entry`].
+    pub fn decode(bytes: &[u8]) -> Option<Snapshot> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
 /// One operation in a change set.
 ///
 /// [`Op::RestoreCell`] and [`Op::RestoreStructure`] are written by [`Replica::undo`] and
@@ -404,6 +438,26 @@ pub enum Op {
     Unmerge {
         sheet: SheetKey,
         range: RangeRef,
+    },
+    /// Apply a cell style. The style is a value, interned by the receiver, so two replicas never
+    /// have to agree on style ids; `None` clears the cell to the default style.
+    SetStyle {
+        sheet: SheetKey,
+        at: CellRef,
+        style: Option<Style>,
+    },
+    /// Put or clear a cell picture. The cell's `#VALUE!` fallback is part of the same edit.
+    SetPicture {
+        sheet: SheetKey,
+        at: CellRef,
+        picture: Option<Arc<CellPicture>>,
+    },
+    /// Set or clear a Python cell's code. The code carries its kept result, so a receiver lays
+    /// the same value out without running Python.
+    SetPython {
+        sheet: SheetKey,
+        at: CellRef,
+        py: Option<PyCode>,
     },
     RenameSheet {
         sheet: SheetKey,
@@ -453,7 +507,7 @@ pub enum Op {
 impl Op {
     /// Whether the set changes the document's shape rather than only cell content.
     fn is_structural(&self) -> bool {
-        !matches!(self, Op::Cell { .. } | Op::RestoreCell { .. })
+        !matches!(self, Op::Cell { .. } | Op::RestoreCell { .. } | Op::SetStyle { .. } | Op::SetPicture { .. } | Op::SetPython { .. })
     }
 }
 
@@ -772,6 +826,53 @@ impl Document {
                     unmerge(&mut wb, *sheet, index, *range)?;
                     structural = true;
                 }
+                Op::SetStyle { sheet, at, style } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    if !at.is_valid() {
+                        return Err(ApplyError::InvalidCell(*at));
+                    }
+                    // Style ids are workbook-local: carry the style and intern it here.
+                    let id = match style {
+                        Some(style) => wb.styles.intern(style.clone()),
+                        None => StyleId::DEFAULT,
+                    };
+                    wb.sheet_mut(index).ok_or(ApplyError::UnknownSheet(*sheet))?.set_style(*at, id);
+                    changed.push((*sheet, *at));
+                }
+                Op::SetPicture { sheet, at, picture } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    if !at.is_valid() {
+                        return Err(ApplyError::InvalidCell(*at));
+                    }
+                    let target = wb.sheet_mut(index).ok_or(ApplyError::UnknownSheet(*sheet))?;
+                    match picture {
+                        Some(picture) => target.set_picture(*at, Arc::clone(picture)),
+                        None => {
+                            target.cell_pictures.remove(at);
+                        }
+                    }
+                    changed.push((*sheet, *at));
+                }
+                Op::SetPython { sheet, at, py } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    if !at.is_valid() {
+                        return Err(ApplyError::InvalidCell(*at));
+                    }
+                    let target = wb.sheet_mut(index).ok_or(ApplyError::UnknownSheet(*sheet))?;
+                    // A Python cell is its code plus the kept result; `set_cell` would drop a
+                    // picture, so write the store directly.
+                    let mut cell = target.cells.get(*at).cloned().unwrap_or_default();
+                    match py {
+                        Some(code) => {
+                            cell.value = code.result_value().unwrap_or(Value::Empty);
+                            cell.formula = None;
+                            cell.py = Some(Arc::new(code.clone()));
+                        }
+                        None => cell.py = None,
+                    }
+                    target.cells.set(*at, cell);
+                    changed.push((*sheet, *at));
+                }
                 Op::RenameSheet { sheet, name } => {
                     let index = sheet_index(&keys, *sheet)?;
                     rename_sheet(&mut wb, *sheet, index, name)?;
@@ -931,7 +1032,7 @@ struct CellState {
 
 /// A cell as it was before one operation of a local edit.
 #[derive(Clone, Debug)]
-struct Snapshot {
+struct CellSnapshot {
     sheet: SheetKey,
     at: CellRef,
     cell: Option<Cell>,
@@ -1092,7 +1193,9 @@ impl Replica {
             let before = before.unwrap_or_else(|| self.doc.image());
             let after = self.doc.image();
             self.history.record(actor, Step::Structure { before: Box::new(before), after: Box::new(after) });
-        } else if undoable {
+        } else if undoable && !snapshots.is_empty() {
+            // A set of style, picture or Python edits alone has no cell state to invert through
+            // this history; the app's own command history owns those, and the feed replays them.
             let states = snapshots
                 .into_iter()
                 .map(|snapshot| CellState {
@@ -1152,12 +1255,47 @@ impl Replica {
         Ok(applied)
     }
 
+    /// Installs a compacted room snapshot. A snapshot is the whole document at a version, so it
+    /// replaces the replica's state and history instead of moving one version at a time; a client
+    /// that resumes below the relay's journal base can only catch up this way. A snapshot at or
+    /// below the held version changes nothing, so a replayed snapshot is a duplicate.
+    pub fn apply_snapshot(&mut self, snapshot: Snapshot) -> Result<Applied, ApplyError> {
+        let image = snapshot.image;
+        if image.version <= self.doc.version() {
+            return Ok(Applied { version: self.doc.version(), changed: Vec::new(), structural: false, duplicate: true });
+        }
+        let mut restored = image.workbook.clone();
+        // Kept file content and file ids stay local, exactly as a structural image restore.
+        keep_local_provenance(&mut restored, &image.keys, &self.doc.wb, &self.doc.keys);
+        restore_kept_parts(&mut restored, &image.keys, &image.kept);
+        restore_kept_anchors(&mut restored, &image.keys, &image.kept)?;
+        let mut calc = Calc::default();
+        calc.recalc_all(&mut restored);
+        self.doc.wb = restored;
+        self.doc.keys = image.keys;
+        self.doc.version = image.version;
+        // A jump this far invalidates every recorded step, so local history starts over.
+        self.history.clear();
+        Ok(Applied { version: image.version, changed: Vec::new(), structural: true, duplicate: false })
+    }
+
     /// Applies one relay entry: the entry's [`Sequence`] is the set's version, so a replayed entry
     /// at or below the held version is a duplicate and changes nothing, and the version only
     /// moves when the relay recorded a new position. A sequence beyond the next position is a
     /// gap: nothing is applied after it, and the caller replays the missing tail or reloads a
-    /// [`Commit`] snapshot.
+    /// [`Commit`] snapshot. An entry whose bytes are a [`Snapshot`] is installed wholesale first,
+    /// so a client below the relay's journal base catches up in one step.
     pub fn apply_entry(&mut self, entry: &Entry) -> Result<Applied, EntryError> {
+        let payload = match &entry.body {
+            Body::Frame(frame) => Some(frame.bytes()),
+            Body::Command { scope, payload } if scope.as_str() == CHANGE_SCOPE => Some(payload.as_slice()),
+            _ => None,
+        };
+        if let Some(bytes) = payload
+            && let Some(snapshot) = Snapshot::decode(bytes)
+        {
+            return Ok(self.apply_snapshot(snapshot)?);
+        }
         let change = ChangeSet::from_entry(entry)?;
         Ok(self.apply_remote(&change)?)
     }
@@ -1290,13 +1428,13 @@ impl Replica {
         }
     }
 
-    fn capture(&self, ops: &[Op]) -> Vec<Snapshot> {
-        let mut out: Vec<Snapshot> = Vec::new();
+    fn capture(&self, ops: &[Op]) -> Vec<CellSnapshot> {
+        let mut out: Vec<CellSnapshot> = Vec::new();
         for op in ops {
             if let Op::Cell { sheet, at, .. } = op
                 && !out.iter().any(|known| known.sheet == *sheet && known.at == *at)
             {
-                out.push(Snapshot {
+                out.push(CellSnapshot {
                     sheet: *sheet,
                     at: *at,
                     cell: normalize(self.doc.cell(*sheet, *at).cloned()),

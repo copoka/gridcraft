@@ -16,10 +16,13 @@
 //! `MockHub` remains only in this module's tests. The envelope is the adapter's `ChangeSet`
 //! carried in contract entries, and nothing here invents a protocol.
 //!
-//! Limits of this increment, on purpose: cell values, formulas and sheet structure travel; cell
-//! formatting, pictures, merges and Python cells do not (a text value that the formula bar would
-//! parse as a number is skipped rather than retyped), and a remote set clears the local undo
-//! history because the replica's images are the only structural history the room holds.
+//! What travels: cell values and formulas, merges, cell formatting (as a style value the peer
+//! interns, never as a workbook-local id), cell pictures, Python cells (code and kept result),
+//! and sheet structure. A text value that the formula bar would parse as a number is still
+//! skipped rather than retyped, and a remote set clears the local undo history because the
+//! replica's images are the only structural history the room holds. Catch-up after the relay
+//! compacted its journal is a snapshot installed in one step, so no change is lost and no version
+//! moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,7 +33,7 @@ use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceV
 use gridcraft_collab_server::command_tail;
 use gridcraft_engine::core::parse::parse_input;
 use gridcraft_engine::core::{CellRef, Value};
-use gridcraft_engine::model::{Cell, Workbook};
+use gridcraft_engine::model::{Cell, Style, Workbook};
 
 /// Where the room's link stands. Only `Live` publishes; a `Connecting` or `Down` tick is refused,
 /// and the shell reconnects the session before the next feed.
@@ -363,9 +366,9 @@ fn entries_error(error: gridcraft_collab_adapter::EntryError) -> LiveError {
 /// The ordered change set that turns `from` into `to` under the replica's sheet keys.
 ///
 /// Sheet operations come first (the cell operations address the keys after a rename, add, delete
-/// or move), then one cell write per cell whose input text differs. A cell the wire cannot carry
-/// faithfully is skipped rather than retyped: Python cells, error/array caches, and a text value
-/// that the formula bar would parse as a number.
+/// or move), then merges, then cells: a content write, a Python code change, a style change and a
+/// picture change per address. A cell the wire cannot carry faithfully is skipped rather than
+/// retyped: error/array caches and a text value that the formula bar would parse as a number.
 fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workbook) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut mapping: Vec<(String, SheetKey)> = from.sheets.iter().zip(from_keys).map(|(sheet, key)| (sheet.name.clone(), *key)).collect();
@@ -421,13 +424,28 @@ fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workboo
         }
     }
 
-    // Cells, matched by sheet name: a renamed sheet still compares against its own content.
+    // Per sheet, matched by name: a renamed sheet still compares against its own content.
     let system = to.date_system;
     for sheet in &to.sheets {
         let Some(key) = mapping.iter().find(|(name, _)| name == &sheet.name).map(|(_, key)| *key) else {
             continue;
         };
         let base = from.sheets.iter().find(|known| known.name == sheet.name);
+
+        // Merges first: a merge clears the cells it covers, so the content ops that follow see
+        // the sheet as it ends up.
+        let before_merges = base.map(|base| base.merges.clone()).unwrap_or_default();
+        for range in &before_merges {
+            if !sheet.merges.contains(range) {
+                ops.push(Op::Unmerge { sheet: key, range: *range });
+            }
+        }
+        for range in &sheet.merges {
+            if !before_merges.contains(range) {
+                ops.push(Op::Merge { sheet: key, range: *range });
+            }
+        }
+
         let mut at: BTreeSet<CellRef> = sheet.cells.iter().map(|(at, _)| at).collect();
         if let Some(base) = base {
             at.extend(base.cells.iter().map(|(at, _)| at));
@@ -435,20 +453,70 @@ fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workboo
         for cell_at in at {
             let before = base.and_then(|base| base.cells.get(cell_at));
             let after = sheet.cells.get(cell_at);
-            if same_content(before, after) {
-                continue;
+
+            // Python is carried by its code (and kept result), not by input text: compare it
+            // separately and let the content op handle a transition to or from a Python cell.
+            let before_py = before.and_then(|cell| cell.py.as_deref());
+            let after_py = after.and_then(|cell| cell.py.as_deref());
+            if before_py != after_py {
+                ops.push(Op::SetPython { sheet: key, at: cell_at, py: after_py.cloned() });
             }
-            match after {
-                Some(cell) => {
-                    if let Some(input) = wire_input(cell, system) {
-                        ops.push(Op::Cell { sheet: key, at: cell_at, input });
+            match (before_py, after_py) {
+                (None, None) => {
+                    if !same_content(before, after) {
+                        push_content(&mut ops, key, cell_at, after, system);
                     }
                 }
-                None => ops.push(Op::Cell { sheet: key, at: cell_at, input: CellInput::Blank }),
+                // Both Python cells: the code op above carries the change.
+                (Some(_), Some(_)) => {}
+                // A transition needs the non-Python side's content as well.
+                _ => push_content(&mut ops, key, cell_at, after, system),
+            }
+
+            // Formatting travels as a style value, interned by the receiver; only a resolved
+            // difference is sent, so two style tables that number the same format differently
+            // do not produce a change.
+            let before_style = before.map(|cell| cell.style);
+            let after_style = after.map(|cell| cell.style);
+            let changed = match (before_style, after_style) {
+                (Some(before), Some(after)) => from.styles.get(before) != to.styles.get(after),
+                (Some(before), None) => *from.styles.get(before) != Style::default(),
+                (None, Some(after)) => *to.styles.get(after) != Style::default(),
+                (None, None) => false,
+            };
+            if changed {
+                let style = after_style.map(|id| to.styles.get(id).clone()).filter(|style| style != &Style::default());
+                ops.push(Op::SetStyle { sheet: key, at: cell_at, style });
+            }
+        }
+
+        // Pictures last: a cell write removes the picture at an address, so the picture op
+        // re-adds one the target still holds.
+        let mut pictures: BTreeSet<CellRef> = sheet.cell_pictures.keys().copied().collect();
+        if let Some(base) = base {
+            pictures.extend(base.cell_pictures.keys().copied());
+        }
+        for at in pictures {
+            let before = base.and_then(|base| base.cell_pictures.get(&at));
+            let after = sheet.cell_pictures.get(&at);
+            if before != after {
+                ops.push(Op::SetPicture { sheet: key, at, picture: after.cloned() });
             }
         }
     }
     ops
+}
+
+/// One cell's content op, or none when the wire cannot carry it faithfully.
+fn push_content(ops: &mut Vec<Op>, sheet: SheetKey, at: CellRef, after: Option<&Cell>, system: gridcraft_engine::core::DateSystem) {
+    match after {
+        Some(cell) => {
+            if let Some(input) = wire_input(cell, system) {
+                ops.push(Op::Cell { sheet, at, input });
+            }
+        }
+        None => ops.push(Op::Cell { sheet, at, input: CellInput::Blank }),
+    }
 }
 
 /// Whether two cells carry the same wire content. Python cells are not compared: they do not
@@ -488,6 +556,7 @@ fn wire_input(cell: &Cell, system: gridcraft_engine::core::DateSystem) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gridcraft_engine::core::RangeRef;
     use gridcraft_engine::model::Sheet;
 
     fn cell(_at: &str, input: &str) -> Cell {
@@ -617,5 +686,28 @@ mod tests {
         assert_eq!(seen.sheets.len(), 2);
         assert_eq!(seen.sheets[1].name, "Data");
         assert_eq!(seen.sheets[1].cells.get(CellRef::parse("A1").expect("cell address")).map(|cell| cell.value.clone()), Some(Value::Number(5.0)));
+    }
+
+    #[test]
+    fn formatting_and_a_merge_converge_between_two_editors() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1"), ("A2", "2")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let joined = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+
+        // Ann bolds A1 and merges A1:B1; both are new kinds of edit for the room's feed.
+        let mut changed = joined.clone();
+        let bold = changed.styles.intern(Style { font: gridcraft_engine::model::Font { bold: true, ..Default::default() }, ..Default::default() });
+        let merged = RangeRef::new(CellRef::parse("A1").expect("a"), CellRef::parse("B1").expect("b"));
+        let sheet = Arc::make_mut(&mut changed.sheets[0]);
+        sheet.set_style(CellRef::parse("A1").expect("cell address"), bold);
+        sheet.merges.push(merged);
+        assert!(ann.tick(&changed).expect("feed").published);
+
+        let seen = bob.tick(&joined).expect("pump").applied.expect("ann's formatting set");
+        let bob_sheet = seen.sheets.first().expect("a sheet");
+        let a1 = bob_sheet.cell(CellRef::parse("A1").expect("cell address")).expect("A1 survived the merge");
+        assert!(seen.styles.get(a1.style).font.bold, "the bold style reached bob as a value, not an id");
+        assert_eq!(bob_sheet.merges, vec![merged], "the merge reached bob");
     }
 }
