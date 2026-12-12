@@ -39,7 +39,7 @@ fn assert_same(tabled: bool, command: &str, params: Json, op: Op) {
     app.execute(command, params).unwrap();
     let by_command = workbook(&app);
 
-    let mut replica = Replica::new("app", Role::Editor, before);
+    let mut replica = Replica::new("app", Role::Edit, before);
     replica.author(vec![op]).unwrap();
 
     assert_eq!(by_command, *replica.workbook(), "`{command}` and its change set moved different documents");

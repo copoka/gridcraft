@@ -533,3 +533,35 @@ accepts the push without the `workflow` scope. Against its parent the commit cha
 Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
 (b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
 each drift repeats the command-file conflicts while the line has no merge parent.
+
+## 56. Increment 12: the `craft-live` contract and per-user history (2026-12-12)
+
+Increment 12 moves `crates/collab-adapter` onto the shared RFC-0020 contract and closes the
+per-user-history item of queue (a). Truth line `collab/integration`, parent `bed918a4`.
+
+- **Pin (ADR-0016 §3).** `craft-live` (the RFC-0020 contracts, `storytold/craft-libs#8139`, head
+  `bd573ed6`) is pinned to `copoka/craft-libs` branch `feat/live-session-contracts` rev
+  `bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da` — the documented house-rule-10 exception. It is the
+  only `craft-libs` crate outside the merged `842aedc3` revision; it is pure std with no
+  dependencies, so it pulls no second copy of a `craft-libs` type. Re-pin to the merge commit is a
+  separate change once `#8139` lands. Recorded in `docs/collab/adapters.md`.
+- **Contract translation.** `Role` is now `pub use craft_live::Role` (`View`/`Comment`/`Edit`; the
+  local `Owner` is `Edit`, owner policy stays on the relay). `ChangeSet::to_body`/`from_body`
+  carry the ordered set as `Body::Command` under `CHANGE_SCOPE` and refuse a `Crdt`/`Frame` body
+  by name; `PresenceValue::to_payload`/`from_payload` carry presence as the contract's opaque
+  `(kind, payload)` pair and refuse a value whose kind does not match the slot.
+- **Per-user history.** `Replica` keys undo/redo by the set's author (`History`, `author_as`,
+  `undo_as`, `redo_as`): a session relaying several users through one replica undoes only the
+  requesting user's last step. A remote write clears every user's redo; a remote structural set
+  clears every user's history, as before.
+- **Tests (58 total, 4 new).** A set round-trips through `Body::Command` and a text/frame body is
+  refused; two replicas exchange a set through `craft_live::MockHub` (the relay refuses the command
+  until the scope is locked, acknowledges a durable sequence, and a joiner reading `Join::After(0)`
+  gets it in the tail and converges); a viewer publishes a cursor through the opaque payload and
+  the snapshot decodes it; one shared replica undoes each user's step independently.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` pins —
+  all 10 steps; `fork:collab/integration` pushed. `#5230` (`c67cb589`) untouched and MERGEABLE.
+
+Queue: (a) re-pin `craft-live` when `#8139` merges, then move version assignment and replay dedupe
+onto the real relay behind `Session`; (b) `#5230` manual merge or a workflow-scoped rebase;
+(c) keep truth green on the next drift.

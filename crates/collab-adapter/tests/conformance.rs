@@ -4,7 +4,7 @@
 
 use gridcraft_collab_adapter::{
     ApplyError, Axis, CellInput, ChangeSet, DocumentImage, EditError, Op, Origin, Presence, PresenceKind, PresenceValue, Replica, Role, Room,
-    SheetKeptDrawings, SheetKey,
+    SheetKeptDrawings, SheetKey, presence_kind,
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
@@ -50,8 +50,8 @@ fn redo(from: &mut Replica, to: &mut Replica) {
 
 #[test]
 fn two_replicas_converge_on_cells_and_formulas() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
 
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "42")]);
     assert_eq!(ann.value(key(0), "A1"), Some(Value::Number(42.0)), "the author sees it at once");
@@ -72,8 +72,8 @@ fn two_replicas_converge_on_cells_and_formulas() {
 
 #[test]
 fn a_structural_command_lands_on_both_replicas() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
 
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "3"), cell(0, "B1", "=Sheet1!A1*2")]);
     assert_eq!(bob.value(key(0), "B1"), Some(Value::Number(6.0)));
@@ -91,8 +91,8 @@ fn a_structural_command_lands_on_both_replicas() {
 
 #[test]
 fn a_viewer_is_refused_locally_and_still_receives() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut vic = Replica::blank("vic", Role::Viewer);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut vic = Replica::blank("vic", Role::View);
 
     assert_eq!(vic.author(vec![cell(0, "A1", "1")]), Err(EditError::Viewer));
     commit(&mut ann, &mut vic, vec![cell(0, "A1", "7")]);
@@ -102,8 +102,8 @@ fn a_viewer_is_refused_locally_and_still_receives() {
 
 #[test]
 fn undo_reverses_only_the_actors_own_step() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
 
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     commit(&mut bob, &mut ann, vec![cell(0, "B2", "9")]);
@@ -121,8 +121,8 @@ fn undo_reverses_only_the_actors_own_step() {
 
 #[test]
 fn redo_puts_the_step_back_on_every_replica() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
 
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     undo(&mut ann, &mut bob);
@@ -136,8 +136,8 @@ fn redo_puts_the_step_back_on_every_replica() {
 
 #[test]
 fn a_merge_clears_every_cell_but_the_anchor_and_converges() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "B1", "2"), cell(0, "A2", "3"), cell(0, "B2", "4")]);
 
     let range = address("A1:B2");
@@ -157,8 +157,8 @@ fn a_merge_clears_every_cell_but_the_anchor_and_converges() {
 
 #[test]
 fn an_added_sheet_keeps_its_key_and_both_replicas_address_it() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let data = ann.next_sheet_key();
     commit(&mut ann, &mut bob, vec![Op::AddSheet { key: data, name: "Data".into() }]);
     assert_eq!(ann.sheet_name(data), Some("Data"));
@@ -172,8 +172,8 @@ fn an_added_sheet_keeps_its_key_and_both_replicas_address_it() {
 
 #[test]
 fn a_replayed_change_set_changes_nothing() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let change = ann.author(vec![cell(0, "A1", "5")]).expect("the author commits");
     bob.apply_remote(&change).expect("the peer applies");
     let replay = bob.apply_remote(&change).expect("a replay is ignored, not an error");
@@ -184,7 +184,7 @@ fn a_replayed_change_set_changes_nothing() {
 
 #[test]
 fn a_version_gap_is_refused() {
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let ahead = ChangeSet { version: 2, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "5")] };
     assert_eq!(bob.apply_remote(&ahead), Err(ApplyError::VersionGap { current: 0, got: 2 }));
     assert_eq!(bob.value(key(0), "A1"), Some(Value::Empty));
@@ -192,8 +192,8 @@ fn a_version_gap_is_refused() {
 
 #[test]
 fn undo_refuses_a_cell_a_peer_changed_since() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     commit(&mut bob, &mut ann, vec![cell(0, "A1", "6")]);
     assert_eq!(ann.undo(), Err(EditError::CellChanged { sheet: key(0), at: at("A1") }));
@@ -203,8 +203,8 @@ fn undo_refuses_a_cell_a_peer_changed_since() {
 
 #[test]
 fn a_change_set_survives_the_wire() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let change = ann.author(vec![cell(0, "A1", "=1+2"), cell(0, "B1", "hello")]).expect("the author commits");
     let wire = serde_json::to_string(&change).expect("serialise");
     let received: ChangeSet = serde_json::from_str(&wire).expect("deserialise");
@@ -215,8 +215,8 @@ fn a_change_set_survives_the_wire() {
 
 #[test]
 fn undo_survives_a_recalculated_formula_result() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "3")]);
     commit(&mut ann, &mut bob, vec![cell(0, "B1", "=A1*2")]);
     assert_eq!(ann.value(key(0), "B1"), Some(Value::Number(6.0)));
@@ -232,8 +232,8 @@ fn undo_survives_a_recalculated_formula_result() {
 
 #[test]
 fn undo_refuses_a_peer_write_that_returned_to_the_recorded_value() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     commit(&mut bob, &mut ann, vec![cell(0, "A1", "6")]);
     commit(&mut bob, &mut ann, vec![cell(0, "A1", "5")]);
@@ -244,8 +244,8 @@ fn undo_refuses_a_peer_write_that_returned_to_the_recorded_value() {
 
 #[test]
 fn a_remote_rename_starts_a_new_history() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "3"), cell(0, "B1", "=Sheet1!A1*2")]);
     commit(&mut bob, &mut ann, vec![Op::RenameSheet { sheet: key(0), name: "Data".into() }]);
 
@@ -260,8 +260,8 @@ fn undo_restores_a_cell_picture_the_write_removed() {
     let picture = Arc::new(CellPicture { data: vec![1, 2, 3], mime: "image/png".into(), alt: "a chart".into() });
     let mut wb = Workbook::new();
     wb.sheet_mut(0).expect("the blank workbook has a sheet").set_picture(at("A1"), Arc::clone(&picture));
-    let mut ann = Replica::new("ann", Role::Editor, wb.clone());
-    let mut bob = Replica::new("bob", Role::Editor, wb);
+    let mut ann = Replica::new("ann", Role::Edit, wb.clone());
+    let mut bob = Replica::new("bob", Role::Edit, wb);
 
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "9")]);
     assert_eq!(ann.value(key(0), "A1"), Some(Value::Number(9.0)));
@@ -275,8 +275,8 @@ fn undo_restores_a_cell_picture_the_write_removed() {
 
 #[test]
 fn inserted_rows_shift_cells_and_references_on_both_replicas() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "7"), cell(0, "B2", "=A1*2")]);
     assert_eq!(bob.value(key(0), "B2"), Some(Value::Number(14.0)));
 
@@ -294,8 +294,8 @@ fn inserted_rows_shift_cells_and_references_on_both_replicas() {
 
 #[test]
 fn deleted_rows_remove_content_and_shrink_references() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "A2", "2"), cell(0, "A3", "3"), cell(0, "B1", "=SUM(A1:A3)")]);
     assert_eq!(bob.value(key(0), "B1"), Some(Value::Number(6.0)));
 
@@ -311,8 +311,8 @@ fn deleted_rows_remove_content_and_shrink_references() {
 
 #[test]
 fn inserted_columns_shift_cells_and_references_on_both_replicas() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "B1", "2"), cell(0, "C1", "=A1+B1")]);
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
     for replica in [&ann, &bob] {
@@ -326,8 +326,8 @@ fn inserted_columns_shift_cells_and_references_on_both_replicas() {
 
 #[test]
 fn a_deleted_sheet_leaves_a_reference_error_and_keeps_the_other_keys() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let data = ann.next_sheet_key();
     commit(&mut ann, &mut bob, vec![Op::AddSheet { key: data, name: "Data".into() }]);
     commit(&mut ann, &mut bob, vec![cell(data.0, "A1", "5"), cell(0, "B1", "=Data!A1")]);
@@ -345,8 +345,8 @@ fn a_deleted_sheet_leaves_a_reference_error_and_keeps_the_other_keys() {
 
 #[test]
 fn a_moved_sheet_keeps_its_key_and_its_references() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let data = ann.next_sheet_key();
     commit(&mut ann, &mut bob, vec![Op::AddSheet { key: data, name: "Data".into() }]);
     commit(&mut ann, &mut bob, vec![cell(data.0, "A1", "5"), cell(0, "B1", "=Data!A1")]);
@@ -361,8 +361,8 @@ fn a_moved_sheet_keeps_its_key_and_its_references() {
 
 #[test]
 fn a_structural_undo_restores_the_deleted_row_on_every_replica() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "A2", "2")]);
     commit(&mut ann, &mut bob, vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 1 }]);
     assert_eq!(bob.value(key(0), "A1"), Some(Value::Number(2.0)));
@@ -382,8 +382,8 @@ fn a_structural_undo_restores_the_deleted_row_on_every_replica() {
 
 #[test]
 fn a_structural_undo_is_refused_after_a_peer_write() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "A2", "2")]);
     commit(&mut ann, &mut bob, vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 1 }]);
     commit(&mut bob, &mut ann, vec![cell(0, "B1", "9")]);
@@ -395,8 +395,8 @@ fn a_structural_undo_is_refused_after_a_peer_write() {
 
 #[test]
 fn a_structural_change_set_and_its_undo_survive_the_wire() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1"), cell(0, "A2", "2")]);
 
     let insert = ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]).expect("insert");
@@ -416,7 +416,7 @@ fn a_structural_change_set_and_its_undo_survive_the_wire() {
 
 #[test]
 fn the_last_visible_sheet_cannot_be_deleted() {
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let delete = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::DeleteSheet { sheet: key(0) }] };
     assert_eq!(bob.apply_remote(&delete), Err(ApplyError::LastSheet));
     assert_eq!(bob.sheet_key("Sheet1"), Some(key(0)));
@@ -425,7 +425,7 @@ fn the_last_visible_sheet_cannot_be_deleted() {
 
 #[test]
 fn a_reversed_range_is_refused_before_it_can_underflow() {
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let reversed = RangeRef { start: CellRef::new(1, 0), end: CellRef::new(0, 0) };
     let merge = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Merge { sheet: key(0), range: reversed }] };
     assert_eq!(bob.apply_remote(&merge), Err(ApplyError::InvalidRange(reversed)));
@@ -437,8 +437,8 @@ fn a_reversed_range_is_refused_before_it_can_underflow() {
 #[test]
 fn presence_is_latest_wins_per_peer_and_kind() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
-    room.join("bob", Role::Viewer);
+    room.join("ann", Role::Edit);
+    room.join("bob", Role::View);
 
     room.announce("ann", PresenceValue::Cursor(at("A1"))).expect("a cursor");
     room.announce("ann", PresenceValue::Cursor(at("B2"))).expect("a newer cursor replaces it");
@@ -454,9 +454,9 @@ fn presence_is_latest_wins_per_peer_and_kind() {
 #[test]
 fn presence_never_touches_the_document_or_its_version() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    room.join("ann", Role::Edit);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1")]);
 
     let image = ann.document().image();
@@ -470,8 +470,8 @@ fn presence_never_touches_the_document_or_its_version() {
 #[test]
 fn a_viewer_has_presence_but_the_relay_refuses_its_write() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
-    room.join("vic", Role::Viewer);
+    room.join("ann", Role::Edit);
+    room.join("vic", Role::View);
     room.announce("vic", PresenceValue::Cursor(at("D4"))).expect("a viewer may send presence");
 
     let forged = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "9")] };
@@ -482,8 +482,8 @@ fn a_viewer_has_presence_but_the_relay_refuses_its_write() {
 #[test]
 fn the_relay_takes_the_author_from_the_session_not_the_change_set() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
-    room.join("vic", Role::Viewer);
+    room.join("ann", Role::Edit);
+    room.join("vic", Role::View);
 
     let change = ChangeSet { version: 1, actor: "vic".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "7")] };
     let accepted = room.submit("ann", change).expect("the session author writes");
@@ -493,7 +493,7 @@ fn the_relay_takes_the_author_from_the_session_not_the_change_set() {
 #[test]
 fn a_revoked_peer_loses_its_write_and_its_presence() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
+    room.join("ann", Role::Edit);
     room.announce("ann", PresenceValue::Cursor(at("A1"))).expect("presence");
 
     room.revoke("ann");
@@ -508,9 +508,9 @@ fn a_revoked_peer_loses_its_write_and_its_presence() {
 #[test]
 fn a_joining_peer_receives_the_presence_of_the_others() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
-    room.join("bob", Role::Editor);
-    room.join("vic", Role::Viewer);
+    room.join("ann", Role::Edit);
+    room.join("bob", Role::Edit);
+    room.join("vic", Role::View);
     room.announce("ann", PresenceValue::Cursor(at("A1"))).expect("presence");
     room.announce("ann", PresenceValue::Selection(address("A1:B2"))).expect("presence");
     room.announce("bob", PresenceValue::Sheet(key(0))).expect("presence");
@@ -540,7 +540,7 @@ fn a_silent_peer_expires_after_the_ttl() {
 #[test]
 fn the_relay_refuses_a_reserved_op_from_an_editor() {
     let mut room = Room::new();
-    room.join("ann", Role::Editor);
+    room.join("ann", Role::Edit);
     let change = ChangeSet {
         version: 1,
         actor: "ann".into(),
@@ -554,8 +554,8 @@ fn the_relay_refuses_a_reserved_op_from_an_editor() {
 fn a_rename_after_undo_rewrites_the_restored_formula() {
     // An undo restores a formula whose parsed tree was stripped by normalization; `Formula::expr`
     // re-parses the text, so a later rename still follows the sheet on every replica.
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     commit(&mut ann, &mut bob, vec![cell(0, "B1", "=Sheet1!A1*2")]);
     commit(&mut ann, &mut bob, vec![cell(0, "B1", "99")]);
@@ -572,8 +572,8 @@ fn a_rename_after_undo_rewrites_the_restored_formula() {
 
 #[test]
 fn a_commit_round_trips_values_formulas_merges_and_sheet_keys() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "42"), cell(0, "B1", "=A1*2")]);
     commit(&mut ann, &mut bob, vec![Op::Merge { sheet: key(0), range: address("C1:D1") }]);
     commit(&mut ann, &mut bob, vec![Op::AddSheet { key: key(7), name: "Data".into() }]);
@@ -582,7 +582,7 @@ fn a_commit_round_trips_values_formulas_merges_and_sheet_keys() {
     assert_eq!(saved.version, 3);
     assert_eq!(saved.keys, vec![key(0), key(7)]);
 
-    let joiner = Replica::from_commit("cat", Role::Editor, saved).expect("the snapshot opens");
+    let joiner = Replica::from_commit("cat", Role::Edit, saved).expect("the snapshot opens");
     assert_eq!(joiner.version(), 3);
     assert_eq!(joiner.sheet_key("Data"), Some(key(7)), "sheet keys travel beside the file");
     assert_eq!(joiner.value(key(0), "A1"), Some(Value::Number(42.0)));
@@ -592,8 +592,8 @@ fn a_commit_round_trips_values_formulas_merges_and_sheet_keys() {
 
 #[test]
 fn a_reconnecting_replica_applies_only_the_missed_sets() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let c1 = ann.author(vec![cell(0, "A1", "1")]).expect("v1");
     bob.apply_remote(&c1).expect("v1");
     let c2 = ann.author(vec![cell(0, "A2", "2")]).expect("v2");
@@ -612,8 +612,8 @@ fn a_reconnecting_replica_applies_only_the_missed_sets() {
 
 #[test]
 fn a_reconnect_stops_at_a_version_gap() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     let c1 = ann.author(vec![cell(0, "A1", "1")]).expect("v1");
     bob.apply_remote(&c1).expect("v1");
     let _c2 = ann.author(vec![cell(0, "A2", "2")]).expect("v2 is lost");
@@ -626,8 +626,8 @@ fn a_reconnect_stops_at_a_version_gap() {
 
 #[test]
 fn a_snapshot_and_its_tail_reach_the_same_document() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
     let snapshot = ann.commit().expect("the snapshot saves");
     let c2 = ann.author(vec![cell(0, "B1", "=A1*3")]).expect("v2");
@@ -635,7 +635,7 @@ fn a_snapshot_and_its_tail_reach_the_same_document() {
     let c3 = bob.author(vec![cell(0, "C1", "shared"), cell(0, "D1", "4")]).expect("v3");
     ann.apply_remote(&c3).expect("ann receives v3");
 
-    let mut restored = Replica::from_commit("cat", Role::Editor, snapshot).expect("the snapshot opens");
+    let mut restored = Replica::from_commit("cat", Role::Edit, snapshot).expect("the snapshot opens");
     restored.reconnect(&[c2, c3]).expect("the tail applies");
     assert_eq!(restored.version(), 3);
     assert_eq!(restored.sheet_keys(), ann.sheet_keys());
@@ -646,8 +646,8 @@ fn a_snapshot_and_its_tail_reach_the_same_document() {
 
 #[test]
 fn a_reconnect_keeps_the_replicas_own_history() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1")]);
     let own = bob.author(vec![cell(0, "B1", "2")]).expect("bob writes");
     ann.apply_remote(&own).expect("ann receives");
@@ -732,8 +732,8 @@ fn a_chart_follows_the_lines_it_is_pinned_to() {
         sheet.charts.push(chart(2, "C8", AnchorMode::MoveOnly, 120.0, 60.0));
         sheet.charts.push(chart(3, "D4", AnchorMode::Absolute, 120.0, 60.0));
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 2 }]);
 
@@ -760,8 +760,8 @@ fn a_table_gains_a_column_when_columns_are_inserted_inside_it() {
             sheet.cells.set(CellRef::new(0, col as u32), Cell::value(Value::text(name)));
         }
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
 
@@ -785,8 +785,8 @@ fn an_inserted_line_takes_the_format_of_the_line_before() {
         sheet.rows.insert(0, grouped);
         sheet.cols.insert(0, gridcraft_model::LineInfo { size: Some(90.0), custom: true, ..Default::default() });
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
@@ -815,8 +815,8 @@ fn a_pivot_table_follows_its_source_and_report_cells() {
             ..Default::default()
         });
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 2 }]);
 
@@ -834,8 +834,8 @@ fn a_python_literal_is_rewritten_and_a_lost_reference_blocks_the_cell() {
     workbook.sheets.push(Arc::new(gridcraft_model::Sheet::new("Sheet2")));
     python_at(&mut workbook, "D1", "xl(\"A1:A4\")");
     python_at(&mut workbook, "E1", "xl(\"Sheet2!A1:A3\")");
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 1, count: 1 }]);
     let code = |replica: &Replica, cell: &str| {
@@ -869,7 +869,7 @@ fn a_python_rewrite_that_would_not_fit_refuses_the_whole_set() {
     let mut workbook = Workbook::new();
     python_at(&mut workbook, "C1", &code);
     let before = workbook.sheet(0).and_then(|sheet| sheet.cell(at("C1"))).and_then(|cell| cell.py.as_ref()).map(|py| py.code.clone());
-    let mut ann = Replica::new("ann", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook);
 
     let refused = ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 5, count: 1 }]);
     assert!(matches!(refused, Err(EditError::Apply(ApplyError::Unsupported(_)))), "a rewrite that would overflow the cell refuses the set");
@@ -908,8 +908,8 @@ fn a_line_edit_moves_the_kept_vml_and_control_anchors() {
             ..Default::default()
         }));
     }
-    let mut ann = Replica::new("ann", Role::Editor, workbook.clone());
-    let mut bob = Replica::new("bob", Role::Editor, workbook);
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
 
     let change =
         ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
@@ -985,7 +985,7 @@ fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
     let set: ChangeSet = serde_json::from_str(&wire).expect("and parses back");
 
     // The receiver's own read of the file sits at rows 4..9.
-    let mut bob = Replica::new("bob", Role::Editor, kept_vml_workbook("1, 0, 4, 0, 3, 0, 9, 0"));
+    let mut bob = Replica::new("bob", Role::Edit, kept_vml_workbook("1, 0, 4, 0, 3, 0, 9, 0"));
     bob.apply_remote(&set).expect("the image applies");
 
     let sheet = bob.workbook().sheet(0).expect("a sheet");
@@ -999,8 +999,8 @@ fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
 fn a_structural_undo_recreates_a_kept_drawing_the_peer_never_held() {
     // ann holds a sized checkbox whose VML sits at rows 4..8; bob reached the same cells without
     // ever reading the sheet's kept drawing (a replica built from the change sets, not a commit).
-    let mut ann = Replica::new("ann", Role::Editor, kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0"));
-    let mut bob = Replica::new("bob", Role::Editor, Workbook::new());
+    let mut ann = Replica::new("ann", Role::Edit, kept_vml_workbook("1, 0, 4, 0, 3, 0, 8, 0"));
+    let mut bob = Replica::new("bob", Role::Edit, Workbook::new());
     let insert =
         ann.author(vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 6, count: 1 }]).expect("a kept drawing no longer refuses a line edit");
     bob.apply_remote(&insert).expect("the peer applies the line edit");
@@ -1031,8 +1031,8 @@ fn a_structural_undo_keeps_the_receivers_kept_file_content() {
             ..Default::default()
         }));
     }
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::new("bob", Role::Editor, bob_workbook);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::new("bob", Role::Edit, bob_workbook);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1")]);
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 1 }]);
     undo(&mut ann, &mut bob);
@@ -1045,8 +1045,8 @@ fn a_structural_undo_keeps_the_receivers_kept_file_content() {
 
 #[test]
 fn a_structural_image_recorded_at_or_after_its_set_is_stale() {
-    let mut ann = Replica::blank("ann", Role::Editor);
-    let mut bob = Replica::blank("bob", Role::Editor);
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
     commit(&mut ann, &mut bob, vec![cell(0, "A1", "1")]);
 
     let forced = ChangeSet {
@@ -1097,7 +1097,7 @@ struct Session {
 
 impl Session {
     fn new<const N: usize>(actors: [&str; N], workbook: Workbook) -> Session {
-        Session { peers: actors.into_iter().map(|actor| Replica::new(actor, Role::Editor, workbook.clone())).collect() }
+        Session { peers: actors.into_iter().map(|actor| Replica::new(actor, Role::Edit, workbook.clone())).collect() }
     }
 
     fn index(&self, actor: &str) -> usize {
@@ -1222,4 +1222,98 @@ fn a_later_structural_edit_clears_an_earlier_structural_undo() {
     // cara's set changed the document's shape, so bob's recorded row image no longer describes
     // it: his structural undo would restore a table that no longer exists.
     assert_eq!(session.peer_mut("bob").undo(), Err(EditError::NothingToUndo));
+}
+
+// ---------------------------------------------------------------- increment 12: the shared contract and per-user history
+
+use craft_live::{DocumentId, Frame, Join, JoinRequest, MockHub, Presence as _, Role as LiveRole, Scope, Sequence, Session as _};
+use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError};
+
+#[test]
+fn a_change_set_round_trips_through_the_contract_body() {
+    use craft_live::Body;
+
+    let change = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "1")] };
+    let body = change.to_body().expect("the set encodes as an opaque command");
+    assert_eq!(ChangeSet::from_body(&body).expect("the set decodes back"), change);
+
+    let text = Body::Crdt { kind: "text".into(), payload: vec![0] };
+    assert!(matches!(ChangeSet::from_body(&text), Err(ContractError::Body(_))), "a text body is not a change set");
+    let foreign = Body::Frame(Frame::new(vec![0]));
+    assert!(matches!(ChangeSet::from_body(&foreign), Err(ContractError::Body(_))), "a pass-through frame is not a change set");
+}
+
+#[test]
+fn the_contract_sequences_change_sets_and_a_joiner_reads_the_tail() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let scope = Scope::new(CHANGE_SCOPE);
+
+    let ann =
+        hub.join(&doc, &JoinRequest { display: "ann".into(), role: LiveRole::Edit, resume: Join::New }).expect("ann joins the contract session");
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    let change = ann_replica.author(vec![cell(0, "A1", "1")]).expect("ann writes");
+    let body = change.to_body().expect("encode");
+
+    // The contract's rule: an ordered command needs its scope locked first.
+    assert!(matches!(hub.submit(&doc, &ann.session, body.clone()), Err(craft_live::SessionError::LockRequired(_))));
+    hub.acquire(&doc, &ann.session, &scope, 30_000).expect("ann locks the change scope");
+    let sequence = hub.submit(&doc, &ann.session, body).expect("the relay accepts the set");
+    assert_eq!(sequence, Sequence(1), "an acknowledgment is a durable position, not a local echo");
+
+    // A peer that joins after the set receives it in the tail and converges.
+    let bob =
+        hub.join(&doc, &JoinRequest { display: "bob".into(), role: LiveRole::Edit, resume: Join::After(Sequence(0)) }).expect("bob joins after ann");
+    assert_eq!(bob.tail.len(), 1, "bob's state was behind, so the relay hands him the one set he missed");
+    let tail: Vec<ChangeSet> = bob.tail.iter().map(|entry| ChangeSet::from_body(&entry.body).expect("decode")).collect();
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.reconnect(&tail).expect("bob applies the tail");
+    assert_eq!(bob_replica.value(key(0), "A1"), Some(Value::Number(1.0)), "bob reads ann's write from the contract tail");
+    assert_eq!(bob_replica.version(), change.version);
+}
+
+#[test]
+fn presence_round_trips_through_the_contract_opaque_payload() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let ann =
+        hub.join(&doc, &JoinRequest { display: "ann".into(), role: LiveRole::View, resume: Join::New }).expect("a viewer joins the contract session");
+    let (kind, payload) = PresenceValue::Cursor(at("B2")).to_payload().expect("encode");
+    assert_eq!(kind, presence_kind(PresenceKind::Cursor));
+    hub.publish(&doc, &ann.session, &kind, payload).expect("a viewer may still publish presence");
+
+    let snapshot = hub.snapshot(&doc).expect("the relay keeps the latest value");
+    assert_eq!(snapshot.len(), 1);
+    let entry = &snapshot[0];
+    assert_eq!(entry.peer.display, "ann");
+    assert_eq!(entry.peer.role, LiveRole::View, "presence is allowed without edit permission");
+    assert_eq!(PresenceValue::from_payload(&entry.kind, &entry.payload), Some(PresenceValue::Cursor(at("B2"))));
+    assert_eq!(
+        PresenceValue::from_payload(presence_kind(PresenceKind::Selection), &entry.payload),
+        None,
+        "a cursor cannot cross into the selection kind"
+    );
+}
+
+#[test]
+fn per_user_history_undoes_only_the_requesting_users_step() {
+    // One authoritative replica relays two users, as a session with per-user history does.
+    let mut shared = Replica::blank("host", Role::Edit);
+    let ann = shared.author_as("ann", vec![cell(0, "A1", "ann")]).expect("ann writes");
+    let bob = shared.author_as("bob", vec![cell(0, "B1", "bob")]).expect("bob writes");
+    assert_eq!(shared.value(key(0), "A1"), Some(Value::text("ann")));
+    assert_eq!(shared.value(key(0), "B1"), Some(Value::text("bob")));
+
+    let undo_bob = shared.undo_as("bob").expect("bob undoes his own step");
+    assert_eq!(undo_bob.actor, "bob");
+    assert_eq!(shared.value(key(0), "A1"), Some(Value::text("ann")), "ann's step survives bob's undo");
+    assert_eq!(shared.value(key(0), "B1"), Some(Value::Empty), "bob's write is gone");
+
+    let undo_ann = shared.undo_as("ann").expect("ann still has her own step");
+    assert_eq!(undo_ann.actor, "ann");
+    assert_eq!(shared.value(key(0), "A1"), Some(Value::Empty), "ann's write is gone");
+    assert_eq!(shared.undo_as("ann"), Err(EditError::NothingToUndo), "ann's stack is empty");
+    assert_eq!(shared.redo_as("bob").expect("bob can redo his step").actor, "bob");
+    assert_eq!(shared.value(key(0), "B1"), Some(Value::text("bob")), "a redo puts bob's write back");
+    assert_ne!(ann.version, bob.version, "the two sets are distinct ordered positions");
 }

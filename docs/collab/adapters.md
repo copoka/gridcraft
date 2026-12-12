@@ -1,12 +1,27 @@
-# Adapter plan — preliminary until the `craft-libs` contracts land
+# Adapter plan — pinned on the `craft-live` contract
 
-This page is **preliminary**: the live-collaboration contracts (`craft-libs` session, presence,
-`Texts`, commit) are not merged, so nothing here is pinned and the app does not name a contract
-revision. It records the app-side increments and how the closed `#3613` branch maps onto the
-contract surfaces, so the adapter PR starts from an inventory instead of a rewrite.
+The RFC-0020 live-session contracts are a crate, `craft-live` (`crates/live` in `craft-libs`), not
+a plan any more. The upstream PR is open (`storytold/craft-libs#8139`, head `bd573ed6`) and the
+merge is not on the critical path (ADR-0027), so the adapter pins the head by ADR-0016 §3 — the
+documented house-rule-10 exception — and moves onto the shared contract now. Re-pinning to the
+merge commit is its own change once #8139 lands.
+
+This page records the app-side increments and how the closed `#3613` branch maps onto the contract
+surfaces, so the adapter PR starts from an inventory instead of a rewrite.
+
+### Pin record (ADR-0016 §3)
+
+| crate | source | revision |
+|---|---|---|
+| `craft-live` | `https://github.com/copoka/craft-libs` branch `feat/live-session-contracts` | `bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da` |
+
+This is the only `craft-libs` crate outside the single merged `storytold` revision
+(`842aedc3b7fdd1500d095ba4fd62a7b60e8b04da`). It is a pure-std crate with no dependencies, so it
+does not pull a second copy of any `craft-libs` type. Condition to lift the pin: `#8139` merged on
+`storytold/craft-libs` `main`; then move `craft-live` onto the merged revision in its own PR.
 
 Base: fork `main` `640fbf22` (the reachable base this branch is built and pushed on).
-Branch: `collab/adapter-increment1`.
+Branch: `collab/integration` (the truth line).
 
 ## Increment 1 in this branch: `crates/collab-adapter`
 
@@ -270,6 +285,29 @@ the peer gains the VML at the undo's pre-edit anchor after the undo set is seria
 the increment-9 two-replica line edit now undoes on both, with the moved anchors back at their
 pre-edit rows.
 
+## Increment 12 in this branch: the shared contract and per-user history
+
+This increment makes the adapter depend on `craft-live` and removes the last local duplicates of
+contract types:
+
+| piece | what it does |
+|---|---|
+| `Role` | now `pub use craft_live::Role` (`View`, `Comment`, `Edit`). The former local `Owner` is `Edit`; owner-only policy lives on the relay, as the contract puts it there. `RoleWrite::can_write` refuses every role but `Edit`. |
+| `ChangeSet::to_body` / `from_body` | the ordered set travels as the contract's opaque `Body::Command { scope: CHANGE_SCOPE, payload }` (`serde_json`), and a `Crdt` or `Frame` body is refused by name, so one room can carry both the command stream and text. |
+| `PresenceValue::to_payload` / `from_payload` | presence travels as the contract's opaque `(kind, payload)` pair; a cursor cannot cross into the selection kind because the decoded value's kind must match the slot. |
+| per-user history | `Replica` keys undo/redo by the set's author (`History` behind `author_as`/`undo_as`/`redo_as`). A session that relays several users through one replica undoes the requesting user's last step and leaves every other user's stack intact. A remote write clears every user's redo; a remote structural set clears every user's history, as before. |
+
+Scale in increment 12: a change set round-trips through `Body::Command`, and a `Crdt`/`Frame` body
+is refused; two replicas exchange one set through `craft_live::MockHub` — the relay refuses the
+command until its scope is locked, then acknowledges a durable sequence, and a joiner reading
+`Join::After(0)` gets the set in its tail and converges; a viewer publishes a cursor through the
+contract's opaque payload and the snapshot decodes it back; and one authoritative replica relays
+two users, each undoing only their own step.
+
+Limits: the app still applies sets through `Replica`; the transport, leases and version assignment
+are the contract's backend (`MockHub` here, a relay in production). `craft-live` is pinned to the
+fork branch by ADR-0016 §3 until `#8139` merges.
+
 ## Contract surfaces this adapter must meet
 
 1. **Session.** Ordered submission with opaque scope locks; `crdt.*` passthrough. `ChangeSet` is
@@ -299,5 +337,10 @@ Anything that needs a new contract surface is an issue on `craft-libs`, not a lo
 
 ## Next increments
 
-1. Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).
-2. Per-user history moves into the session; the room's version assignment and replay dedupe join it.
+1. ~~Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).~~
+   Done in increment 12: `craft-live` is pinned by ADR-0016 §3 (fork branch) and re-pinning to the
+   merge commit is its own change once `#8139` lands.
+2. ~~Per-user history moves into the session; the room's version assignment and replay dedupe join it.~~
+   Per-user history is in `Replica` (increment 12); moving version assignment and replay dedupe onto
+   the contract backend is the next step, once the relay behind `Session` is real.
+3. Keep the truth line green on each `main` drift and re-pin `craft-live` after `#8139` merges.

@@ -25,9 +25,13 @@
 //! replica never held, not merely moves one it did. Kept file content and a sheet's file id never
 //! cross the wire; the receiver keeps its own by [`SheetKey`].
 //! Presence never enters the document, and a viewer is refused by [`Room::submit`] even when it
-//! bypasses the local gate in [`Replica::author`]. The transport stays behind the `craft-libs`
-//! session contract; until those contracts land this is a preliminary surface, not a pin (see
-//! `docs/collab/adapters.md`).
+//! bypasses the local gate in [`Replica::author`]. The transport is the `craft-libs` `craft-live`
+//! session contract: [`Role`] is the contract's, a [`ChangeSet`] travels as the contract's opaque
+//! command [`Body`](craft_live::Body), and presence travels as the contract's opaque
+//! `(kind, payload)` pair. The app depends on the contract traits, never on a relay
+//! implementation; the revision is the ADR-0016 §3 fork pin recorded in `docs/collab/adapters.md`.
+//! Undo is per user: a session that relays several people through one replica undoes the
+//! requesting user's last step and nobody else's.
 //!
 //! Every change set is applied to a copy of the workbook and committed only if all of its
 //! operations succeed, so a rejected set leaves the document untouched. Formula results are
@@ -40,6 +44,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_live::{Body, Scope};
 use gridcraft_calc::Calc;
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
@@ -60,19 +65,22 @@ pub const MERGE_CELL_LIMIT: u64 = 1_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SheetKey(pub u64);
 
-/// What a participant may do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Viewer,
-    Editor,
-    Owner,
+/// What a participant may do, in the shared `craft-live` contract's vocabulary.
+///
+/// Every Craft app names the same three roles (`View`, `Comment`, `Edit`); GridCraft's former
+/// local `Owner` maps to `Edit`, because the adapter never gated an owner-only action locally and
+/// the contract keeps owner policy on the relay, where it belongs.
+pub use craft_live::Role;
+
+/// Whether the role may submit a change set. The relay checks the same rule, so a client that
+/// bypasses its local gate still cannot write.
+pub trait RoleWrite {
+    fn can_write(self) -> bool;
 }
 
-impl Role {
-    /// Whether the role may submit a change set. The relay checks the same rule, so a client that
-    /// bypasses its local gate still cannot write.
-    pub fn can_write(self) -> bool {
-        !matches!(self, Role::Viewer)
+impl RoleWrite for Role {
+    fn can_write(self) -> bool {
+        matches!(self, Role::Edit)
     }
 }
 
@@ -109,7 +117,46 @@ impl PresenceValue {
             PresenceValue::Viewport { .. } => PresenceKind::Viewport,
         }
     }
+
+    /// The contract's opaque `(kind, payload)` pair for this value. The relay stores the pair per
+    /// session and kind and never reads the JSON payload.
+    pub fn to_payload(&self) -> Result<(String, Vec<u8>), ContractError> {
+        let payload = serde_json::to_vec(self).map_err(|error| ContractError::Presence(error.to_string()))?;
+        Ok((presence_kind(self.kind()).to_owned(), payload))
+    }
+
+    /// Read a contract pair back. A kind GridCraft does not know, or a payload that was stored
+    /// under a different kind, is `None` so a malformed frame cannot cross a kind boundary.
+    pub fn from_payload(kind: &str, payload: &[u8]) -> Option<PresenceValue> {
+        let value: PresenceValue = serde_json::from_slice(payload).ok()?;
+        (presence_kind(value.kind()) == kind).then_some(value)
+    }
 }
+
+/// The contract's `kind` slot for one presence value.
+pub fn presence_kind(kind: PresenceKind) -> &'static str {
+    match kind {
+        PresenceKind::ActiveSheet => "sheet",
+        PresenceKind::Cursor => "cursor",
+        PresenceKind::Selection => "selection",
+        PresenceKind::Viewport => "viewport",
+    }
+}
+
+/// Why an adapter payload could not cross the contract boundary.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ContractError {
+    #[error("the contract body does not carry a GridCraft change set: {0}")]
+    Body(String),
+    #[error("the contract payload does not carry GridCraft presence: {0}")]
+    Presence(String),
+}
+
+/// The scope a GridCraft change set is submitted under: one ordered command stream per document.
+///
+/// The relay serialises commands in a scope, so a change set travels under this one while
+/// `crdt.*` text operations keep their own lock-free path.
+pub const CHANGE_SCOPE: &str = "gridcraft:changeset";
 
 /// Ephemeral presence for every peer in a room, one latest value per peer and kind.
 ///
@@ -415,6 +462,27 @@ pub struct ChangeSet {
     pub ops: Vec<Op>,
 }
 
+impl ChangeSet {
+    /// The contract's opaque command body carrying this set. The relay sequences and persists the
+    /// body without reading it; only a GridCraft peer decodes the payload back.
+    pub fn to_body(&self) -> Result<Body, ContractError> {
+        let payload = serde_json::to_vec(self).map_err(|error| ContractError::Body(error.to_string()))?;
+        Ok(Body::Command { scope: Scope::new(CHANGE_SCOPE), payload })
+    }
+
+    /// Read a body back, or refuse one that is not a GridCraft change set. A text (`Crdt`) or
+    /// pass-through (`Frame`) body is refused by name, so one contract room can carry both the
+    /// ordered command stream and text without one being mistaken for the other.
+    pub fn from_body(body: &Body) -> Result<ChangeSet, ContractError> {
+        match body {
+            Body::Command { scope, payload } if scope.as_str() == CHANGE_SCOPE => {
+                serde_json::from_slice(payload).map_err(|error| ContractError::Body(error.to_string()))
+            }
+            _ => Err(ContractError::Body("not a GridCraft change set".to_owned())),
+        }
+    }
+}
+
 /// What applying a change set did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
@@ -695,8 +763,61 @@ pub struct Replica {
     actor: String,
     role: Role,
     doc: Document,
+    history: History,
+}
+
+/// Per-user undo/redo history.
+///
+/// RFC-0020 assigns every ordered set an author and keeps undo per user. A session that relays
+/// several people through one authoritative replica therefore keys the stacks by the set's author:
+/// [`Replica::undo_as`] and [`Replica::redo_as`] touch only the requesting user's last step, while
+/// [`Replica::author_as`] records under that user and not under the replica's default actor.
+#[derive(Clone, Debug, Default)]
+struct History {
+    users: BTreeMap<String, UserHistory>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UserHistory {
     undo: Vec<Step>,
     redo: Vec<Step>,
+}
+
+impl History {
+    fn user(&mut self, actor: &str) -> &mut UserHistory {
+        self.users.entry(actor.to_owned()).or_default()
+    }
+
+    /// Record a local step for `actor`; a new local write invalidates only that user's redo.
+    fn record(&mut self, actor: &str, step: Step) {
+        let user = self.user(actor);
+        user.undo.push(step);
+        user.redo.clear();
+    }
+
+    /// A remote write changes the state every user's redo would return to, so it clears all redo
+    /// stacks. Undo stacks survive for the cell-level [`CellState::peer_touched`] check.
+    fn clear_all_redo(&mut self) {
+        for user in self.users.values_mut() {
+            user.redo.clear();
+        }
+    }
+
+    /// A remote structural set invalidates every image, so every user's history starts over.
+    fn clear(&mut self) {
+        self.users.clear();
+    }
+
+    /// Mark every recorded cell step a remote set wrote, for every user.
+    fn mark_touched(&mut self, changed: &[(SheetKey, CellRef)]) {
+        for user in self.users.values_mut() {
+            for state in user.undo.iter_mut().flat_map(Step::cell_states).flatten() {
+                if changed.iter().any(|(sheet, at)| state.sheet == *sheet && state.at == *at) {
+                    state.peer_touched = true;
+                }
+            }
+        }
+    }
 }
 
 /// One undoable step: either the cell states a content-only set touched, or the document images a
@@ -741,7 +862,7 @@ struct Snapshot {
 
 impl Replica {
     pub fn new(actor: impl Into<String>, role: Role, workbook: Workbook) -> Replica {
-        Replica { actor: actor.into(), role, doc: Document::new(workbook), undo: Vec::new(), redo: Vec::new() }
+        Replica { actor: actor.into(), role, doc: Document::new(workbook), history: History::default() }
     }
 
     /// An empty single-sheet workbook, the state a replica joins a session with.
@@ -763,7 +884,7 @@ impl Replica {
         let mut doc = Document::new(wb);
         doc.keys = commit.keys;
         doc.version = commit.version;
-        Ok(Replica { actor: actor.into(), role, doc, undo: Vec::new(), redo: Vec::new() })
+        Ok(Replica { actor: actor.into(), role, doc, history: History::default() })
     }
 
     pub fn actor(&self) -> &str {
@@ -818,6 +939,17 @@ impl Replica {
     /// broadcast. A viewer is refused here; a remote viewer still receives what others write
     /// through [`Replica::apply_remote`].
     pub fn author(&mut self, ops: Vec<Op>) -> Result<ChangeSet, EditError> {
+        let actor = self.actor.clone();
+        self.author_as(&actor, ops)
+    }
+
+    /// Writes a change set as `actor`, applying it to this replica. A session that relays several
+    /// users through one authoritative replica calls this with the identity it authenticated; the
+    /// step is recorded in that user's history only.
+    ///
+    /// The role checked is the replica's, because a session that shares one document has already
+    /// resolved the role for the connection; a client that authors for itself uses [`Replica::author`].
+    pub fn author_as(&mut self, actor: &str, ops: Vec<Op>) -> Result<ChangeSet, EditError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer);
         }
@@ -830,13 +962,12 @@ impl Replica {
         let snapshots = if undoable { self.capture(&ops) } else { Vec::new() };
         let version = self.doc.version().saturating_add(1);
         self.doc.apply_ops(version, &ops)?;
-        self.redo.clear();
         if structural {
             // A structural edit is recorded as an image pair: cells cannot express a deleted row,
             // and references in other sheets have already been rewritten.
             let before = before.unwrap_or_else(|| self.doc.image());
             let after = self.doc.image();
-            self.undo.push(Step::Structure { before: Box::new(before), after: Box::new(after) });
+            self.history.record(actor, Step::Structure { before: Box::new(before), after: Box::new(after) });
         } else if undoable {
             let states = snapshots
                 .into_iter()
@@ -849,9 +980,9 @@ impl Replica {
                     peer_touched: false,
                 })
                 .collect();
-            self.undo.push(Step::Cells(states));
+            self.history.record(actor, Step::Cells(states));
         }
-        Ok(ChangeSet { version, actor: self.actor.clone(), origin: Origin::Edit, ops })
+        Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Edit, ops })
     }
 
     /// Applies an ordered change set from another replica (or its own echoed one). A version at or
@@ -865,25 +996,20 @@ impl Replica {
             return Err(ApplyError::VersionGap { current: self.doc.version(), got: change.version });
         }
         let applied = self.doc.apply_ops(change.version, &change.ops)?;
-        // Any remote write invalidates this actor's redo: the state it would return to is gone.
-        self.redo.clear();
+        // Any remote write invalidates every user's redo: the state it would return to is gone.
+        self.history.clear_all_redo();
         if applied.structural {
             // A remote rename retargets the references saved in history (a formula that named the
             // old sheet would come back as `#REF!`), and an insert or delete moves the cells a
-            // step holds. The local history no longer describes the document, so it starts over;
+            // step holds. No user's history describes the document any more, so it starts over;
             // a local structural step survives a peer's content write and is refused by its image
             // if that write moved anything.
-            self.undo.clear();
+            self.history.clear();
         } else if change.actor != self.actor {
             // Equal final content is not proof that nobody touched the cell: a peer may have
-            // written it and written the actor's value back. Remember the touch in the step.
-            for (sheet, at) in &applied.changed {
-                for state in self.undo.iter_mut().flat_map(Step::cell_states).flatten() {
-                    if state.sheet == *sheet && state.at == *at {
-                        state.peer_touched = true;
-                    }
-                }
-            }
+            // written it and written the actor's value back. Remember the touch in every step
+            // that holds the cell.
+            self.history.mark_touched(&applied.changed);
         }
         Ok(applied)
     }
@@ -907,16 +1033,23 @@ impl Replica {
     /// still equals the image the step produced, so an undo never silently drops someone else's
     /// edit.
     pub fn undo(&mut self) -> Result<ChangeSet, EditError> {
+        let actor = self.actor.clone();
+        self.undo_as(&actor)
+    }
+
+    /// Undoes `actor`'s last step. Only that user's stack moves; another user's recorded step is
+    /// untouched, which is what per-user history means in a session that shares one document.
+    pub fn undo_as(&mut self, actor: &str) -> Result<ChangeSet, EditError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer);
         }
-        let Some(mut step) = self.undo.pop() else {
+        let Some(mut step) = self.history.user(actor).undo.pop() else {
             return Err(EditError::NothingToUndo);
         };
         let ops = match self.inverse(&step, true) {
             Ok(ops) => ops,
             Err(error) => {
-                self.undo.push(step);
+                self.history.user(actor).undo.push(step);
                 return Err(error);
             }
         };
@@ -930,11 +1063,11 @@ impl Replica {
                         state.peer_touched = false;
                     }
                 }
-                self.redo.push(step);
-                Ok(ChangeSet { version, actor: self.actor.clone(), origin: Origin::Undo, ops })
+                self.history.user(actor).redo.push(step);
+                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Undo, ops })
             }
             Err(error) => {
-                self.undo.push(step);
+                self.history.user(actor).undo.push(step);
                 Err(EditError::Apply(error))
             }
         }
@@ -942,16 +1075,22 @@ impl Replica {
 
     /// Puts the last undone step back as a new ordered change set, under the same rules.
     pub fn redo(&mut self) -> Result<ChangeSet, EditError> {
+        let actor = self.actor.clone();
+        self.redo_as(&actor)
+    }
+
+    /// Redoes `actor`'s last undone step, leaving every other user's history alone.
+    pub fn redo_as(&mut self, actor: &str) -> Result<ChangeSet, EditError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer);
         }
-        let Some(mut step) = self.redo.pop() else {
+        let Some(mut step) = self.history.user(actor).redo.pop() else {
             return Err(EditError::NothingToRedo);
         };
         let ops = match self.inverse(&step, false) {
             Ok(ops) => ops,
             Err(error) => {
-                self.redo.push(step);
+                self.history.user(actor).redo.push(step);
                 return Err(error);
             }
         };
@@ -963,11 +1102,11 @@ impl Replica {
                         state.peer_touched = false;
                     }
                 }
-                self.undo.push(step);
-                Ok(ChangeSet { version, actor: self.actor.clone(), origin: Origin::Redo, ops })
+                self.history.user(actor).undo.push(step);
+                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Redo, ops })
             }
             Err(error) => {
-                self.redo.push(step);
+                self.history.user(actor).redo.push(step);
                 Err(EditError::Apply(error))
             }
         }

@@ -60,6 +60,11 @@ craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "842
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "842aedc3b7fdd1500d095ba4fd62a7b60e8b04da", version = "0.1.0" }
 craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "842aedc3b7fdd1500d095ba4fd62a7b60e8b04da", version = "0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24", version = "0.1.0" }
+# RFC-0020 live-session contracts. The revision is not merged into storytold/craft-libs yet
+# (storytold/craft-libs#8139, head `bd573ed6`), so this is the ADR-0016 §3 fork pin and the
+# documented house-rule-10 exception: `copoka/craft-libs` `feat/live-session-contracts`. Re-pin to
+# the merge commit in its own change once #8139 lands; see `docs/collab/adapters.md`.
+craft-live = { git = "https://github.com/copoka/craft-libs", rev = "bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da", version = "0.1.0" }
 
 # foundation
 thiserror = "2"
