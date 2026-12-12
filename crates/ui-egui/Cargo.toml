@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "GridCraft egui frontend (Excel-style UI); swappable — nothing below depends on it"
 
+[features]
+default = []
+# The live-room participant panel and the view-only gate. Off by default: a build without it has
+# no room, no panel and no command gate, so the single-user app is byte-for-byte the same.
+collab = []
+
 [lints]
 workspace = true
 

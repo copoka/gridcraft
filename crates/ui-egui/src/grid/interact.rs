@@ -716,7 +716,7 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
         // Undo back to where the drag began, but never past it into an earlier edit.
         let steps = resize_steps(app);
         if steps > 0 {
-            let _ = app.session.run("edit.undo", json!({"steps": steps}));
+            let _ = app.run("edit.undo", json!({"steps": steps}));
         }
         // Undo pushes the cancelled preview onto the redo stack; put back what the drag began with.
         if let Some(d) = app.session.active_mut() {
@@ -783,14 +783,14 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
                 app.toast = Some((column_width_tip(app.ui.language, w), crate::now_ms()));
                 // Preview on the dragged column only; the release applies it to the selection. A
                 // rejected size leaves the last shown preview (and `to`) as it was.
-                let ok = app.session.run("home.columnWidth", json!({"cols": RangeRef::cols(col, col).a1(), "width": w.round()})).is_ok();
+                let ok = app.run("home.columnWidth", json!({"cols": RangeRef::cols(col, col).a1(), "width": w.round()})).is_ok();
                 coalesce_resize_undo(app);
                 app.grid.drag = Drag::ResizeCol { col, start, orig, to: if ok { Some(w) } else { to } };
             }
             Drag::ResizeRow { row, start, orig, to } => {
                 let h = nan_safe_size(orig + (p.y - start) / geo.z);
                 app.toast = Some((row_height_tip(app.ui.language, h), crate::now_ms()));
-                let ok = app.session.run("home.rowHeight", json!({"rows": format!("{}:{}", row + 1, row + 1), "height": h.round()})).is_ok();
+                let ok = app.run("home.rowHeight", json!({"rows": format!("{}:{}", row + 1, row + 1), "height": h.round()})).is_ok();
                 coalesce_resize_undo(app);
                 app.grid.drag = Drag::ResizeRow { row, start, orig, to: if ok { Some(h) } else { to } };
             }

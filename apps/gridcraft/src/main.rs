@@ -23,6 +23,8 @@ mod build_flavor;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod graphics;
 mod launch_profile;
+#[cfg(feature = "collab")]
+mod live;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -34,6 +36,8 @@ mod profile_root;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(feature = "collab")]
+use std::sync::Arc;
 
 use gridcraft_engine::Session;
 use gridcraft_ui_egui::doc_windows::DocWindows;
@@ -53,6 +57,124 @@ struct App {
     nightly: nightly_session::Shared,
     /// Whether this window already told the user the previous session did not finish.
     nightly_notice_shown: bool,
+    /// The live room (`collab` feature), opened from the environment on the first tick.
+    #[cfg(feature = "collab")]
+    live: Option<live::LiveRoom>,
+    /// The next wall-clock time (`egui` input time) at which the room ticks.
+    #[cfg(feature = "collab")]
+    live_next_tick: f64,
+    /// The engine document the room was opened for; a different open workbook is another
+    /// document and must not be published into the room.
+    #[cfg(feature = "collab")]
+    live_doc: u64,
+    /// A room was closed because the active workbook changed: do not reopen it this run.
+    #[cfg(feature = "collab")]
+    live_closed: bool,
+}
+
+#[cfg(feature = "collab")]
+impl App {
+    /// The room's own tick: pump the relay, feed the engine's changes, refresh the panel.
+    ///
+    /// A room opens only when `GRIDCRAFT_LIVE_ROOM` names a document; without it the app has no
+    /// room and no panel, and every frame here is a single comparison.
+    fn tick_live(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|input| input.time);
+        if now < self.live_next_tick {
+            return;
+        }
+        self.live_next_tick = now + 0.25;
+        if self.live_closed {
+            return;
+        }
+        if self.live.is_none() {
+            let Some((document, actor, role)) = live::config_from_env() else { return };
+            let Some((uid, workbook)) = self.app.session.active().map(|doc| (doc.uid, doc.wb.clone())) else { return };
+            // The relay is the contract's in-process hub: the transport is a later increment.
+            let hub = Arc::new(craft_live::MockHub::new());
+            match live::LiveRoom::connect(hub, document, &actor, role, &workbook) {
+                Ok(room) => {
+                    self.live = Some(room);
+                    self.live_doc = uid;
+                }
+                Err(error) => {
+                    log::warn!("collab: the live room did not open: {error}");
+                    return;
+                }
+            }
+        }
+        let Some(room) = self.live.as_mut() else { return };
+        if room.link() != live::Link::Live
+            && let Err(error) = room.reconnect()
+        {
+            log::debug!("collab: reconnect failed: {error}");
+        }
+        let Some(doc) = self.app.session.active() else { return };
+        if doc.uid != self.live_doc {
+            // Another workbook was opened: it is a different document, so the room is closed
+            // rather than publishing the new file into it.
+            log::warn!("collab: the active workbook changed; the live room is closed");
+            self.live = None;
+            self.live_closed = true;
+            self.app.collab = None;
+            return;
+        }
+        let workbook = doc.wb.clone();
+        let selection = doc.selection.current();
+        let sheet = doc.wb.active().map(|sheet| sheet.name.clone());
+        match room.tick(&workbook) {
+            Ok(tick) => {
+                if let Some(applied) = tick.applied
+                    && let Some(doc) = self.app.session.active_mut()
+                {
+                    doc.wb = Arc::new(applied);
+                    doc.calc.rebuild(&doc.wb);
+                    doc.revision = doc.revision.wrapping_add(1);
+                    // The room's images are the only history that describes the shared document.
+                    doc.undo.clear();
+                    doc.redo.clear();
+                }
+                if let Some(sheet) = sheet
+                    && let Err(error) = room.announce_sheet(&sheet)
+                {
+                    log::debug!("collab: presence not published: {error}");
+                }
+                let _ = room.announce(gridcraft_collab_adapter::PresenceValue::Selection(selection));
+            }
+            Err(error) => {
+                log::debug!("collab: {error}");
+                if matches!(error, live::LiveError::Relay(_) | live::LiveError::Gap { .. }) {
+                    room.set_link(live::Link::Down);
+                }
+            }
+        }
+        let Some(room) = self.live.as_ref() else { return };
+        let access = ui_access(room.role());
+        let open = self.app.collab.as_ref().is_none_or(|view| view.open);
+        let participants = room
+            .participants()
+            .into_iter()
+            .map(|person| gridcraft_ui_egui::collab::Participant { name: person.name, access: ui_access(person.role), at: person.at })
+            .collect();
+        self.app.collab = Some(gridcraft_ui_egui::collab::View {
+            document: room.document().as_str().to_owned(),
+            me: room.actor().to_owned(),
+            access,
+            connected: room.link() == live::Link::Live,
+            version: room.version(),
+            participants,
+            open,
+        });
+    }
+}
+
+#[cfg(feature = "collab")]
+fn ui_access(role: craft_live::Role) -> gridcraft_ui_egui::collab::Access {
+    match role {
+        craft_live::Role::Edit => gridcraft_ui_egui::collab::Access::Edit,
+        craft_live::Role::Comment => gridcraft_ui_egui::collab::Access::Comment,
+        craft_live::Role::View => gridcraft_ui_egui::collab::Access::View,
+    }
 }
 
 impl eframe::App for App {
@@ -74,6 +196,8 @@ impl eframe::App for App {
             windows.logic(app, ctx);
             app.close_path(ctx);
         });
+        #[cfg(feature = "collab")]
+        self.tick_live(ctx);
     }
     /// Forwards raw input to the shared app, then opens every non-empty dropped file path as a workbook.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -705,6 +829,14 @@ fn main() -> eframe::Result<()> {
                     apple_events: apple_events.connect(&cc.egui_ctx),
                     nightly: session_watch.clone(),
                     nightly_notice_shown,
+                    #[cfg(feature = "collab")]
+                    live: None,
+                    #[cfg(feature = "collab")]
+                    live_next_tick: 0.0,
+                    #[cfg(feature = "collab")]
+                    live_doc: 0,
+                    #[cfg(feature = "collab")]
+                    live_closed: false,
                 }))
             }),
         )

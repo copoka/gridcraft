@@ -1,0 +1,160 @@
+//! Live-room surface for the `collab` feature: the participant panel and the view-only gate.
+//!
+//! The session itself belongs to the app shell (`apps/gridcraft`), because the room feeds and
+//! pumps a `craft_live::Session` on the app's own tick. This module is the thin UI half: it draws
+//! what the shell reports and refuses a document-changing command while the room says this client
+//! may watch but not write. Without the feature the app has no room, no panel and no gate, so the
+//! single-user behaviour is unchanged.
+
+use super::{SheetApp, i18n};
+
+/// What this client may do in the room, as the relay granted it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Edit,
+    Comment,
+    View,
+}
+
+impl Access {
+    fn label(self) -> &'static str {
+        match self {
+            Access::Edit => "Edit",
+            Access::Comment => "Comment",
+            Access::View => "View",
+        }
+    }
+}
+
+/// Somebody in the room: the relay's display name, role and (when known) the place they are at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Participant {
+    pub name: String,
+    pub access: Access,
+    pub at: Option<String>,
+}
+
+/// The room as the app shell reports it, refreshed each tick. It carries no session: the panel
+/// only draws, and the gate only reads `access`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub document: String,
+    pub me: String,
+    pub access: Access,
+    pub connected: bool,
+    /// The ordered version the room is holding (`0` before the first change).
+    pub version: u64,
+    pub participants: Vec<Participant>,
+    /// The user may close the panel with its ✕; the shell keeps the flag.
+    pub open: bool,
+}
+
+impl View {
+    /// Whether this client may change the document.
+    pub fn can_edit(&self) -> bool {
+        self.access == Access::Edit
+    }
+}
+
+/// Draw the participant panel for this window's viewport.
+pub fn panel(view: &mut View, ctx: &egui::Context) {
+    if !view.open {
+        return;
+    }
+    let language = i18n::current(ctx);
+    let connected = view.connected;
+    let document = view.document.clone();
+    let version = view.version;
+    let participants = view.participants.clone();
+    let me = view.me.clone();
+    let access = view.access;
+    let mut open = true;
+    egui::Window::new(language.tr("Participants"))
+        .id(egui::Id::unique("gridcraft-collab-participants"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 96.0))
+        .resizable(false)
+        .collapsible(true)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if !connected {
+                ui.label(language.tr("Not connected to the live room."));
+                return;
+            }
+            ui.label(format!("{}: {document}", language.tr("Document")));
+            ui.weak(format!("{} {version}", language.tr("version")));
+            ui.separator();
+            if participants.is_empty() {
+                ui.label(language.tr("Only you are here."));
+            }
+            for participant in &participants {
+                ui.horizontal(|ui| {
+                    ui.label(&participant.name);
+                    if participant.name == me {
+                        ui.weak(format!("({})", language.tr("you")));
+                    }
+                    ui.weak(participant.access.label());
+                    if let Some(at) = participant.at.as_deref().filter(|at| !at.is_empty()) {
+                        ui.weak(at);
+                    }
+                });
+            }
+            if access != Access::Edit {
+                ui.separator();
+                ui.label(language.tr("You can view this live document but not edit it."));
+            }
+        });
+    view.open = open;
+}
+
+/// The refusal a view-only client gets for a command that would change the document, if any.
+///
+/// The gate reads the engine's own registry: a command marked `undoable` is one that changes the
+/// document (cells, structure, formatting), and `edit.undo`/`edit.redo` change it through the
+/// history. View commands, saves, window switches and UI-only commands pass, so a viewer can
+/// still navigate, copy, print and save their own copy.
+pub fn refuse_viewer_edit(app: &SheetApp, id: &str) -> Option<String> {
+    let view = app.collab.as_ref()?;
+    if view.can_edit() {
+        return None;
+    }
+    let changes_document = gridcraft_engine::cmd::find_command(id).is_some_and(|spec| spec.undoable) || matches!(id, "edit.undo" | "edit.redo");
+    changes_document.then(|| "You can view this live document but not edit it.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(access: Option<Access>) -> SheetApp {
+        let mut app = SheetApp::new(gridcraft_engine::Session::new(), crate::Services::default());
+        app.collab = access.map(|access| View {
+            document: "room".into(),
+            me: "ann".into(),
+            access,
+            connected: true,
+            version: 0,
+            participants: Vec::new(),
+            open: true,
+        });
+        app
+    }
+
+    #[test]
+    fn a_viewer_may_read_but_not_change_the_document() {
+        let app = app(Some(Access::View));
+        assert!(refuse_viewer_edit(&app, "cell.set").is_some());
+        assert!(refuse_viewer_edit(&app, "home.insertRows").is_some());
+        assert!(refuse_viewer_edit(&app, "edit.undo").is_some(), "undo would change the document");
+        assert!(refuse_viewer_edit(&app, "view.zoom").is_none(), "views still change");
+        assert!(refuse_viewer_edit(&app, "file.save").is_none(), "a viewer may save a copy");
+        assert!(refuse_viewer_edit(&app, "ui.copyPath").is_none());
+    }
+
+    #[test]
+    fn an_editor_and_a_single_user_are_ungated() {
+        let editor = app(Some(Access::Edit));
+        assert!(refuse_viewer_edit(&editor, "cell.set").is_none());
+        let single_user = app(None);
+        assert!(refuse_viewer_edit(&single_user, "cell.set").is_none());
+    }
+}

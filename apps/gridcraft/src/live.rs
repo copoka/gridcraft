@@ -1,0 +1,600 @@
+//! The app-side live room (`collab` feature): feed local edits into a `craft_live::Session`,
+//! pump the relay's tail back, and report presence for the participant panel.
+//!
+//! The room is a sidecar on the app's own tick, not part of the engine's command path:
+//!
+//! - **feed** diffs the engine workbook against the replica the room holds and submits the
+//!   difference as one ordered change set (cells, sheet add/rename/delete/move). A tick with no
+//!   difference publishes nothing, and a tick while the link is not `Live` is refused before
+//!   anything reaches the relay.
+//! - **pump** asks the relay for the tail after the replica's version and applies it. The shell
+//!   then adopts the replica's workbook, so every peer converges on the ordered sets.
+//! - **presence** is latest-wins per peer and kind, published only when the value changes; the
+//!   panel reads the relay's snapshot.
+//!
+//! The relay is `craft_live::MockHub`: the in-process implementation the contract ships for early
+//! adapters. The transport (WebSocket, JWT) is a later increment and the envelope is the adapter's
+//! `ChangeSet`; nothing here invents a protocol.
+//!
+//! Limits of this increment, on purpose: cell values, formulas and sheet structure travel; cell
+//! formatting, pictures, merges and Python cells do not (a text value that the formula bar would
+//! parse as a number is skipped rather than retyped), and a remote set clears the local undo
+//! history because the replica's images are the only structural history the room holds.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use craft_live::{DocumentId, Join, JoinRequest, Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionId};
+use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
+use gridcraft_engine::core::parse::parse_input;
+use gridcraft_engine::core::{CellRef, Value};
+use gridcraft_engine::model::{Cell, Workbook};
+
+/// Where the room's link stands. Only `Live` publishes; a `Connecting` or `Down` tick is refused,
+/// and the shell reconnects the session before the next feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    Connecting,
+    Live,
+    Down,
+}
+
+/// Why a room step could not run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveError {
+    /// The link is not up: nothing is published in this state.
+    NotLive(Link),
+    /// This client may watch but not write.
+    Viewer,
+    /// The relay sequenced past the replica; replay the tail or reload a snapshot.
+    Gap { current: u64, got: u64 },
+    /// The relay refused a join, a submit or a presence frame.
+    Relay(String),
+}
+
+impl fmt::Display for LiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LiveError::NotLive(link) => write!(f, "the live link is {link:?}; publish is refused"),
+            LiveError::Viewer => f.write_str("this client can view the live document but not edit it"),
+            LiveError::Gap { current, got } => {
+                write!(f, "the relay sequenced at {got} while the room is at {current}; replay the tail")
+            }
+            LiveError::Relay(message) => f.write_str(message),
+        }
+    }
+}
+
+/// One participant, as the relay reports them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Participant {
+    pub name: String,
+    pub role: Role,
+    pub at: Option<String>,
+}
+
+/// What one tick did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Tick {
+    /// The room's document changed and the shell should adopt this workbook.
+    pub applied: Option<Workbook>,
+    /// The tick published a local change set.
+    pub published: bool,
+}
+
+/// The live room: one replica in step with a `craft_live::Session`.
+pub(crate) struct LiveRoom {
+    hub: Arc<craft_live::MockHub>,
+    document: DocumentId,
+    session: SessionId,
+    actor: String,
+    role: Role,
+    replica: Replica,
+    link: Link,
+    /// A room document the shell should adopt before feeding (a join that read history).
+    pending: Option<Workbook>,
+    /// The last presence value published per kind, so a repeated value is not sent again and two
+    /// kinds announced in one tick do not displace each other.
+    announced: BTreeMap<PresenceKind, PresenceValue>,
+}
+
+impl LiveRoom {
+    /// Join a room. An editor starts the room from `workbook` when the room is fresh and adopts
+    /// the room's document when it already has history; a viewer always adopts the room's
+    /// document (a fresh room has none until an editor publishes).
+    pub fn connect(hub: Arc<craft_live::MockHub>, document: DocumentId, actor: &str, role: Role, workbook: &Workbook) -> Result<LiveRoom, LiveError> {
+        let request = JoinRequest { display: actor.to_owned(), role, resume: Join::New };
+        let joined = SessionContract::join(&*hub, &document, &request).map_err(relay_error)?;
+        let mut replica = Replica::blank(actor, role);
+        let pending;
+        if role.can_write() {
+            if joined.tail.is_empty() {
+                let next = replica.next_sheet_key().0;
+                let ops = diff(replica.workbook(), replica.sheet_keys(), next, workbook);
+                if !ops.is_empty() {
+                    replica.submit(&*hub, &document, &joined.session, actor, ops).map_err(submit_error)?;
+                }
+                pending = None;
+            } else {
+                replica.apply_entries(&joined.tail).map_err(entries_error)?;
+                pending = Some(replica.workbook().clone());
+            }
+        } else {
+            if !joined.tail.is_empty() {
+                replica.apply_entries(&joined.tail).map_err(entries_error)?;
+            }
+            // A viewer shows the room's copy; it never feeds its own file back.
+            pending = Some(replica.workbook().clone());
+        }
+        Ok(LiveRoom {
+            hub,
+            document,
+            session: joined.session,
+            actor: actor.to_owned(),
+            role,
+            replica,
+            link: Link::Live,
+            pending,
+            announced: BTreeMap::new(),
+        })
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    pub fn set_link(&mut self, link: Link) {
+        self.link = link;
+    }
+
+    /// Rejoin the relay's session after a broken link. The ordered tail still comes from
+    /// [`LiveRoom::tick`]'s pump, so a reconnect never replays the document itself.
+    pub fn reconnect(&mut self) -> Result<(), LiveError> {
+        if self.link == Link::Live {
+            return Ok(());
+        }
+        self.link = Link::Connecting;
+        let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::Session(self.session.clone()) };
+        match SessionContract::join(&*self.hub, &self.document, &request) {
+            Ok(joined) => {
+                self.session = joined.session;
+                self.link = Link::Live;
+                Ok(())
+            }
+            Err(error) => {
+                self.link = Link::Down;
+                Err(relay_error(error))
+            }
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn version(&self) -> u64 {
+        self.replica.version()
+    }
+
+    pub fn document(&self) -> &DocumentId {
+        &self.document
+    }
+
+    /// Publish the active sheet for this session's presence, when the replica knows its key.
+    pub fn announce_sheet(&mut self, name: &str) -> Result<(), LiveError> {
+        match self.replica.sheet_key(name) {
+            Some(key) => self.announce(PresenceValue::Sheet(key)),
+            None => Ok(()),
+        }
+    }
+
+    /// One room step: pump the relay's tail, then feed the engine's changes.
+    ///
+    /// Nothing is published unless the link is `Live` and the engine differs from the replica; a
+    /// tick that applied a remote tail returns the new workbook and does not feed in the same
+    /// step, so a peer's write is never reverted by a stale local copy.
+    pub fn tick(&mut self, engine: &Workbook) -> Result<Tick, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if let Some(applied) = self.pending.take() {
+            return Ok(Tick { applied: Some(applied), published: false });
+        }
+        // Pump: a poll session joins after the held version and is dropped again; the ordered
+        // tail is all this contract exposes without a subscription.
+        let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::After(Sequence(self.replica.version())) };
+        let poll = SessionContract::join(&*self.hub, &self.document, &request).map_err(relay_error)?;
+        let tail = poll.tail.clone();
+        if let Err(error) = SessionContract::leave(&*self.hub, &self.document, &poll.session) {
+            // The tail is still the relay's answer; a failed leave only leaves an idle session.
+            let _ = error;
+        }
+        if !tail.is_empty() {
+            let applied = self.replica.apply_entries(&tail).map_err(entries_error)?;
+            if applied.iter().any(|step| !step.duplicate) {
+                return Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false });
+            }
+        }
+        // Feed: only a real difference is published.
+        let next = self.replica.next_sheet_key().0;
+        let ops = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
+        if ops.is_empty() {
+            return Ok(Tick::default());
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        let actor = self.actor.clone();
+        self.replica.submit(&*self.hub, &self.document, &self.session, &actor, ops).map_err(submit_error)?;
+        Ok(Tick { applied: None, published: true })
+    }
+
+    /// Publish this session's presence for one kind; a repeated value is not sent again.
+    pub fn announce(&mut self, value: PresenceValue) -> Result<(), LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if self.announced.get(&value.kind()) == Some(&value) {
+            return Ok(());
+        }
+        let (kind, payload) = value.to_payload().map_err(|error| LiveError::Relay(error.to_string()))?;
+        PresenceContract::publish(&*self.hub, &self.document, &self.session, &kind, payload).map_err(relay_error)?;
+        self.announced.insert(value.kind(), value);
+        Ok(())
+    }
+
+    /// Everyone the relay reports, one row per peer, with the place from their newest presence.
+    pub fn participants(&self) -> Vec<Participant> {
+        let Ok(snapshot) = PresenceContract::snapshot(&*self.hub, &self.document) else {
+            return Vec::new();
+        };
+        // One row per peer, with the most telling place (cursor over selection over sheet).
+        let mut rows: BTreeMap<String, (Participant, u8)> = BTreeMap::new();
+        for presence in snapshot {
+            let (at, rank) = match PresenceValue::from_payload(&presence.kind, &presence.payload) {
+                Some(value) => {
+                    let rank = presence_rank(value.kind());
+                    (Some(describe(value, &self.replica)), rank)
+                }
+                None => (None, 0),
+            };
+            let row = rows
+                .entry(presence.peer.display.clone())
+                .or_insert_with(|| (Participant { name: presence.peer.display.clone(), role: presence.peer.role, at: None }, 0));
+            if at.is_some() && rank >= row.1 {
+                row.0.at = at;
+                row.1 = rank;
+            }
+        }
+        if !rows.contains_key(&self.actor) {
+            let (at, rank) = self
+                .announced
+                .values()
+                .map(|value| (Some(describe(value.clone(), &self.replica)), presence_rank(value.kind())))
+                .max_by_key(|(_, rank)| *rank)
+                .unwrap_or((None, 0));
+            rows.insert(self.actor.clone(), (Participant { name: self.actor.clone(), role: self.role, at }, rank));
+        }
+        let mut out: Vec<Participant> = rows.into_values().map(|(participant, _)| participant).collect();
+        out.sort_by(|left, right| left.name.cmp(&right.name));
+        out
+    }
+}
+
+/// The room the environment asks for: a document id, this client's name and the role it joins
+/// with. `None` leaves the app single-user, with no room and no panel.
+pub(crate) fn config_from_env() -> Option<(DocumentId, String, Role)> {
+    let document = std::env::var("GRIDCRAFT_LIVE_ROOM").ok()?;
+    let document = document.trim();
+    if document.is_empty() {
+        return None;
+    }
+    let actor = std::env::var("GRIDCRAFT_LIVE_ACTOR").ok().filter(|actor| !actor.trim().is_empty()).unwrap_or_else(|| "Me".to_owned());
+    let role = match std::env::var("GRIDCRAFT_LIVE_ROLE").as_deref() {
+        Ok("view") | Ok("View") => Role::View,
+        Ok("comment") | Ok("Comment") => Role::Comment,
+        _ => Role::Edit,
+    };
+    Some((DocumentId::new(document.to_owned()), actor, role))
+}
+
+/// Which presence kind names a place best when a peer holds several.
+fn presence_rank(kind: PresenceKind) -> u8 {
+    match kind {
+        PresenceKind::Cursor => 3,
+        PresenceKind::Selection => 2,
+        PresenceKind::ActiveSheet => 1,
+        PresenceKind::Viewport => 0,
+    }
+}
+
+fn describe(value: PresenceValue, replica: &Replica) -> String {
+    match value {
+        PresenceValue::Sheet(key) => replica.sheet_name(key).map(str::to_owned).unwrap_or_else(|| format!("sheet {}", key.0)),
+        PresenceValue::Cursor(at) => at.a1(),
+        PresenceValue::Selection(range) => range.a1(),
+        PresenceValue::Viewport { top, .. } => top.a1(),
+    }
+}
+
+fn relay_error(error: impl fmt::Display) -> LiveError {
+    LiveError::Relay(error.to_string())
+}
+
+fn submit_error(error: SubmitError) -> LiveError {
+    match error {
+        SubmitError::Gap { current, got } => LiveError::Gap { current, got },
+        SubmitError::Edit(EditError::Viewer) => LiveError::Viewer,
+        other => relay_error(other),
+    }
+}
+
+fn entries_error(error: gridcraft_collab_adapter::EntryError) -> LiveError {
+    relay_error(error)
+}
+
+/// The ordered change set that turns `from` into `to` under the replica's sheet keys.
+///
+/// Sheet operations come first (the cell operations address the keys after a rename, add, delete
+/// or move), then one cell write per cell whose input text differs. A cell the wire cannot carry
+/// faithfully is skipped rather than retyped: Python cells, error/array caches, and a text value
+/// that the formula bar would parse as a number.
+fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workbook) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut mapping: Vec<(String, SheetKey)> = from.sheets.iter().zip(from_keys).map(|(sheet, key)| (sheet.name.clone(), *key)).collect();
+    let now_names: Vec<&str> = to.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+
+    // A rename keeps the sheet's key, so its cells and history stay attached; only a workbook
+    // with the same sheet count can tell a rename from an add plus a delete.
+    if from.sheets.len() == to.sheets.len() {
+        for index in 0..to.sheets.len() {
+            let now_name = &to.sheets[index].name;
+            let Some((name, key)) = mapping.get(index).map(|(name, key)| (name.clone(), *key)) else {
+                continue;
+            };
+            // A name that still exists elsewhere in either workbook is a move, not a rename; a
+            // real rename has left the old name and taken a name nothing else holds.
+            if name == *now_name || now_names.contains(&name.as_str()) || mapping.iter().any(|(known, _)| known == now_name) {
+                continue;
+            }
+            ops.push(Op::RenameSheet { sheet: key, name: now_name.clone() });
+            if let Some((name, _)) = mapping.get_mut(index) {
+                *name = now_name.clone();
+            }
+        }
+    }
+
+    // Deleted sheets leave their keys behind; added ones get the next free key.
+    let mut kept: Vec<(String, SheetKey)> = Vec::with_capacity(mapping.len());
+    for (name, key) in mapping {
+        if now_names.contains(&name.as_str()) {
+            kept.push((name, key));
+        } else {
+            ops.push(Op::DeleteSheet { sheet: key });
+        }
+    }
+    let mut mapping = kept;
+    for name in &now_names {
+        if !mapping.iter().any(|(known, _)| known == name) {
+            let key = SheetKey(next_key);
+            next_key = next_key.saturating_add(1);
+            ops.push(Op::AddSheet { key, name: (*name).to_owned() });
+            mapping.push(((*name).to_owned(), key));
+        }
+    }
+    // Sheet order follows the target, one move at a time.
+    for (index, name) in now_names.iter().enumerate() {
+        if mapping.get(index).is_some_and(|(known, _)| known == name) {
+            continue;
+        }
+        if let Some(position) = mapping.iter().position(|(known, _)| known == name) {
+            let entry = mapping.remove(position);
+            ops.push(Op::MoveSheet { sheet: entry.1, to: index as u32 });
+            mapping.insert(index, entry);
+        }
+    }
+
+    // Cells, matched by sheet name: a renamed sheet still compares against its own content.
+    let system = to.date_system;
+    for sheet in &to.sheets {
+        let Some(key) = mapping.iter().find(|(name, _)| name == &sheet.name).map(|(_, key)| *key) else {
+            continue;
+        };
+        let base = from.sheets.iter().find(|known| known.name == sheet.name);
+        let mut at: BTreeSet<CellRef> = sheet.cells.iter().map(|(at, _)| at).collect();
+        if let Some(base) = base {
+            at.extend(base.cells.iter().map(|(at, _)| at));
+        }
+        for cell_at in at {
+            let before = base.and_then(|base| base.cells.get(cell_at));
+            let after = sheet.cells.get(cell_at);
+            if same_content(before, after) {
+                continue;
+            }
+            match after {
+                Some(cell) => {
+                    if let Some(input) = wire_input(cell, system) {
+                        ops.push(Op::Cell { sheet: key, at: cell_at, input });
+                    }
+                }
+                None => ops.push(Op::Cell { sheet: key, at: cell_at, input: CellInput::Blank }),
+            }
+        }
+    }
+    ops
+}
+
+/// Whether two cells carry the same wire content. Python cells are not compared: they do not
+/// travel in this increment.
+fn same_content(before: Option<&Cell>, after: Option<&Cell>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) if before.py.is_some() || after.py.is_some() => true,
+        (Some(before), Some(after)) => before.input_text() == after.input_text(),
+        (None, None) => true,
+        (Some(before), None) => before.py.is_none() && before.input_text().is_empty(),
+        (None, Some(after)) => after.py.is_some() || after.input_text().is_empty(),
+    }
+}
+
+/// The wire input for a cell, or `None` when the formula bar would not read it back as the same
+/// value (a typed number is exact; text that parses as a number is skipped).
+fn wire_input(cell: &Cell, system: gridcraft_engine::core::DateSystem) -> Option<CellInput> {
+    if cell.py.is_some() {
+        return None;
+    }
+    if cell.formula.is_some() {
+        return Some(CellInput::Auto(cell.input_text()));
+    }
+    match &cell.value {
+        // Shortest round-tripping form, so the peer's parse lands on the same `f64`.
+        Value::Number(number) => Some(CellInput::Auto(format!("{number}"))),
+        Value::Bool(flag) => Some(CellInput::Auto(if *flag { "TRUE" } else { "FALSE" }.to_owned())),
+        Value::Text(text) => {
+            let parsed = parse_input(text, system);
+            (parsed.value.as_text() == Some(text.as_ref())).then(|| CellInput::Auto(cell.input_text()))
+        }
+        Value::Empty => Some(CellInput::Blank),
+        Value::Error(_) | Value::Array(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gridcraft_engine::model::Sheet;
+
+    fn cell(_at: &str, input: &str) -> Cell {
+        Cell::value(gridcraft_engine::core::parse::parse_input(input, gridcraft_engine::core::DateSystem::D1900).value)
+    }
+
+    fn workbook(rows: &[(&str, &str)]) -> Workbook {
+        let mut workbook = Workbook::new();
+        let sheet = Arc::make_mut(&mut workbook.sheets[0]);
+        for (at, input) in rows {
+            sheet.set_cell(CellRef::parse(at).expect("cell address"), cell(at, input));
+        }
+        workbook
+    }
+
+    fn value(workbook: &Workbook, at: &str) -> Option<Value> {
+        let at = CellRef::parse(at).expect("cell address");
+        workbook.sheets.first().and_then(|sheet| sheet.cells.get(at)).map(|cell| cell.value.clone())
+    }
+
+    fn room(hub: &Arc<craft_live::MockHub>, actor: &str, role: Role, wb: &Workbook) -> LiveRoom {
+        LiveRoom::connect(hub.clone(), DocumentId::new("room"), actor, role, wb).expect("joined the room")
+    }
+
+    #[test]
+    fn two_clients_converge_over_the_mock_hub() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+
+        // Bob joined a room that already has history: he adopts its document first.
+        let adopted = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)));
+
+        // Ann edits; Bob's next tick pumps the ordered set.
+        let changed = workbook(&[("A1", "1"), ("B1", "=A1*2")]);
+        assert!(ann.tick(&changed).expect("feed").published);
+        let from_ann = bob.tick(&adopted).expect("pump").applied.expect("ann's set");
+        assert_eq!(value(&from_ann, "B1"), Some(Value::Number(2.0)));
+
+        // Bob edits and ann receives it.
+        let mut bob_doc = from_ann;
+        Arc::make_mut(&mut bob_doc.sheets[0]).set_cell(CellRef::parse("C1").expect("cell address"), cell("C1", "hello"));
+        assert!(bob.tick(&bob_doc).expect("feed").published);
+        let from_bob = ann.tick(&changed).expect("pump").applied.expect("bob's set");
+        assert_eq!(value(&from_bob, "C1"), Some(Value::text("hello")));
+        assert_eq!(bob.version(), 3);
+        assert_eq!(ann.version(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_workbook_publishes_nothing() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "7")]));
+        assert_eq!(ann.version(), 1, "the join state is the first ordered set");
+        let quiet = workbook(&[("A1", "7")]);
+        let tick = ann.tick(&quiet).expect("a quiet tick");
+        assert!(!tick.published);
+        assert_eq!(ann.version(), 1);
+        assert!(ann.tick(&quiet).expect("still quiet").applied.is_none());
+    }
+
+    #[test]
+    fn a_viewer_is_refused_and_publishes_nothing() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut viewer = room(&hub, "vic", Role::View, &Workbook::new());
+        let adopted = viewer.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+
+        ann.tick(&workbook(&[("A1", "2")])).expect("ann's edit");
+        let seen = viewer.tick(&adopted).expect("pump").applied.expect("ann's set");
+        assert_eq!(value(&seen, "A1"), Some(Value::Number(2.0)));
+        assert_eq!(viewer.version(), 2);
+
+        let edited = workbook(&[("A1", "3")]);
+        assert_eq!(viewer.tick(&edited), Err(LiveError::Viewer));
+        assert_eq!(viewer.version(), 2, "nothing was applied or published");
+    }
+
+    #[test]
+    fn a_tick_is_refused_while_the_link_is_down() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let edited = workbook(&[("A1", "9")]);
+        ann.set_link(Link::Connecting);
+        assert_eq!(ann.tick(&edited), Err(LiveError::NotLive(Link::Connecting)));
+        ann.set_link(Link::Down);
+        assert_eq!(ann.tick(&edited), Err(LiveError::NotLive(Link::Down)));
+        assert_eq!(ann.version(), 1);
+        ann.reconnect().expect("the session is rejoined");
+        assert_eq!(ann.link(), Link::Live);
+        assert!(ann.tick(&edited).expect("reconnected").published);
+        assert_eq!(ann.version(), 2);
+    }
+
+    #[test]
+    fn presence_is_published_once_and_read_back() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        bob.tick(&Workbook::new()).expect("pump");
+
+        let key = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        ann.announce(PresenceValue::Cursor(CellRef::parse("B2").expect("cell address"))).expect("presence");
+        // The same value again is not a second frame.
+        ann.announce(PresenceValue::Cursor(CellRef::parse("B2").expect("cell address"))).expect("presence");
+        let people = bob.participants();
+        let ann_row = people.iter().find(|person| person.name == "ann").expect("ann is listed");
+        assert_eq!(ann_row.at.as_deref(), Some("B2"));
+        assert_eq!(ann_row.role, Role::Edit);
+        assert_eq!(ann.replica.sheet_name(key), Some("Sheet1"));
+    }
+
+    #[test]
+    fn an_inserted_sheet_and_its_cells_travel() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let joined = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+
+        let mut two = joined.clone();
+        two.sheets.push(Arc::new(Sheet::new("Data")));
+        Arc::make_mut(&mut two.sheets[1]).set_cell(CellRef::parse("A1").expect("cell address"), cell("A1", "5"));
+        assert!(ann.tick(&two).expect("feed").published);
+
+        let seen = bob.tick(&joined).expect("pump").applied.expect("ann's structural set");
+        assert_eq!(seen.sheets.len(), 2);
+        assert_eq!(seen.sheets[1].name, "Data");
+        assert_eq!(seen.sheets[1].cells.get(CellRef::parse("A1").expect("cell address")).map(|cell| cell.value.clone()), Some(Value::Number(5.0)));
+    }
+}

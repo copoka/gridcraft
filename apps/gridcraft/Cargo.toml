@@ -7,12 +7,22 @@ publish = false
 default-run = "gridcraft"
 description = "GridCraft desktop app"
 
+[features]
+default = []
+# The app-side live room: feed/pump over `craft_live::Session`, the participant panel and the
+# viewer gate in `gridcraft-ui-egui`. Off by default — a build without it has no room and keeps
+# the single-user behaviour unchanged. The relay transport is still `MockHub`; the real transport
+# is a later increment.
+collab = ["dep:gridcraft-collab-adapter", "dep:craft-live", "gridcraft-ui-egui/collab"]
+
 [lints]
 workspace = true
 
 [dependencies]
 gridcraft-engine = { workspace = true }
 gridcraft-ui-egui = { workspace = true }
+gridcraft-collab-adapter = { workspace = true, optional = true }
+craft-live = { workspace = true, optional = true }
 gridcraft-sandbox = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "clipboard"] }
 egui = { workspace = true }

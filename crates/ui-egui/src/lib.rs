@@ -25,6 +25,8 @@ pub mod channel;
 mod chartcache;
 pub mod chartview;
 pub mod code_editor;
+#[cfg(feature = "collab")]
+pub mod collab;
 mod combo_menu;
 pub mod control;
 pub mod control_ui;
@@ -256,6 +258,10 @@ pub struct SheetApp {
     pub ui: UiState,
     /// The window chrome to draw (see [`Chrome`]).
     pub chrome: Chrome,
+    /// The live room as the app shell reports it (`collab` feature). `None` in a single-user
+    /// build or while no room is configured: there is no panel and no view-only gate then.
+    #[cfg(feature = "collab")]
+    pub collab: Option<collab::View>,
     /// Scroll position per (window id, sheet uid): each sheet keeps its own when sheets are
     /// inserted, deleted or moved.
     pub views: HashMap<(u64, u64), SheetView>,

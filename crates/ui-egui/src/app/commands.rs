@@ -17,6 +17,12 @@ impl SheetApp {
     }
 
     pub(super) fn run_command(&mut self, id: &str, params: Json) -> Result<Json, String> {
+        // A view-only live client cannot change the document, whoever asked (the user, a script
+        // or the control channel). View, save and window commands still run.
+        #[cfg(feature = "collab")]
+        if let Some(refused) = crate::collab::refuse_viewer_edit(self, id) {
+            return Err(refused);
+        }
         let switches_window = id.starts_with("window.")
             || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
             || (id == "view.switchWindows" && ["window", "doc"].iter().any(|k| params.get(*k).is_some_and(|d| !d.is_null())));

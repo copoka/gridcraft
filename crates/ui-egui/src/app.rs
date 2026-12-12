@@ -32,6 +32,8 @@ impl SheetApp {
             session,
             ui: UiState::default(),
             chrome: Chrome::default(),
+            #[cfg(feature = "collab")]
+            collab: None,
             views: HashMap::new(),
             editor: None,
             text_box_editor: None,
@@ -279,6 +281,12 @@ impl SheetApp {
             widgets::message_box(self, &ctx);
         }
         widgets::toast(self, &ctx);
+        // The live-room panel belongs to this window's own viewport, so it is drawn in this
+        // pass; the shell only supplies the data.
+        #[cfg(feature = "collab")]
+        if let Some(view) = self.collab.as_mut() {
+            super::collab::panel(view, &ctx);
+        }
         // Last, so its resize cursors win over the widgets under the window edges.
         ribbon::window_frame(self, &ctx);
         // The update flow and the framework dialogs run once per frame, in the root window.
