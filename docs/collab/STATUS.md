@@ -895,3 +895,32 @@ Increment 21 closes RFC-0020's last surface, lock-free text, behind `collab` (tr
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the next RFC-0020 slice, and a shell text editor over this surface.
+
+## 68. Increment 22: the relay owns the document version and a gap replays on the session (2026-12-12)
+
+Increment 22 makes the relay the version authority and closes a submit gap through the session
+instead of dropping the link (truth line `collab/integration`, code head `2b9fa22a`).
+
+- **Relay.** `LiveRelay::submit` takes the next ordered position from its own per-document counter
+  (`head + 1`) and authors the set at exactly that version. The adapter's new `Replica::author_at`
+  refuses a version that is not the replica's next position, so a relay and replica that disagree
+  surface as `SessionError::Invalid` instead of silently agreeing on a guess; `author_as` keeps the
+  local next-version call.
+- **Gap on the session.** A client whose replica is behind submits a versionless proposal, and the
+  relay records it at the later position; `Replica::submit` then reports `SubmitError::Gap`.
+  `LiveRoom::tick` replays the missing tail on its admitted session (`replay_after`), returns the
+  applied workbook and keeps the link live; a tail that cannot close the gap is still an error.
+- **Tests.** Adapter conformance 65 (was 64: `a_lagging_submitter_gaps_and_the_relay_tail_closes_it`
+  asks for the relay's next version, lands its set at that position, then the tail closes the gap
+  and a replay is a duplicate); server integration 25 (was 23: one sequence per document across two
+  relays, and a lagging writer gaps at 3 then replays 1..3 on the admitted session); app room 13
+  (was 12: the gap-replay recovery); adapter unit 4 unchanged.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5687 tests, 0 failed, 5 skipped; parity 282/296); feature runs
+  with `collab`: app room 13/13, server 25/25, adapter 4+65. Pushed to `fork:collab/integration`;
+  `#5230` (`c67cb589`) untouched, pin `bd573ed6` and `.github` untouched.
+  A bare nextest run without the font/i18n pins trips the known `ui-egui` glyph test; the pinned
+  gate is the measured green, and the single test passes again with the pins.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the next RFC-0020 slice.
