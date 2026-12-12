@@ -803,3 +803,34 @@ Increment 18 gives the room RFC-0020's invite surface on the relay (truth line `
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the invite transport and host sharing surface, then `Conversations`.
+
+## 65. Increment 19: invites over the transport and the host sharing surface (2026-12-12)
+
+Increment 19 carries RFC-0020's invite calls over the WebSocket and adds the host sharing panel
+(truth line `collab/integration`, code head `f91533f1`).
+
+- **Calls and replies.** `Call::{Mint, Arrive, Open, Revoke, RevokeGrant}` and
+  `Reply::{Minted, Previewed, Opened}` move the pinned `craft_live::Invites` calls over the socket:
+  `Mint` returns the invite and its key, `Arrive` a `Preview`, `Open` the `Grant` with a `replayed`
+  bit for a same-redeemer retry, the revokes `Done`. Pin `bd573ed6` and the shapes are untouched.
+- **Editor-only mint.** The trait carries no session, so `dispatch` names the session in the call
+  and asks `LiveRelay::role_of`; a viewer or commenter gets `read_only`, and `mint` refuses a
+  foreign document.
+- **Guest arrive/open without an account.** A bearer that is not a JWT is tried as an invite key:
+  `relay.arrive` fixes the document and access, and the connection gets guest claims with a stable
+  `sid` hashed from the key; `RemoteSession::connect_guest` dials and previews. A guest may preview
+  and redeem at once; a fresh `Join::New` waits until the redemption is recorded (server-shared set
+  keyed by the guest `sid`, so a reconnect keeps its admission), `Join::Session` resumes on `admits`.
+- **Host share surface.** `LiveRoom::share` mints via `Relay::mint_invite`; the `collab` panel draws
+  "Invite to view/comment/edit", shows and copies `gridcraft://live/<room>?relay=<url>&invite=<key>`.
+  The shell mints on its tick; a viewer sees no controls and the transport refuses the mint anyway.
+  Behind `collab`, off by default.
+- **Tests.** Server integration 18 (12 before): one winner, idempotent replay and `AlreadyRedeemed`;
+  join only after opening; viewer refused; revoked and expired keys still preview but refuse
+  redemption; unknown key fails the handshake. Adapter 62; app room 8 (one new); UI 2.
+- **Gate.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and `umask 022`:
+  all 10 steps passed (5674 tests, 0 failed, 5 skipped; parity 282/296); feature runs with `collab`:
+  app room 8/8, UI lib 443/443, server 18/18.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) `Conversations` on the relay and the app's conversation panel.
