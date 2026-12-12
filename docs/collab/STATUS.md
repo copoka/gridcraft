@@ -749,3 +749,26 @@ snapshot. Truth line `collab/integration`, parent `836da67b`.
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) drift `main`; (c) `#5230` manual
 merge or a workflow-scoped rebase.
+
+## 63. `main` drift re-check to `a13d6261` (2026-12-12)
+
+Drift task `gridcraft-main-drift-20261212e` on truth `collab/integration` `384fb05d`
+(increment 17; no code moved since its gate). No new content commit is needed.
+
+- `origin/main` is `a13d6261`. Its content already sits on the truth line: the
+  `03dafaa5..a13d6261` range changes only `README.md` (`#5352`/`#5353`), and truth
+  carries the same file from content commit `3959cf1d` (§55). `03dafaa5` itself is
+  carried by `0c8f95a0`, `00b7365e` by `21edde0f`, `2acbe102` by `724d8dbf`.
+- A literal merge still reports conflicts in `Cargo.lock`, `Cargo.toml`, the app and
+  crate manifests and the shared model/engine/ui/xlsx files: that is the known cost
+  of the linear content-merge line (merge base `640fbf22`), not absence of main
+  content. Against `origin/main` the branch differs only by the collab work — the
+  `craft-live` fork pin `bd573ed6`, the adapter/server crates and `base64`/`hmac`;
+  `.github` in `640fbf22..HEAD` is empty (0 files, 0 workflows).
+- Gate on `agents`, `cargo xtask ci` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (i18n-report, fmt, clippy, test, doctest, assets,
+  layers, wasm, parity 282/296, keytips).
+- Pushed to `fork:collab/integration`; `#5230` stays untouched at `c67cb589`.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual
+merge or a workflow-scoped rebase; (c) the next RFC-0020 increment.
