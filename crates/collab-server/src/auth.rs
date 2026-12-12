@@ -21,6 +21,14 @@ pub struct Claims {
     pub exp: u64,
 }
 
+impl Claims {
+    /// A guest token is an invite key, not a cabinet account: it may preview and redeem, and it
+    /// must open the invite before it joins a fresh session.
+    pub fn is_guest(&self) -> bool {
+        self.sub.starts_with("guest:")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthError {
     pub code: &'static str,

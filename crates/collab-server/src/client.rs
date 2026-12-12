@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    Body, DocumentId, Entry, Frame, JoinRequest, Joined, Lock, PeerPresence, Presence, PresenceError, Scope, Sequence, Session as Contract,
-    SessionError, SessionId,
+    Access, Body, DocumentId, Entry, Frame, GrantId, Invite, InviteError, InviteId, InviteKey, Invites, JoinRequest, Joined, Lock, OpenOutcome,
+    PeerPresence, Presence, PresenceError, Preview, Scope, Sequence, Session as Contract, SessionError, SessionId,
 };
 use sha1::{Digest, Sha1};
 
@@ -56,6 +56,9 @@ pub struct RemoteSession {
     token: String,
     document: DocumentId,
     link: Mutex<Option<Link>>,
+    /// The session this connection joined, remembered so the session-less `Invites` calls can
+    /// name it. A guest leaves it empty until it joins.
+    session: Mutex<Option<SessionId>>,
 }
 
 struct Link {
@@ -66,10 +69,33 @@ struct Link {
 impl RemoteSession {
     /// Dial the relay and present `token`. A refused token fails here, before any call.
     pub fn connect(url: &str, token: &str, document: DocumentId) -> Result<RemoteSession, ClientError> {
-        let client = RemoteSession { url: url.to_owned(), token: token.to_owned(), document, link: Mutex::new(None) };
+        let client = RemoteSession { url: url.to_owned(), token: token.to_owned(), document, link: Mutex::new(None), session: Mutex::new(None) };
         let link = client.open()?;
         *client.lock() = Some(link);
         Ok(client)
+    }
+
+    /// Dial the relay as a guest: the invite key is the credential, and no cabinet account is
+    /// needed. The first `arrive` previews the link and fixes the document this connection
+    /// serves; the caller may then `open` the key and join with the access it grants.
+    pub fn connect_guest(url: &str, key: &str) -> Result<(RemoteSession, Preview), ClientError> {
+        let mut client = RemoteSession {
+            url: url.to_owned(),
+            token: key.to_owned(),
+            document: DocumentId::new(""),
+            link: Mutex::new(None),
+            session: Mutex::new(None),
+        };
+        let link = client.open()?;
+        *client.lock() = Some(link);
+        let preview = match client.call(Call::Arrive { key: key.to_owned() })? {
+            Reply::Previewed { preview } => {
+                protocol::preview_in(&preview).map_err(|_| ClientError::Protocol("the relay sent no preview".to_owned()))?
+            }
+            _ => return Err(ClientError::Protocol("the relay did not answer an arrival".to_owned())),
+        };
+        client.document = preview.document.clone();
+        Ok((client, preview))
     }
 
     /// Drop the socket and dial again; the next `Join::Session` resumes from the relay's ack.
@@ -176,6 +202,7 @@ impl Contract for RemoteSession {
                 if let Some(snapshot) = assemble(parts)? {
                     joined.tail.insert(0, snapshot);
                 }
+                *self.session_slot() = Some(joined.session.clone());
                 Ok(joined)
             }
             _ => Err(SessionError::Invalid("the relay did not answer a join".to_owned())),
@@ -256,6 +283,64 @@ impl Presence for RemoteSession {
     }
 }
 
+/// The invite contract over the socket. `mint` and the two revokes name the session the
+/// connection joined, so the relay can refuse a viewer; `arrive` and `open` need no session, so a
+/// guest connection (one authenticated by an invite key) can preview and redeem.
+impl Invites for RemoteSession {
+    fn mint(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
+        self.same_invite_document(document)?;
+        let session = self.session_id()?;
+        let call = Call::Mint {
+            document: document.as_str().to_owned(),
+            session: session.as_str().to_owned(),
+            access: protocol::access_out(access).to_owned(),
+            expires_at_ms,
+        };
+        match self.call(call).map_err(invite_transport)? {
+            Reply::Minted { invite, key } => Ok((protocol::invite_in(&invite)?, InviteKey::new(key))),
+            _ => Err(InviteError::Absent),
+        }
+    }
+
+    fn arrive(&self, key: &InviteKey) -> Result<Preview, InviteError> {
+        match self.call(Call::Arrive { key: key.as_str().to_owned() }).map_err(invite_transport)? {
+            Reply::Previewed { preview } => protocol::preview_in(&preview),
+            _ => Err(InviteError::Absent),
+        }
+    }
+
+    fn open(&self, key: &InviteKey, redeemer: &str) -> Result<OpenOutcome, InviteError> {
+        let call = Call::Open { key: key.as_str().to_owned(), redeemer: redeemer.to_owned() };
+        match self.call(call).map_err(invite_transport)? {
+            Reply::Opened { replayed, grant } => {
+                let grant = protocol::grant_in(&grant)?;
+                Ok(if replayed { OpenOutcome::Replayed(grant) } else { OpenOutcome::Granted(grant) })
+            }
+            _ => Err(InviteError::Absent),
+        }
+    }
+
+    fn revoke(&self, invite: &InviteId) -> Result<(), InviteError> {
+        let session = self.session_id()?;
+        let call =
+            Call::Revoke { document: self.document.as_str().to_owned(), session: session.as_str().to_owned(), invite: invite.as_str().to_owned() };
+        match self.call(call).map_err(invite_transport)? {
+            Reply::Done => Ok(()),
+            _ => Err(InviteError::Absent),
+        }
+    }
+
+    fn revoke_grant(&self, grant: &GrantId) -> Result<(), InviteError> {
+        let session = self.session_id()?;
+        let call =
+            Call::RevokeGrant { document: self.document.as_str().to_owned(), session: session.as_str().to_owned(), grant: grant.as_str().to_owned() };
+        match self.call(call).map_err(invite_transport)? {
+            Reply::Done => Ok(()),
+            _ => Err(InviteError::Absent),
+        }
+    }
+}
+
 impl RemoteSession {
     /// The ordered tail after `after`, served on the already-admitted `session`. This is the tail
     /// subscription the app polls each tick: no join is minted or dropped, and a client below the
@@ -282,6 +367,18 @@ impl RemoteSession {
         } else {
             Err(SessionError::Invalid(format!("this connection serves `{}`, not `{document}`", self.document)))
         }
+    }
+
+    fn session_slot(&self) -> std::sync::MutexGuard<'_, Option<SessionId>> {
+        self.session.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn session_id(&self) -> Result<SessionId, InviteError> {
+        self.session_slot().clone().ok_or(InviteError::Absent)
+    }
+
+    fn same_invite_document(&self, document: &DocumentId) -> Result<(), InviteError> {
+        if document == &self.document { Ok(()) } else { Err(InviteError::Absent) }
     }
 
     fn lock_reply(&self, call: Call) -> Result<Lock, SessionError> {
@@ -327,6 +424,21 @@ fn transport(error: ClientError) -> SessionError {
         ClientError::Protocol(message) if message.starts_with("read_only") => SessionError::ReadOnly,
         ClientError::Protocol(message) if message.starts_with("unknown_session") => SessionError::UnknownSession,
         other => SessionError::Invalid(other.to_string()),
+    }
+}
+
+/// Map a transport refusal onto the invite contract. The contract has no "forbidden" variant, so
+/// an authorization refusal (only an editor mints) surfaces as `Absent`: this relay will not do
+/// it for this connection. The named refusals keep their exact meaning.
+fn invite_transport(error: ClientError) -> InviteError {
+    match error {
+        ClientError::Auth => InviteError::Absent,
+        ClientError::Protocol(message) if message.starts_with("unknown_invite_or_grant") => InviteError::UnknownInviteOrGrant,
+        ClientError::Protocol(message) if message.starts_with("already_redeemed") => InviteError::AlreadyRedeemed,
+        ClientError::Protocol(message) if message.starts_with("revoked") => InviteError::Revoked,
+        ClientError::Protocol(message) if message.starts_with("expired") => InviteError::Expired,
+        ClientError::Protocol(message) if message.starts_with("unknown") => InviteError::Unknown,
+        _ => InviteError::Absent,
     }
 }
 

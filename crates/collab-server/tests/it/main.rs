@@ -330,3 +330,102 @@ fn unknown_keys_and_ids_are_refused() {
     assert_eq!(relay.revoke(&InviteId::new("no-such-invite")), Err(InviteError::UnknownInviteOrGrant));
     assert_eq!(relay.revoke_grant(&GrantId::new("no-such-grant")), Err(InviteError::UnknownInviteOrGrant));
 }
+
+/// An editor mints an invite over the wire, a guest dials with the key alone (no cabinet
+/// account), previews it without consuming, then redeems it exactly once.
+#[test]
+fn an_editor_mints_and_a_guest_redeems_once_over_the_transport() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (invite, key) = Invites::mint(&ann, &document, Access::Edit, None).expect("the editor mints");
+    assert_eq!(invite.document, document, "the invite names the room");
+    assert_eq!(invite.access, Access::Edit);
+
+    // The guest presents the key instead of a token. The preview never consumes it.
+    let (guest, preview) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the guest dials with the key");
+    assert_eq!(preview.document, document);
+    assert_eq!(preview.access, Access::Edit);
+    assert!(preview.redeemable, "a fresh invite previews as redeemable");
+
+    let OpenOutcome::Granted(grant) = Invites::open(&guest, &key, "alice").expect("alice redeems once") else {
+        panic!("the first redemption grants");
+    };
+    assert_eq!(grant.redeemer, "alice");
+    // A retry after a lost response is idempotent for the same redeemer; another redeemer loses.
+    let OpenOutcome::Replayed(replay) = Invites::open(&guest, &key, "alice").expect("alice retries") else {
+        panic!("a same-redeemer retry replays the grant");
+    };
+    assert_eq!(replay, grant, "the retry returns the same grant, never a second one");
+    assert_eq!(Invites::open(&guest, &key, "bob"), Err(InviteError::AlreadyRedeemed));
+
+    // A guest may join only after redeeming; the key's access is the role it joins with.
+    let joined = Session::join(&guest, &document, &JoinRequest { display: "alice".into(), role: Role::Edit, resume: Join::New })
+        .expect("the guest joins after redeeming");
+    assert_eq!(joined.peer.role, Role::Edit, "the invite access becomes the role");
+    assert_eq!(joined.peer.display, "alice");
+}
+
+/// A guest that only previews has not redeemed: a fresh join is refused until `open` records the
+/// grant, so an unopened link cannot walk into the room.
+#[test]
+fn a_guest_must_open_the_invite_before_joining() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (_, key) = Invites::mint(&ann, &document, Access::View, None).expect("mint");
+
+    let (guest, _) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the guest dials");
+    let refused = Session::join(&guest, &document, &JoinRequest { display: "vic".into(), role: Role::View, resume: Join::New });
+    assert!(refused.is_err(), "a previewed but unopened invite cannot join");
+
+    Invites::open(&guest, &key, "vic").expect("the guest redeems");
+    let joined = Session::join(&guest, &document, &JoinRequest { display: "vic".into(), role: Role::View, resume: Join::New })
+        .expect("the guest joins after redeeming");
+    assert_eq!(joined.peer.role, Role::View);
+}
+
+/// The invite contract carries no session, so the relay cannot check a role itself: the transport
+/// refuses a mint from a viewer.
+#[test]
+fn only_an_editor_mints_over_the_transport() {
+    let (server, document) = start("book");
+    let viewer = RemoteSession::connect(&server.url(), &token("vic", "book", Role::View, "s-vic"), document.clone()).expect("vic connects");
+    let _ = join(&viewer, &document, "vic", Join::New);
+    assert!(Invites::mint(&viewer, &document, Access::View, None).is_err(), "a viewer cannot mint");
+}
+
+/// Revoking an unredeemed key kills it over the wire while the link still previews the room.
+#[test]
+fn a_revoked_invite_still_previews_but_refuses_redemption() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (invite, key) = Invites::mint(&ann, &document, Access::Comment, None).expect("mint");
+    Invites::revoke(&ann, &invite.id).expect("the editor revokes the key");
+
+    let (guest, preview) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the revoked link still dials");
+    assert_eq!(preview.access, Access::Comment, "the link still names its access");
+    assert!(!preview.redeemable, "a revoked invite is not redeemable");
+    assert_eq!(Invites::open(&guest, &key, "alice"), Err(InviteError::Revoked));
+}
+
+/// An invite minted with an expiry already past previews the room and refuses redemption.
+#[test]
+fn an_expired_invite_still_previews_but_refuses_redemption() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (_, key) = Invites::mint(&ann, &document, Access::Edit, Some(0)).expect("mint with an expiry already past");
+
+    let (guest, preview) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the expired link still dials");
+    assert!(!preview.redeemable, "an expired invite is not redeemable");
+    assert_eq!(Invites::open(&guest, &key, "alice"), Err(InviteError::Expired));
+}
+
+/// A token that is neither a cabinet JWT nor a known invite key is refused at the handshake.
+#[test]
+fn an_unknown_invite_key_is_refused_at_the_handshake() {
+    let (server, _document) = start("book");
+    assert!(RemoteSession::connect_guest(&server.url(), "no-such-key").is_err(), "the handshake refuses an unknown key");
+}

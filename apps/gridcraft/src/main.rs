@@ -160,6 +160,20 @@ impl App {
         let Some(room) = self.live.as_ref() else { return };
         let access = ui_access(room.role());
         let open = self.app.collab.as_ref().is_none_or(|view| view.open);
+        // The share panel asks for a mint by setting `pending`; the shell performs it here so the
+        // panel stays a pure view and the relay call rides the app's own tick.
+        let previous_share = self.app.collab.as_ref().map(|view| view.share.clone()).unwrap_or_default();
+        let mut share = gridcraft_ui_egui::collab::Share { pending: None, link: previous_share.link.clone(), error: previous_share.error.clone() };
+        if let Some(pending) = previous_share.pending {
+            match room.share(contract_access(pending), None) {
+                Ok(key) => {
+                    let relay = live::transport_from_env().map(|(url, _)| url).unwrap_or_default();
+                    share.link = Some(gridcraft_ui_egui::collab::ShareLink { access: pending, url: live::share_link(&relay, room.document(), &key) });
+                    share.error = None;
+                }
+                Err(error) => share.error = Some(error.to_string()),
+            }
+        }
         let participants = room
             .participants()
             .into_iter()
@@ -173,6 +187,7 @@ impl App {
             version: room.version(),
             participants,
             open,
+            share,
         });
     }
 }
@@ -183,6 +198,15 @@ fn ui_access(role: craft_live::Role) -> gridcraft_ui_egui::collab::Access {
         craft_live::Role::Edit => gridcraft_ui_egui::collab::Access::Edit,
         craft_live::Role::Comment => gridcraft_ui_egui::collab::Access::Comment,
         craft_live::Role::View => gridcraft_ui_egui::collab::Access::View,
+    }
+}
+
+#[cfg(feature = "collab")]
+fn contract_access(access: gridcraft_ui_egui::collab::Access) -> craft_live::Access {
+    match access {
+        gridcraft_ui_egui::collab::Access::Edit => craft_live::Access::Edit,
+        gridcraft_ui_egui::collab::Access::Comment => craft_live::Access::Comment,
+        gridcraft_ui_egui::collab::Access::View => craft_live::Access::View,
     }
 }
 

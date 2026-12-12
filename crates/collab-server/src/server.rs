@@ -2,17 +2,18 @@
 //! keeps the session so a reconnect under the same cabinet `sid` resumes from its acknowledged
 //! version.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use craft_live::{DocumentId, Presence, Session, SessionId};
+use craft_live::{DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId};
 use sha1::{Digest, Sha1};
 
 use crate::auth::{self, Claims};
@@ -37,17 +38,20 @@ impl Server {
         let relay = Arc::new(relay);
         let secret = Arc::new(secret);
         let document = Arc::new(document.as_str().to_owned());
+        // Guest sids that have redeemed an invite. Keyed by the stable sid derived from the key,
+        // so a reconnect under the same link keeps its admission and an unopened key cannot join.
+        let opened: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
         let flag = shutdown.clone();
         thread::Builder::new().name("gridcraft-collab-server".into()).spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (relay, secret, document) = (relay.clone(), secret.clone(), document.clone());
+                        let (relay, secret, document, opened) = (relay.clone(), secret.clone(), document.clone(), opened.clone());
                         let _ = thread::Builder::new().name("gridcraft-collab-link".into()).spawn(move || {
                             if let Ok(probe) = stream.try_clone()
-                                && let Ok(claims) = handshake(probe, &secret, &document)
+                                && let Ok(claims) = handshake(probe, &relay, &secret, &document)
                             {
-                                links(stream, &relay, &claims);
+                                links(stream, &relay, &claims, &opened);
                             }
                         });
                     }
@@ -70,7 +74,7 @@ impl Drop for Server {
     }
 }
 
-fn handshake(mut stream: TcpStream, secret: &[u8], document: &str) -> Result<Claims, ()> {
+fn handshake(mut stream: TcpStream, relay: &LiveRelay, secret: &[u8], document: &str) -> Result<Claims, ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let head = read_head(&mut stream).map_err(|_| ())?;
     let mut lines = head.lines();
@@ -90,14 +94,45 @@ fn handshake(mut stream: TcpStream, secret: &[u8], document: &str) -> Result<Cla
         let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Err(());
     };
-    let claims = auth::verify(&token, secret, now_seconds(), document).map_err(|_| {
-        let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    })?;
+    let claims = match auth::verify(&token, secret, now_seconds(), document) {
+        Ok(claims) => claims,
+        // A token that is not a cabinet JWT may be an invite key: a guest presents the link
+        // itself, with no account. The preview names the document and the access it grants.
+        Err(_) => match guest_claims(relay, &token, document) {
+            Some(claims) => claims,
+            None => {
+                let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return Err(());
+            }
+        },
+    };
     let accept = STANDARD.encode(Sha1::digest(format!("{key}{GUID}").as_bytes()));
     let response = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     write_head(&mut stream, &response).map_err(|_| ())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     Ok(claims)
+}
+
+/// Resolve an invite key into guest claims. The key is a capability, so the connection names no
+/// account; the preview fixes the document and the access, and a stable `sid` lets a reconnect
+/// resume the same session.
+fn guest_claims(relay: &LiveRelay, key: &str, document: &str) -> Option<Claims> {
+    let preview = relay.arrive(&InviteKey::new(key)).ok()?;
+    if preview.document.as_str() != document {
+        return None;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let sid = format!("guest-{:016x}", hasher.finish());
+    Some(Claims {
+        sub: format!("guest:{sid}"),
+        app: auth::APP.to_owned(),
+        doc: preview.document.as_str().to_owned(),
+        role: crate::protocol::access_role(preview.access),
+        sid,
+        exp: u64::MAX,
+    })
 }
 
 fn write_head(stream: &mut TcpStream, head: &str) -> std::io::Result<()> {
@@ -119,14 +154,14 @@ fn now_seconds() -> u64 {
     0
 }
 
-fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims) {
+fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mutex<BTreeSet<String>>) {
     loop {
         match read_frame(&mut stream, true) {
             Ok(Some((0x1 | 0x2, payload))) => {
                 let Ok(text) = std::str::from_utf8(&payload) else { break };
                 let Ok(request) = serde_json::from_str::<Request>(text) else { break };
                 let mut broken = false;
-                for response in expand(dispatch(relay, claims, request)) {
+                for response in expand(dispatch(relay, claims, request, opened)) {
                     let Ok(bytes) = serde_json::to_vec(&response) else {
                         broken = true;
                         break;
@@ -208,12 +243,14 @@ fn split_parts(entries: Vec<protocol::EntryDto>) -> (Vec<Reply>, Vec<protocol::E
     (parts, rest)
 }
 
-fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
+fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex<BTreeSet<String>>) -> Response {
     let id = request.id;
-    let document = DocumentId::new(request.call.document().to_owned());
-    if document.as_str() != claims.doc {
+    if let Some(document) = request.call.document()
+        && document != claims.doc.as_str()
+    {
         return failed(id, "wrong_doc", "the request is for another document");
     }
+    let document = DocumentId::new(claims.doc.clone());
     if let Some(session) = request.call.session()
         && !relay.admits(&SessionId::new(session), &claims.sid)
     {
@@ -223,6 +260,16 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
         && !relay.admits(&SessionId::new(session.clone()), &claims.sid)
     {
         return failed(id, "unknown_session", "this session belongs to another connection");
+    }
+    // A guest presents a capability, not an account: it may preview and redeem at once, but a
+    // fresh join waits for the redemption to record the grant. The redeemed set is keyed by the
+    // stable guest sid, so a reconnect after a dropped socket keeps its admission. A resume of an
+    // already-admitted session passes, because `admits` proves the sid.
+    if claims.is_guest()
+        && matches!(&request.call, Call::Join { resume: Resume::New, .. })
+        && !opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&claims.sid)
+    {
+        return failed(id, "forbidden", "open the invite before joining a fresh session");
     }
     let result = match request.call {
         Call::Join { .. } => join(relay, claims, &request.call),
@@ -272,10 +319,66 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
             .subscribe(&document, &SessionId::new(session), after)
             .map(|(sequence, tail)| Reply::Tail { sequence: sequence.0, entries: tail.iter().map(protocol::entry_out).collect() })
             .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        // The invite contract carries no session, so "only an editor mints" is enforced here:
+        // the call names the session it shares from, and the relay reports that session's role.
+        Call::Mint { session, access, expires_at_ms, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session).and_then(|()| {
+                let access = protocol::access_in(&access).map_err(|message| ("invalid", message))?;
+                relay
+                    .mint(&document, access, expires_at_ms)
+                    .map(|(invite, key)| Reply::Minted { invite: protocol::invite_out(&invite), key: key.as_str().to_owned() })
+                    .map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
+            })
+        }
+        Call::Arrive { key, .. } => relay
+            .arrive(&InviteKey::new(key))
+            .map(|preview| Reply::Previewed { preview: protocol::preview_out(&preview) })
+            .map_err(|error| (protocol::invite_error_kind(&error), error.to_string())),
+        Call::Open { key, redeemer, .. } => relay
+            .open(&InviteKey::new(key), &redeemer)
+            .and_then(|outcome| {
+                let (replayed, grant) = match outcome {
+                    OpenOutcome::Granted(grant) => (false, grant),
+                    OpenOutcome::Replayed(grant) => (true, grant),
+                };
+                // An invite for one document cannot redeem into another: the guest's connection
+                // is fixed to the preview's document.
+                if grant.document.as_str() != claims.doc {
+                    return Err(craft_live::InviteError::Absent);
+                }
+                opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(claims.sid.clone());
+                Ok(Reply::Opened { replayed, grant: protocol::grant_out(&grant) })
+            })
+            .map_err(|error| (protocol::invite_error_kind(&error), error.to_string())),
+        Call::Revoke { session, invite, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session).and_then(|()| {
+                relay.revoke(&InviteId::new(invite)).map(|()| Reply::Done).map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
+            })
+        }
+        Call::RevokeGrant { session, grant, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session).and_then(|()| {
+                relay
+                    .revoke_grant(&GrantId::new(grant))
+                    .map(|()| Reply::Done)
+                    .map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
+            })
+        }
     };
     match result {
         Ok(reply) => Response::Ok { id, reply },
         Err((kind, message)) => failed(id, kind, &message),
+    }
+}
+
+/// Whether this session joined as an editor. A viewer or commenter may read the room but not
+/// mint or revoke an invite.
+fn editor(relay: &LiveRelay, session: &SessionId) -> Result<(), (&'static str, String)> {
+    match relay.role_of(session) {
+        Some(Role::Edit) => Ok(()),
+        _ => Err(("read_only", "only an editor may share this room".to_owned())),
     }
 }
 

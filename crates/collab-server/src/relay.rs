@@ -198,6 +198,12 @@ impl LiveRelay {
         self.lock().sessions.get(session).is_some_and(|admitted| admitted.sid == sid)
     }
 
+    /// The role a session joined with, or `None` for an unknown session. The invite contract
+    /// carries no session, so the transport uses this to enforce "only an editor mints".
+    pub fn role_of(&self, session: &SessionId) -> Option<Role> {
+        self.lock().sessions.get(session).map(|admitted| admitted.peer.role)
+    }
+
     pub fn bind(&self, session: &SessionId, sid: &str) {
         if let Some(admitted) = self.lock().sessions.get_mut(session) {
             admitted.sid = sid.to_owned();
@@ -414,6 +420,9 @@ fn minted_key(document: &DocumentId, number: u64) -> InviteKey {
 impl Invites for LiveRelay {
     fn mint(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
         let mut state = self.lock();
+        if document != &state.document {
+            return Err(InviteError::Absent);
+        }
         let number = state.next_invite;
         state.next_invite = state.next_invite.saturating_add(1);
         let invite = Invite { id: InviteId::new(format!("invite-{number}")), document: document.clone(), access, expires_at_ms };

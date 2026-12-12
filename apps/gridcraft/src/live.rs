@@ -29,7 +29,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use craft_live::{
-    DocumentId, Entry, Join, JoinRequest, Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionError, SessionId,
+    Access, DocumentId, Entry, Invite, InviteError, InviteKey, Invites, Join, JoinRequest, Presence as PresenceContract, Role, Sequence,
+    Session as SessionContract, SessionError, SessionId,
 };
 use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
 use gridcraft_collab_server::command_tail;
@@ -96,6 +97,10 @@ pub(crate) trait Relay: SessionContract + PresenceContract {
     /// subscription (the WebSocket relay) asks for the tail directly; the in-process `MockHub`,
     /// which has none, falls back to a short-lived `Join::After`.
     fn tail_after(&self, document: &DocumentId, session: &SessionId, after: Sequence, role: Role, display: &str) -> Result<Vec<Entry>, SessionError>;
+
+    /// Mint a one-time invite for the room. The transport enforces "only an editor mints"; the
+    /// shell only offers the control to an editor, and a refusal surfaces as an error.
+    fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError>;
 }
 
 impl Relay for craft_live::MockHub {
@@ -114,6 +119,10 @@ impl Relay for craft_live::MockHub {
         let _ = SessionContract::leave(self, document, &poll.session);
         Ok(tail)
     }
+
+    fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
+        Invites::mint(self, document, access, expires_at_ms)
+    }
 }
 
 impl Relay for gridcraft_collab_server::RemoteSession {
@@ -126,6 +135,10 @@ impl Relay for gridcraft_collab_server::RemoteSession {
         _display: &str,
     ) -> Result<Vec<Entry>, SessionError> {
         self.subscribe(document, session, after)
+    }
+
+    fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
+        Invites::mint(self, document, access, expires_at_ms)
     }
 }
 
@@ -232,6 +245,18 @@ impl LiveRoom {
 
     pub fn document(&self) -> &DocumentId {
         &self.document
+    }
+
+    /// Mint a one-time invite link for this room. Only an editor may share; the transport checks
+    /// the session role too, so a shell that shows the control to a viewer cannot mint anyway.
+    pub fn share(&self, access: Access, expires_at_ms: Option<u64>) -> Result<InviteKey, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        self.relay.mint_invite(&self.document, access, expires_at_ms).map(|(_, key)| key).map_err(relay_error)
     }
 
     /// Publish the active sheet for this session's presence, when the replica knows its key.
@@ -360,6 +385,12 @@ pub(crate) fn transport_from_env() -> Option<(String, String)> {
     let token = std::env::var("GRIDCRAFT_LIVE_TOKEN").ok()?;
     let token = token.trim();
     (!url.is_empty() && !token.is_empty()).then(|| (url.to_owned(), token.to_owned()))
+}
+
+/// A user-facing share string: the relay to dial, the room, and the one-time key. It is opaque to
+/// the host; a guest client reads the relay and calls `RemoteSession::connect_guest` with the key.
+pub(crate) fn share_link(relay_url: &str, document: &DocumentId, key: &InviteKey) -> String {
+    format!("gridcraft://live/{}?relay={relay_url}&invite={}", document.as_str(), key.as_str())
 }
 
 /// Which presence kind names a place best when a peer holds several.
@@ -743,5 +774,24 @@ mod tests {
         let a1 = bob_sheet.cell(CellRef::parse("A1").expect("cell address")).expect("A1 survived the merge");
         assert!(seen.styles.get(a1.style).font.bold, "the bold style reached bob as a value, not an id");
         assert_eq!(bob_sheet.merges, vec![merged], "the merge reached bob");
+    }
+
+    #[test]
+    fn only_an_editor_mints_and_an_invite_previews() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let key = ann.share(Access::View, None).expect("the editor mints an invite");
+        let preview = Invites::arrive(&*hub, &key).expect("the link previews");
+        assert!(preview.redeemable, "a fresh invite is redeemable");
+        assert_eq!(preview.access, Access::View);
+        assert_eq!(
+            share_link("ws://relay/", ann.document(), &key),
+            format!("gridcraft://live/room?relay=ws://relay/&invite={}", key.as_str()),
+            "the share string names the relay, the room and the key"
+        );
+
+        // A viewer sees the room but may not share it; the transport refuses the same way.
+        let viewer = room(&hub, "vic", Role::View, &Workbook::new());
+        assert_eq!(viewer.share(Access::View, None), Err(LiveError::Viewer));
     }
 }

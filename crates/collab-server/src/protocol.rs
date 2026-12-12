@@ -3,8 +3,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    Body, DocumentId, Entry, Frame, Join, JoinRequest, Joined, Lock, Peer, PeerPresence, PresenceError, Role, Scope, Sequence, SessionError,
-    SessionId,
+    Access, Body, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, Join, JoinRequest, Joined, Lock, Peer, PeerPresence,
+    PresenceError, Preview, Role, Scope, Sequence, SessionError, SessionId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,20 +19,88 @@ pub(crate) struct Request {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Call {
-    Join { document: String, display: String, role: String, resume: Resume },
-    Acquire { document: String, session: String, scope: String, ttl_ms: u64 },
-    Refresh { document: String, session: String, scope: String, ttl_ms: u64 },
-    Release { document: String, session: String, scope: String },
-    Submit { document: String, session: String, body: BodyDto },
-    Leave { document: String, session: String },
-    Publish { document: String, session: String, kind: String, payload: String },
-    Snapshot { document: String },
-    PresenceLeave { document: String, session: String },
-    Subscribe { document: String, session: String, after: u64 },
+    Join {
+        document: String,
+        display: String,
+        role: String,
+        resume: Resume,
+    },
+    Acquire {
+        document: String,
+        session: String,
+        scope: String,
+        ttl_ms: u64,
+    },
+    Refresh {
+        document: String,
+        session: String,
+        scope: String,
+        ttl_ms: u64,
+    },
+    Release {
+        document: String,
+        session: String,
+        scope: String,
+    },
+    Submit {
+        document: String,
+        session: String,
+        body: BodyDto,
+    },
+    Leave {
+        document: String,
+        session: String,
+    },
+    Publish {
+        document: String,
+        session: String,
+        kind: String,
+        payload: String,
+    },
+    Snapshot {
+        document: String,
+    },
+    PresenceLeave {
+        document: String,
+        session: String,
+    },
+    Subscribe {
+        document: String,
+        session: String,
+        after: u64,
+    },
+    /// Mint a one-time invite. The session must be an editor's; the relay can only check the
+    /// role, so "who may share" is decided here, on the transport.
+    Mint {
+        document: String,
+        session: String,
+        access: String,
+        expires_at_ms: Option<u64>,
+    },
+    /// Preview an invite link. Carries no session: a guest reaches it with the key alone.
+    Arrive {
+        key: String,
+    },
+    /// Redeem a one-time key. A guest needs no account here; the redeemer name is the display
+    /// name the grant records.
+    Open {
+        key: String,
+        redeemer: String,
+    },
+    Revoke {
+        document: String,
+        session: String,
+        invite: String,
+    },
+    RevokeGrant {
+        document: String,
+        session: String,
+        grant: String,
+    },
 }
 
 impl Call {
-    pub(crate) fn document(&self) -> &str {
+    pub(crate) fn document(&self) -> Option<&str> {
         match self {
             Call::Join { document, .. }
             | Call::Acquire { document, .. }
@@ -43,7 +111,11 @@ impl Call {
             | Call::Publish { document, .. }
             | Call::Snapshot { document }
             | Call::PresenceLeave { document, .. }
-            | Call::Subscribe { document, .. } => document,
+            | Call::Subscribe { document, .. }
+            | Call::Mint { document, .. }
+            | Call::Revoke { document, .. }
+            | Call::RevokeGrant { document, .. } => Some(document),
+            Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
 
@@ -56,8 +128,11 @@ impl Call {
             | Call::Leave { session, .. }
             | Call::Publish { session, .. }
             | Call::PresenceLeave { session, .. }
-            | Call::Subscribe { session, .. } => Some(session),
-            Call::Join { .. } | Call::Snapshot { .. } => None,
+            | Call::Subscribe { session, .. }
+            | Call::Mint { session, .. }
+            | Call::Revoke { session, .. }
+            | Call::RevokeGrant { session, .. } => Some(session),
+            Call::Join { .. } | Call::Snapshot { .. } | Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
 }
@@ -104,6 +179,31 @@ pub(crate) struct PresenceDto {
     pub peer: PeerDto,
     pub kind: String,
     pub payload: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct InviteDto {
+    pub id: String,
+    pub document: String,
+    pub access: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PreviewDto {
+    pub document: String,
+    pub access: String,
+    pub expires_at_ms: Option<u64>,
+    pub redeemable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct GrantDto {
+    pub id: String,
+    pub invite: String,
+    pub document: String,
+    pub access: String,
+    pub redeemer: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +254,22 @@ pub(crate) enum Reply {
         total: u32,
         payload: String,
     },
+    /// A minted invite and its one-time key. The key is the only secret and it never appears in
+    /// an error or a log.
+    Minted {
+        invite: InviteDto,
+        key: String,
+    },
+    /// What an invite link shows before anyone redeems it.
+    Previewed {
+        preview: PreviewDto,
+    },
+    /// The result of a redemption. `replayed` marks a same-redeemer retry that returns the same
+    /// grant instead of issuing a second one.
+    Opened {
+        replayed: bool,
+        grant: GrantDto,
+    },
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> String {
@@ -178,6 +294,99 @@ pub(crate) fn role_in(role: &str) -> Result<Role, String> {
         "comment" => Ok(Role::Comment),
         "view" => Ok(Role::View),
         _ => Err(format!("unknown role `{role}`")),
+    }
+}
+
+pub(crate) fn access_out(access: Access) -> &'static str {
+    match access {
+        Access::Edit => "edit",
+        Access::Comment => "comment",
+        Access::View => "view",
+    }
+}
+
+pub(crate) fn access_in(access: &str) -> Result<Access, String> {
+    match access {
+        "edit" => Ok(Access::Edit),
+        "comment" => Ok(Access::Comment),
+        "view" => Ok(Access::View),
+        _ => Err(format!("unknown access `{access}`")),
+    }
+}
+
+/// The role a guest joins with when it presents an invite: the invite's access is the ceiling.
+pub(crate) fn access_role(access: Access) -> Role {
+    match access {
+        Access::Edit => Role::Edit,
+        Access::Comment => Role::Comment,
+        Access::View => Role::View,
+    }
+}
+
+pub(crate) fn invite_out(invite: &Invite) -> InviteDto {
+    InviteDto {
+        id: invite.id.as_str().to_owned(),
+        document: invite.document.as_str().to_owned(),
+        access: access_out(invite.access).to_owned(),
+        expires_at_ms: invite.expires_at_ms,
+    }
+}
+
+pub(crate) fn invite_in(invite: &InviteDto) -> Result<Invite, InviteError> {
+    Ok(Invite {
+        id: InviteId::new(invite.id.clone()),
+        document: DocumentId::new(invite.document.clone()),
+        access: access_in(&invite.access).map_err(|_| InviteError::Unknown)?,
+        expires_at_ms: invite.expires_at_ms,
+    })
+}
+
+pub(crate) fn preview_out(preview: &Preview) -> PreviewDto {
+    PreviewDto {
+        document: preview.document.as_str().to_owned(),
+        access: access_out(preview.access).to_owned(),
+        expires_at_ms: preview.expires_at_ms,
+        redeemable: preview.redeemable,
+    }
+}
+
+pub(crate) fn preview_in(preview: &PreviewDto) -> Result<Preview, InviteError> {
+    Ok(Preview {
+        document: DocumentId::new(preview.document.clone()),
+        access: access_in(&preview.access).map_err(|_| InviteError::Unknown)?,
+        expires_at_ms: preview.expires_at_ms,
+        redeemable: preview.redeemable,
+    })
+}
+
+pub(crate) fn grant_out(grant: &Grant) -> GrantDto {
+    GrantDto {
+        id: grant.id.as_str().to_owned(),
+        invite: grant.invite.as_str().to_owned(),
+        document: grant.document.as_str().to_owned(),
+        access: access_out(grant.access).to_owned(),
+        redeemer: grant.redeemer.clone(),
+    }
+}
+
+pub(crate) fn grant_in(grant: &GrantDto) -> Result<Grant, InviteError> {
+    Ok(Grant {
+        id: GrantId::new(grant.id.clone()),
+        invite: InviteId::new(grant.invite.clone()),
+        document: DocumentId::new(grant.document.clone()),
+        access: access_in(&grant.access).map_err(|_| InviteError::Unknown)?,
+        redeemer: grant.redeemer.clone(),
+    })
+}
+
+pub(crate) fn invite_error_kind(error: &InviteError) -> &'static str {
+    match error {
+        InviteError::Absent => "absent",
+        InviteError::Unknown => "unknown",
+        InviteError::Expired => "expired",
+        InviteError::Revoked => "revoked",
+        InviteError::AlreadyRedeemed => "already_redeemed",
+        InviteError::UnknownInviteOrGrant => "unknown_invite_or_grant",
     }
 }
 

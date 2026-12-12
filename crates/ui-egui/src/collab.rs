@@ -34,6 +34,23 @@ pub struct Participant {
     pub at: Option<String>,
 }
 
+/// A minted invite the host can copy. The app composes the string (relay, room and one-time key);
+/// the panel only shows it and offers the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareLink {
+    pub access: Access,
+    pub url: String,
+}
+
+/// The host sharing surface's state. `pending` is set by a button and consumed by the app shell on
+/// its next tick; `link` and `error` are what the shell reported back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Share {
+    pub pending: Option<Access>,
+    pub link: Option<ShareLink>,
+    pub error: Option<String>,
+}
+
 /// The room as the app shell reports it, refreshed each tick. It carries no session: the panel
 /// only draws, and the gate only reads `access`.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +64,8 @@ pub struct View {
     pub participants: Vec<Participant>,
     /// The user may close the panel with its ✕; the shell keeps the flag.
     pub open: bool,
+    /// The host sharing surface (an editor only). The shell performs the mint a button asks for.
+    pub share: Share,
 }
 
 impl View {
@@ -98,7 +117,30 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
                     }
                 });
             }
-            if access != Access::Edit {
+            if access == Access::Edit {
+                ui.separator();
+                ui.label(language.tr("Share"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(language.tr("Invite to view")).clicked() {
+                        view.share.pending = Some(Access::View);
+                    }
+                    if ui.button(language.tr("Invite to comment")).clicked() {
+                        view.share.pending = Some(Access::Comment);
+                    }
+                    if ui.button(language.tr("Invite to edit")).clicked() {
+                        view.share.pending = Some(Access::Edit);
+                    }
+                });
+                if let Some(link) = &view.share.link {
+                    ui.monospace(link.url.as_str());
+                    if ui.button(language.tr("Copy invite link")).clicked() {
+                        ui.ctx().copy_text(link.url.clone());
+                    }
+                }
+                if let Some(error) = &view.share.error {
+                    ui.label(error);
+                }
+            } else {
                 ui.separator();
                 ui.label(language.tr("You can view this live document but not edit it."));
             }
@@ -135,6 +177,7 @@ mod tests {
             version: 0,
             participants: Vec::new(),
             open: true,
+            share: Share::default(),
         });
         app
     }
