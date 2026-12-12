@@ -864,3 +864,34 @@ Increment 20 closes RFC-0020's chat surface behind `collab` (truth line `collab/
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the `Texts` path (surface 4) on the relay, then the next RFC-0020 slice.
+
+## 67. Increment 21: the `Texts` path on the relay and in the room (2026-12-12)
+
+Increment 21 closes RFC-0020's last surface, lock-free text, behind `collab` (truth line
+`collab/integration`, code head `f4b15099`).
+
+- **Relay.** `LiveRelay` implements the pinned `craft_live::Texts`: one `RgaEngine` and a map from
+  `TextId` to its state. `create` makes a text, `apply` merges a causal `TextOp`, `state`/`text`
+  read it back; a foreign document or an uncreated text is `Unknown`; text moves no version.
+- **Address.** A text is `gridcraft:cell/<sheet>/<A1>` for a cell or `gridcraft:range/<sheet>/<A1:B2>`
+  for a tab-separated block; `TextAddress` parses it back, so no registry travels.
+  `Document::input_text`/`range_input_text` read the formula-bar string and
+  `Replica::apply_cell_text`/`apply_range_text` write a resolved one back without a version move.
+- **Transport.** `Call::{CreateText, ApplyText, ReadText}` and `Reply::Text` carry the calls;
+  `TextOpDto` encodes one element id and one scalar. The trait carries no session, so `dispatch`
+  checks the admitted session: an editor creates and applies, a viewer or commenter only reads
+  (`read_only`). The opaque `TextState` never crosses the wire; the reply is the reading.
+- **Adapter and app.** `TextStore` is the client end of `Texts`; `TextDraft` authors the run it
+  owns, so a clear tombstones exactly its characters. `LiveRoom` reads, adopts and appends a cell or
+  range text; `Texts` joined the `Relay` supertraits, so `MockHub` and `RemoteSession` interleave.
+  The shell editor stays behind `collab`.
+- **Tests.** Adapter 4 unit + 64 conformance (was 62: order-independent merge, resolved cell/range
+  write without a version move); server integration 23 (was 21: convergence, repeat, viewer
+  refusal, unknown/foreign text); app room 12 (was 9).
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5684/5684, 0 failed, 5 skipped; parity 282/296); feature runs
+  with `collab`: app room 12/12, server 23/23, adapter 4+64. Pushed to `fork:collab/integration`;
+  `#5230` (`c67cb589`) untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the next RFC-0020 slice, and a shell text editor over this surface.

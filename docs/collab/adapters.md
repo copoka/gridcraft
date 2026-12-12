@@ -333,8 +333,8 @@ is a gap, and a compacted `Commit` snapshot carries the relay version.
 2. **Presence.** Ephemeral latest-wins per peer and kind, never in the document, allowed without
    edit permission. `Presence`/`Room` are the app-side seam; `SheetKey` is the sheet identity
    presence carries.
-3. **Text.** `Texts` behind the engine; `craft-crdt` only through the differential oracle. This
-   crate has no text path, so it neither replaces nor duplicates `Texts`.
+3. **Text.** `Texts` behind the engine; `craft-crdt` only through the differential oracle. The
+   adapter's `TextStore`/`TextDraft` are the app end of the contract; the engine stays unnamed.
 4. **Commit and roles.** Save stays the app's `.xlsx` path; `Replica::commit`/`from_commit` are the
    file seam and `Room::submit` is the authoritative role check. The transport's JWT, lease,
    revocation and snapshot compaction belong to the contract.
@@ -420,11 +420,18 @@ unknown key/id refusal.
    version/index/total header and reassembled before it applies.
 7. ~~Give the room one-time-key invites behind `craft_live::Invites`.~~ Done in increment 18 on
    the relay; increment 19 carried the calls over the transport and added the host sharing
-   surface. The `Texts` path (surface 4) remains; this adapter still has no text path.
+   surface. The `Texts` path (surface 4) landed in increment 21; see item 9.
 8. ~~Map the document to its conversation behind `craft_live::Conversations` and carry it over
    the transport.~~ Done in increment 20: `LiveRelay` answers `conversation_for`, `read` (a
    `since` cursor is the replay) and `post`; the transport adds `Call::Conversation`,
    `Call::ReadConversation` and `Call::Post`, takes the author from the admitted session and
    refuses a non-editor post, so a viewer or commenter reads but does not post. The app's
    conversation panel is a pure view behind `collab`, like the participant and share panels. A
-   backend that maps no conversation draws no panel; `Texts` is the one surface left.
+   backend that maps no conversation draws no panel.
+9. ~~Give the room a lock-free text surface behind `craft_live::Texts`.~~ Done in increment 21:
+   `LiveRelay` keeps one `RgaEngine` state per text id; `Call::{CreateText, ApplyText, ReadText}`
+   carry the calls with an editor check, and `Reply::Text` returns the resolved string. A text is
+   addressed by sheet key and address (`gridcraft:cell/<sheet>/<A1>` and
+   `gridcraft:range/<sheet>/<A1:B2>`), so no registry travels. The adapter's `TextStore` is the
+   client end and `Replica::apply_cell_text`/`apply_range_text` mirror a resolved string into the
+   workbook without moving a version. Every contract surface is now wired.
