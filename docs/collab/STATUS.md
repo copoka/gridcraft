@@ -1003,3 +1003,30 @@ approval rule itself is unchanged.
   and keeps main's `## This repository` line.
 - **State.** PR MERGEABLE, 0 unresolved threads; the description is rewritten for the new copy.
   The truth line's code is unchanged.
+
+## 72. Drift: origin/main 5505ed12 (engine, solver, what-if batch) (2026-12-12)
+
+`origin/main` `5505ed12` — 36 commits after `d5c81bc2`, 21 files under
+`crates/{calc,core,engine,functions}`, none under `.github/workflows` — is content-merged into the
+truth line as `2cd11fe0`: the tree is `main` + the collab files, and `.github` stays on the branch
+base.
+
+- **Overlap.** One file is touched on both sides: `crates/engine/src/cmd/edit/paste_special.rs`.
+  Upstream copies a note from an otherwise blank cell in Comments/All modes; the branch routes the
+  reference rewrites through `Workbook::rewrite_refs_many`. The drift hunk sits far from the branch
+  rewrite, so a three-way merge on the `d5c81bc2` base applied both without a conflict.
+- **Pins and base.** The drift changes no collab file and no manifest; the `craft-live` pin
+  `bd573ed6` (`Cargo.toml`, `Cargo.lock`, the app manifests) stays on the branch. `.github`
+  (13 files) remains at `640fbf22`; no workflow file appears in `887d91c1..2cd11fe0`.
+- **Gate.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and `umask 022`:
+  all 10 steps passed (5722 tests run / 5722 passed, 0 failed, 5 skipped; parity 282/296).
+- **Feature runs.** With `collab`: app bin 89 tests (room 18/18); UI 1338 integration tests, 0
+  failed with the font/i18n pins (without them the two known glyph tests fail — host environment,
+  not the diff); adapter unit 4 + conformance 66; server 3 unit + 25 integration. The host ran out
+  of disk during the first feature batch (100% full); `target/debug/incremental` (34 GB) was cleared
+  and the runs repeated green.
+- **Push.** `fork:collab/integration` (`887d91c1..2cd11fe0`); `#5230` (`c67cb589`) and `#5216`
+  untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the next RFC-0020 slice.
