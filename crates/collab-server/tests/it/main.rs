@@ -232,7 +232,7 @@ fn a_tail_subscription_catches_up_on_the_admitted_session() {
     let (_, resume) = join(&bob, &document, "bob", Join::Session(bob_session));
     assert!(resume.is_empty(), "the subscription moved the ack without a new join");
 
-    // Nothing new: an empty subscription publishes nothing.
+    // A subscription is bound to an admitted session: an unknown one is refused.
     let empty = bob.subscribe(&document, &craft_live::SessionId::new("no-such-session"), Sequence(1));
     assert!(empty.is_err(), "an unknown session cannot subscribe");
 }
