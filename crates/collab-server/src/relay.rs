@@ -9,7 +9,7 @@ use craft_live::{
     InviteKey, Invites, Join, JoinRequest, Joined, Lock, Message, OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId,
     ReplicaId, RgaEngine, Scope, Sequence, Session, SessionError, SessionId, TextEngine, TextError, TextId, TextOp, TextState, Texts,
 };
-use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
+use gridcraft_collab_adapter::{ApplyError, ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
 use crate::frame_of;
 
@@ -363,11 +363,16 @@ impl Session for LiveRelay {
             Some(held) => return Err(SessionError::Locked { scope, holder: PeerId::new(held.session.as_str()) }),
             None => return Err(SessionError::LockRequired(scope)),
         }
-        let change = state.replica.author_as(session.as_str(), proposal.ops).map_err(|error| match error {
+        // The relay is the document's version authority: the next ordered position is its own
+        // counter, never the replica's guess, and the set is authored at exactly that version.
+        let version = state.head.saturating_add(1);
+        let change = state.replica.author_at(session.as_str(), proposal.ops, version).map_err(|error| match error {
             EditError::Viewer => SessionError::ReadOnly,
+            EditError::Apply(ApplyError::VersionGap { current, got }) => {
+                SessionError::Invalid(format!("the relay's version {got} is not the replica's next position after {current}"))
+            }
             other => SessionError::Invalid(other.to_string()),
         })?;
-        let version = change.version;
         state.journal.push_back(JournalEntry { version, change });
         // Compact from the front: apply each evicted set to the base replica so the relay keeps a
         // snapshot of the compacted state, and advance the base to that set's version. The base

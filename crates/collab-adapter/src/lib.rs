@@ -1205,13 +1205,27 @@ impl Replica {
     /// The role checked is the replica's, because a session that shares one document has already
     /// resolved the role for the connection; a client that authors for itself uses [`Replica::author`].
     pub fn author_as(&mut self, actor: &str, ops: Vec<Op>) -> Result<ChangeSet, EditError> {
+        let version = self.doc.version().saturating_add(1);
+        self.author_at(actor, ops, version)
+    }
+
+    /// Writes the next change set at the version an authoritative relay assigned it.
+    ///
+    /// A relay owns the document's ordered positions: it hands a versionless proposal the next
+    /// one, so the author applies the same operations at exactly that version instead of inventing
+    /// a local counter. The version must be the document's next position; anything else means the
+    /// replica and the relay disagree, and nothing is written.
+    pub fn author_at(&mut self, actor: &str, ops: Vec<Op>, version: u64) -> Result<ChangeSet, EditError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer);
         }
         if ops.iter().any(is_reserved) {
             return Err(EditError::ReservedOp);
         }
-        let version = self.doc.version().saturating_add(1);
+        let current = self.doc.version();
+        if version != current.saturating_add(1) {
+            return Err(ApplyError::VersionGap { current, got: version }.into());
+        }
         self.apply_local(actor, ops, version, Origin::Edit)
     }
 

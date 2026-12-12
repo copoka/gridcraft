@@ -445,13 +445,8 @@ impl LiveRoom {
         // Pump: subscribe the admitted session for the tail after the held version. A client below
         // the relay's compaction point receives the split snapshot first, then the retained sets;
         // no join is minted or dropped each tick.
-        let tail =
-            self.relay.tail_after(&self.document, &self.session, Sequence(self.replica.version()), self.role, &self.actor).map_err(relay_error)?;
-        if !tail.is_empty() {
-            let applied = self.replica.apply_entries(&command_tail(&tail)).map_err(entries_error)?;
-            if applied.iter().any(|step| !step.duplicate) {
-                return Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false });
-            }
+        if self.replay_after(self.replica.version())? {
+            return Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false });
         }
         // Feed: only a real difference is published.
         let next = self.replica.next_sheet_key().0;
@@ -463,8 +458,32 @@ impl LiveRoom {
             return Err(LiveError::Viewer);
         }
         let actor = self.actor.clone();
-        self.replica.submit(&*self.relay, &self.document, &self.session, &actor, ops).map_err(submit_error)?;
-        Ok(Tick { applied: None, published: true })
+        match self.replica.submit(&*self.relay, &self.document, &self.session, &actor, ops) {
+            Ok(_) => Ok(Tick { applied: None, published: true }),
+            // The relay recorded the set at `got` before the replica saw the peer set that came
+            // first. The admitted session can replay that missing tail, so the room closes the
+            // gap through the same order it reads every tick instead of tearing the link down.
+            Err(SubmitError::Gap { current, got }) => {
+                self.replay_after(current)?;
+                if self.replica.version() < got {
+                    return Err(LiveError::Gap { current: self.replica.version(), got });
+                }
+                Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false })
+            }
+            Err(error) => Err(submit_error(error)),
+        }
+    }
+
+    /// Replay the relay's ordered tail after `after` into the replica. The tail is the only source
+    /// of versions, so a gap is closed by applying what the relay already holds, never by moving
+    /// the replica's counter. Returns whether any entry was new.
+    fn replay_after(&mut self, after: u64) -> Result<bool, LiveError> {
+        let tail = self.relay.tail_after(&self.document, &self.session, Sequence(after), self.role, &self.actor).map_err(relay_error)?;
+        if tail.is_empty() {
+            return Ok(false);
+        }
+        let applied = self.replica.apply_entries(&command_tail(&tail)).map_err(entries_error)?;
+        Ok(applied.iter().any(|step| !step.duplicate))
     }
 
     /// Publish this session's presence for one kind; a repeated value is not sent again.
@@ -833,6 +852,39 @@ mod tests {
         assert_eq!(value(&from_bob, "C1"), Some(Value::text("hello")));
         assert_eq!(bob.version(), 3);
         assert_eq!(ann.version(), 3);
+    }
+
+    #[test]
+    fn a_gap_is_closed_by_replaying_the_admitted_tail() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        // Bob joins after ann's first set, so his replica is at version 1.
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        assert_eq!(bob.version(), 1);
+
+        // Ann writes twice while Bob is not pumping.
+        assert!(ann.tick(&workbook(&[("A1", "1"), ("B1", "2")])).expect("feed").published);
+        assert!(ann.tick(&workbook(&[("A1", "1"), ("B1", "2"), ("C1", "3")])).expect("feed").published);
+        assert_eq!(ann.version(), 3);
+
+        // Bob authors before replaying: the relay sequences at 4 and the submit reports the gap.
+        let target = workbook(&[("A1", "1"), ("D1", "4")]);
+        let ops = diff(bob.replica.workbook(), bob.replica.sheet_keys(), bob.replica.next_sheet_key().0, &target);
+        let gap = bob
+            .replica
+            .submit(&*bob.relay, &bob.document, &bob.session, "bob", ops)
+            .expect_err("a lagging writer cannot name the relay's next position");
+        assert_eq!(gap, SubmitError::Gap { current: 1, got: 4 });
+
+        // The same admitted session replays the missing tail, including bob's accepted set.
+        assert!(bob.replay_after(1).expect("the tail replays"));
+        assert_eq!(bob.version(), 4, "the relay head is the version");
+        for (at, number) in [("B1", 2.0), ("C1", 3.0), ("D1", 4.0)] {
+            assert_eq!(value(bob.replica.workbook(), at), Some(Value::Number(number)), "{at} reached bob");
+        }
+        // A second replay is a duplicate and never moves the version.
+        assert!(!bob.replay_after(1).expect("a replay is safe"));
+        assert_eq!(bob.version(), 4);
     }
 
     #[test]

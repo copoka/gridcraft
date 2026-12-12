@@ -2,7 +2,7 @@ use craft_live::{
     Access, Body, ConversationError, Conversations, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome,
     ReplicaId, Role, Sequence, Session, TextError, Texts,
 };
-use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, TextDraft, cell_text_id};
+use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, SubmitError, TextDraft, cell_text_id};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
 use gridcraft_core::{CellRef, Value};
 
@@ -68,6 +68,66 @@ fn two_clients_converge_over_the_transport() {
     ann_replica.apply_entries(&command_tail(&tail)).expect("ann applies bob's tail");
     assert_eq!(ann_replica.version(), 2);
     assert_eq!(ann_replica.value(SheetKey(0), "B1"), Some(Value::Number(2.0)), "bob's formula reached ann");
+}
+
+#[test]
+fn the_relay_owns_the_next_version_per_document() {
+    let (first, first_doc) = start("first");
+    let (second, second_doc) = start("second");
+    let ann = RemoteSession::connect(&first.url(), &token("ann", "first", Role::Edit, "s-ann"), first_doc.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &first_doc, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &first_doc, &ann_session, "ann", "A1", "1");
+    write(&mut ann_replica, &ann, &first_doc, &ann_session, "ann", "B1", "2");
+    assert_eq!(ann_replica.version(), 2, "the first document reaches two");
+
+    // The second room counts from one: the sequence belongs to the document, not to the host.
+    let eve = RemoteSession::connect(&second.url(), &token("eve", "second", Role::Edit, "s-eve"), second_doc.clone()).expect("eve connects");
+    let (eve_session, _) = join(&eve, &second_doc, "eve", Join::New);
+    let mut eve_replica = Replica::blank("eve", Role::Edit);
+    write(&mut eve_replica, &eve, &second_doc, &eve_session, "eve", "A1", "9");
+    assert_eq!(eve_replica.version(), 1, "the second document counts from one, not from the first's head");
+
+    // A room is one document: a token minted for the first room cannot open the second.
+    let foreign = token("ann", "first", Role::Edit, "s-ann");
+    assert!(RemoteSession::connect(&second.url(), &foreign, second_doc).is_err(), "a token for another document is refused");
+}
+
+#[test]
+fn a_lagging_writer_gaps_and_the_session_tail_closes_it() {
+    let (server, document) = start("book");
+    // Bob joins an empty room and never pumps, so his own replica stays at version 0.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, empty) = join(&bob, &document, "bob", Join::New);
+    assert!(empty.is_empty(), "the room is fresh");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "B1", "2");
+
+    // Bob writes before replaying: the relay sequences his set at the next position, not the
+    // local counter, so the submit reports a gap instead of inventing version 1.
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    let at = CellRef::parse("C1").expect("a cell address");
+    let gap = bob_replica
+        .submit(&bob, &document, &bob_session, "bob", vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("=A1+B1".into()) }])
+        .expect_err("the local replica is behind the relay");
+    assert_eq!(gap, SubmitError::Gap { current: 0, got: 3 }, "the version is the relay's");
+
+    // The relay already holds the accepted set: the admitted session replays it with the peers'.
+    let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("the admitted session replays");
+    assert_eq!(tail.iter().map(|entry| entry.sequence.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+    let applied = bob_replica.apply_entries(&command_tail(&tail)).expect("the tail closes the gap");
+    assert!(applied.iter().all(|step| !step.duplicate), "each set lands once");
+    assert_eq!(bob_replica.version(), 3);
+    assert_eq!(bob_replica.value(SheetKey(0), "C1"), Some(Value::Number(3.0)), "the accepted set kept bob's formula");
+
+    // A replay on the same session is a duplicate and never moves the version.
+    let replay = bob.subscribe(&document, &bob_session, Sequence(0)).expect("a replay is served");
+    let duplicate = bob_replica.apply_entries(&command_tail(&replay)).expect("a replay is not a gap");
+    assert!(duplicate.iter().all(|step| step.duplicate));
+    assert_eq!(bob_replica.version(), 3);
 }
 
 #[test]

@@ -1275,7 +1275,7 @@ fn a_later_structural_edit_clears_an_earlier_structural_undo() {
 // ---------------------------------------------------------------- increment 12: the shared contract and per-user history
 
 use craft_live::{DocumentId, Frame, Join, JoinRequest, MockHub, Presence as _, Role as LiveRole, Scope, Sequence, Session as _};
-use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError, EntryError};
+use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError, EntryError, SubmitError};
 
 #[test]
 fn a_change_set_round_trips_through_the_contract_body() {
@@ -1318,6 +1318,43 @@ fn the_contract_sequences_change_sets_and_a_joiner_reads_the_tail() {
     bob_replica.reconnect(&tail).expect("bob applies the tail");
     assert_eq!(bob_replica.value(key(0), "A1"), Some(Value::Number(1.0)), "bob reads ann's write from the contract tail");
     assert_eq!(bob_replica.version(), change.version);
+}
+
+#[test]
+fn a_lagging_submitter_gaps_and_the_relay_tail_closes_it() {
+    let hub = MockHub::new();
+    let doc = DocumentId::new("book");
+    let join = |display: &str, resume: Join| {
+        hub.join(&doc, &JoinRequest { display: display.into(), role: LiveRole::Edit, resume }).expect("the relay admits the session")
+    };
+    // Both clients join an empty room; only ann writes, so bob's replica stays at version 0.
+    let bob = join("bob", Join::New);
+    let ann = join("ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "A1", "1")]).expect("ann's first set");
+    ann_replica.submit(&hub, &doc, &ann.session, "ann", vec![cell(0, "B1", "2")]).expect("ann's second set");
+    assert_eq!(ann_replica.version(), 2);
+
+    // Bob writes before replaying: the relay sequences his set at the next position, not at the
+    // local counter, so he learns the gap instead of inventing version 1.
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    let gap = bob_replica
+        .submit(&hub, &doc, &bob.session, "bob", vec![cell(0, "C1", "=A1+B1")])
+        .expect_err("a lagging replica cannot name the relay's next position");
+    assert_eq!(gap, SubmitError::Gap { current: 0, got: 3 }, "the version is the relay's");
+
+    // The same order serves the missing tail, and it already contains bob's accepted set.
+    let tail = join("bob", Join::After(Sequence(0))).tail;
+    assert_eq!(tail.iter().map(|entry| entry.sequence.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+    let applied = bob_replica.apply_entries(&tail).expect("the tail closes the gap");
+    assert!(applied.iter().all(|step| !step.duplicate), "each set lands once");
+    assert_eq!(bob_replica.version(), 3);
+    assert_eq!(bob_replica.value(key(0), "C1"), Some(Value::Number(3.0)), "bob's own formula is in the accepted set");
+
+    // A replay of the same tail is a duplicate and never moves the version.
+    let replay = bob_replica.apply_entries(&join("bob", Join::After(Sequence(0))).tail).expect("a replay is not a gap");
+    assert!(replay.iter().all(|step| step.duplicate));
+    assert_eq!(bob_replica.version(), 3);
 }
 
 #[test]
