@@ -1,4 +1,6 @@
-use craft_live::{Body, DocumentId, Join, JoinRequest, Role, Sequence, Session};
+use craft_live::{
+    Access, Body, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome, Role, Sequence, Session,
+};
 use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
 use gridcraft_core::{CellRef, Value};
@@ -250,4 +252,81 @@ fn a_missing_or_broken_token_is_refused() {
     assert!(RemoteSession::connect(&server.url(), &wrong_secret, document.clone()).is_err(), "a foreign signature");
     let wrong_doc = token("ann", "other", Role::Edit, "s-ann");
     assert!(RemoteSession::connect(&server.url(), &wrong_doc, document).is_err(), "a token for another document");
+}
+
+#[test]
+fn an_invite_previews_without_consuming_and_redeems_once() {
+    let document = DocumentId::new("book");
+    let relay = LiveRelay::new(document.clone(), 100);
+    let (invite, key) = relay.mint(&document, Access::Edit, None).expect("the relay mints an invite");
+    assert_eq!(invite.document, document, "the invite names the room");
+    assert_eq!(invite.access, Access::Edit);
+
+    // A preview reads the link and never spends the key.
+    let first = relay.arrive(&key).expect("the link previews");
+    let second = relay.arrive(&key).expect("the link previews again");
+    assert!(first.redeemable && second.redeemable, "previewing does not consume the key");
+    assert_eq!(first.access, Access::Edit);
+
+    // Exactly one redeemer gets the grant; a retry by the same redeemer replays it, a second
+    // redeemer is refused.
+    let OpenOutcome::Granted(grant) = relay.open(&key, "alice").expect("alice redeems once") else {
+        panic!("the first redemption grants");
+    };
+    assert_eq!(grant.redeemer, "alice");
+    assert_eq!(grant.invite, invite.id);
+    assert!(!relay.arrive(&key).expect("the spent link still previews").redeemable, "a redeemed invite is not redeemable");
+    assert_eq!(relay.open(&key, "bob"), Err(InviteError::AlreadyRedeemed));
+    let OpenOutcome::Replayed(replay) = relay.open(&key, "alice").expect("alice retries after a lost response") else {
+        panic!("a same-redeemer retry replays");
+    };
+    assert_eq!(replay, grant, "the retry returns the same grant, never a second one");
+}
+
+#[test]
+fn revoking_a_key_does_not_end_an_issued_grant() {
+    let document = DocumentId::new("book");
+    let relay = LiveRelay::new(document.clone(), 100);
+
+    // An unredeemed key dies with the invite.
+    let (invite, key) = relay.mint(&document, Access::View, None).expect("mint");
+    relay.revoke(&invite.id).expect("revoke");
+    assert!(!relay.arrive(&key).expect("preview").redeemable, "a revoked invite is not redeemable");
+    assert_eq!(relay.open(&key, "alice"), Err(InviteError::Revoked));
+
+    // A redeemed key keeps its grant when the invite is revoked; ending the grant is its own call.
+    let (invite, key) = relay.mint(&document, Access::Edit, None).expect("mint");
+    let OpenOutcome::Granted(grant) = relay.open(&key, "alice").expect("redeem") else {
+        panic!("the first redemption grants");
+    };
+    relay.revoke(&invite.id).expect("revoke the spent invite");
+    let OpenOutcome::Replayed(replay) = relay.open(&key, "alice").expect("the grant survives the invite") else {
+        panic!("a redeemed invite replays its grant");
+    };
+    assert_eq!(replay, grant);
+    relay.revoke_grant(&grant.id).expect("revoke the grant");
+    assert_eq!(relay.open(&key, "alice"), Err(InviteError::Revoked), "a revoked grant refuses a replay");
+}
+
+#[test]
+fn an_expired_invite_refuses_redemption_but_still_previews() {
+    let document = DocumentId::new("book");
+    let relay = LiveRelay::new(document.clone(), 100);
+    let (_, key) = relay.mint(&document, Access::Comment, Some(1_000)).expect("mint with expiry");
+    relay.advance_ms(1_000);
+    let preview = relay.arrive(&key).expect("the expired link previews the room");
+    assert_eq!(preview.access, Access::Comment, "the link still names its access");
+    assert!(!preview.redeemable, "an expired invite is not redeemable");
+    assert_eq!(relay.open(&key, "alice"), Err(InviteError::Expired));
+}
+
+#[test]
+fn unknown_keys_and_ids_are_refused() {
+    let document = DocumentId::new("book");
+    let relay = LiveRelay::new(document.clone(), 100);
+    let key = InviteKey::new("no-such-key");
+    assert_eq!(relay.arrive(&key), Err(InviteError::Unknown));
+    assert_eq!(relay.open(&key, "alice"), Err(InviteError::Unknown));
+    assert_eq!(relay.revoke(&InviteId::new("no-such-invite")), Err(InviteError::UnknownInviteOrGrant));
+    assert_eq!(relay.revoke_grant(&GrantId::new("no-such-grant")), Err(InviteError::UnknownInviteOrGrant));
 }

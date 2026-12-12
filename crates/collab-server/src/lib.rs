@@ -3,8 +3,10 @@
 //! [`LiveRelay`] is RFC-0020 (`craft-live`) over one authoritative
 //! [`Replica`](gridcraft_collab_adapter::Replica): a join receives the ordered tail as
 //! `Body::Frame` entries, a command is sequenced with the relay's role, and presence is opaque.
-//! The journal compacts from the front: an evicted set advances a base replica, so a client that
-//! resumes below the compaction point receives a
+//! One-time-key invites live on the same state: `mint` issues a key, `arrive` previews it without
+//! consuming, `open` redeems it exactly once with an idempotent same-redeemer retry, and a grant
+//! outlives its key (RFC-0020 invite guarantees). The journal compacts from the front: an evicted
+//! set advances a base replica, so a client that resumes below the compaction point receives a
 //! [`Snapshot`](gridcraft_collab_adapter::Snapshot) frame first and the remaining tail after it.
 //! [`Server`] is the RFC 6455 host behind HS256 JWT; [`RemoteSession`] is the client half. Signing
 //! and issuance stay with the cabinet, [`sign`] exists for hosts and tests.

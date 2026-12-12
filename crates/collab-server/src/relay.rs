@@ -1,12 +1,12 @@
-//! The contract over one authoritative replica: sessions, locks, ordered change sets and
-//! ephemeral presence. The relay owns the order; the adapter owns the document.
+//! The contract over one authoritative replica: sessions, locks, ordered change sets, ephemeral
+//! presence and one-time-key invites. The relay owns the order; the adapter owns the document.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use craft_live::{
-    Body, DocumentId, Entry, Frame, Join, JoinRequest, Joined, Lock, Peer, PeerId, PeerPresence, Presence, PresenceError, RelayId, ReplicaId, Scope,
-    Sequence, Session, SessionError, SessionId,
+    Access, Body, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, Joined, Lock,
+    OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId, ReplicaId, Scope, Sequence, Session, SessionError, SessionId,
 };
 use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
@@ -23,6 +23,17 @@ struct Admitted {
 struct Held {
     session: SessionId,
     expires_at_ms: u64,
+}
+
+/// One invite as the relay holds it: the public [`Invite`], its one-time secret and the
+/// redemption it produced, if any. A redemption outlives the key, so `revoke` and expiry
+/// stop new `open`s without touching `grant` (RFC-0020 invite guarantees).
+struct InviteRecord {
+    invite: Invite,
+    key: String,
+    redeemed_by: Option<String>,
+    grant: Option<GrantId>,
+    revoked: bool,
 }
 
 struct JournalEntry {
@@ -52,6 +63,10 @@ struct State {
     sessions: BTreeMap<SessionId, Admitted>,
     locks: BTreeMap<Scope, Held>,
     presence: BTreeMap<(SessionId, String), Vec<u8>>,
+    next_invite: u64,
+    next_grant: u64,
+    invites: BTreeMap<InviteId, InviteRecord>,
+    grants: BTreeMap<GrantId, Grant>,
     journal: VecDeque<JournalEntry>,
 }
 
@@ -152,6 +167,10 @@ impl LiveRelay {
                 sessions: BTreeMap::new(),
                 locks: BTreeMap::new(),
                 presence: BTreeMap::new(),
+                next_invite: 0,
+                next_grant: 0,
+                invites: BTreeMap::new(),
+                grants: BTreeMap::new(),
                 journal: VecDeque::new(),
             }),
         }
@@ -183,6 +202,15 @@ impl LiveRelay {
         if let Some(admitted) = self.lock().sessions.get_mut(session) {
             admitted.sid = sid.to_owned();
         }
+    }
+
+    /// Advance the relay's clock. Locks and invites compare their expiry against it, so a test
+    /// can let a lock lapse or an invite expire without sleeping. The transport never moves it;
+    /// a production clock is the host's concern.
+    pub fn advance_ms(&self, ms: u64) {
+        let mut state = self.lock();
+        state.now_ms = state.now_ms.saturating_add(ms);
+        state.purge_locks();
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -363,6 +391,99 @@ impl Presence for LiveRelay {
             return Err(PresenceError::Absent);
         }
         state.presence.retain(|(owner, _), _| owner != session);
+        Ok(())
+    }
+}
+
+/// A one-time secret the caller cannot predict from the document or the counter. Two freshly
+/// seeded `RandomState`s give 128 bits for the key; the invite is the only record of it, so a
+/// leaked key cannot be re-derived by minting again. The format lives behind the contract.
+fn minted_key(document: &DocumentId, number: u64) -> InviteKey {
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    document.hash(&mut first);
+    number.hash(&mut first);
+    let high = first.finish();
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    high.hash(&mut second);
+    number.hash(&mut second);
+    InviteKey::new(format!("{high:016x}{:016x}", second.finish()))
+}
+
+impl Invites for LiveRelay {
+    fn mint(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
+        let mut state = self.lock();
+        let number = state.next_invite;
+        state.next_invite = state.next_invite.saturating_add(1);
+        let invite = Invite { id: InviteId::new(format!("invite-{number}")), document: document.clone(), access, expires_at_ms };
+        let key = minted_key(document, number);
+        state.invites.insert(
+            invite.id.clone(),
+            InviteRecord { invite: invite.clone(), key: key.as_str().to_owned(), redeemed_by: None, grant: None, revoked: false },
+        );
+        Ok((invite, key))
+    }
+
+    fn arrive(&self, key: &InviteKey) -> Result<Preview, InviteError> {
+        let state = self.lock();
+        let record = state.invites.values().find(|record| record.key == key.as_str()).ok_or(InviteError::Unknown)?;
+        let expired = record.invite.expires_at_ms.is_some_and(|at| state.now_ms >= at);
+        Ok(Preview {
+            document: record.invite.document.clone(),
+            access: record.invite.access,
+            expires_at_ms: record.invite.expires_at_ms,
+            redeemable: !record.revoked && !expired && record.redeemed_by.is_none(),
+        })
+    }
+
+    fn open(&self, key: &InviteKey, redeemer: &str) -> Result<OpenOutcome, InviteError> {
+        let mut state = self.lock();
+        let now = state.now_ms;
+        let id =
+            state.invites.values().find(|record| record.key == key.as_str()).map(|record| record.invite.id.clone()).ok_or(InviteError::Unknown)?;
+        // A redemption outlives the key: a retry by the same redeemer replays the grant even after
+        // the invite was revoked or expired, and a second redeemer is refused.
+        let record = state.invites.get(&id).ok_or(InviteError::Unknown)?;
+        if let Some(existing) = &record.redeemed_by {
+            if existing != redeemer {
+                return Err(InviteError::AlreadyRedeemed);
+            }
+            let grant = record.grant.as_ref().ok_or(InviteError::Unknown)?;
+            return Ok(OpenOutcome::Replayed(state.grants.get(grant).ok_or(InviteError::Revoked)?.clone()));
+        }
+        if record.revoked {
+            return Err(InviteError::Revoked);
+        }
+        if record.invite.expires_at_ms.is_some_and(|at| now >= at) {
+            return Err(InviteError::Expired);
+        }
+        let grant = Grant {
+            id: GrantId::new(format!("grant-{}", state.next_grant)),
+            invite: id.clone(),
+            document: record.invite.document.clone(),
+            access: record.invite.access,
+            redeemer: redeemer.to_owned(),
+        };
+        state.next_grant = state.next_grant.saturating_add(1);
+        let grant_id = grant.id.clone();
+        let record = state.invites.get_mut(&id).ok_or(InviteError::Unknown)?;
+        record.redeemed_by = Some(redeemer.to_owned());
+        record.grant = Some(grant_id.clone());
+        state.grants.insert(grant_id, grant.clone());
+        Ok(OpenOutcome::Granted(grant))
+    }
+
+    /// Kill an unredeemed key. A grant already issued survives: ending it is `revoke_grant`.
+    fn revoke(&self, invite: &InviteId) -> Result<(), InviteError> {
+        let mut state = self.lock();
+        state.invites.get_mut(invite).ok_or(InviteError::UnknownInviteOrGrant)?.revoked = true;
+        Ok(())
+    }
+
+    fn revoke_grant(&self, grant: &GrantId) -> Result<(), InviteError> {
+        let mut state = self.lock();
+        state.grants.remove(grant).ok_or(InviteError::UnknownInviteOrGrant)?;
         Ok(())
     }
 }
