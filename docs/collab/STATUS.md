@@ -834,3 +834,33 @@ Increment 19 carries RFC-0020's invite calls over the WebSocket and adds the hos
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) `Conversations` on the relay and the app's conversation panel.
+
+## 66. Increment 20: the document conversation on the relay and its panel (2026-12-12)
+
+Increment 20 closes RFC-0020's chat surface behind `collab` (truth line `collab/integration`, code `c748ba52`).
+
+- **Relay.** `LiveRelay` implements the pinned `craft_live::Conversations`: `conversation_for`
+  maps the room key to one id, `read` returns the messages after a `since` cursor (the replay),
+  and `post` appends at the relay's clock with ids from 1, so `read(None)` is the whole record
+  and `read(Some(id))` is exactly what a reconnecting client has not seen. An empty or oversized
+  body is `Refused`; a foreign conversation id is `Unknown`.
+- **Transport.** `Call::{Conversation, ReadConversation, Post}` and `Reply::{Conversation,
+  Messages, Posted}` carry the calls. The trait carries no session, so `Post` names the admitted
+  session; `dispatch` requires an editor (`role_of`), takes the author from the session display
+  (a client cannot post as somebody else), and lets a viewer or commenter read only. A guest with
+  an edit invite posts under its joining display with no cabinet account.
+- **App.** `LiveRoom` resolves the conversation once, polls from the last id while the panel is
+  open, and posts a draft the panel queued; `Conversations` joined the `Relay` supertraits, so
+  the in-process `MockHub` and the WebSocket `RemoteSession` are interchangeable. The `collab`
+  panel gained a conversation window (messages, editor input, a read-only note for viewers) and
+  an editor "Conversation" button; without a mapped conversation no window is drawn.
+- **Tests.** Server integration 21 (18 before: post/read/replay with a viewer cursor, a commenter
+  reads but is refused, a guest with edit access posts under its display); app room 9 (8 before:
+  mapping, local post, viewer refusal); UI gate 2; adapter 62 unchanged.
+- **Gate.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and `umask 022`:
+  all 10 steps passed (5677 tests run / 5677 passed, 0 failed, 5 skipped, 91 binaries; parity
+  282/296); feature runs with `collab`: app room 9/9, UI lib 2/2, server 21/21; pushed to
+  `fork:collab/integration`, `#5230` (`c67cb589`) untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the `Texts` path (surface 4) on the relay, then the next RFC-0020 slice.

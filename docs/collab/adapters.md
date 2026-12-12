@@ -419,5 +419,12 @@ unknown key/id refusal.
    `Reply::Tail`, `RemoteSession::subscribe`), and a snapshot above one part is split with a
    version/index/total header and reassembled before it applies.
 7. ~~Give the room one-time-key invites behind `craft_live::Invites`.~~ Done in increment 18 on
-   the relay; the transport calls and the host sharing surface are the next slice. `Conversations`
-   (surface 3) and the `Texts` path (surface 4) remain; this adapter still has no text path.
+   the relay; increment 19 carried the calls over the transport and added the host sharing
+   surface. The `Texts` path (surface 4) remains; this adapter still has no text path.
+8. ~~Map the document to its conversation behind `craft_live::Conversations` and carry it over
+   the transport.~~ Done in increment 20: `LiveRelay` answers `conversation_for`, `read` (a
+   `since` cursor is the replay) and `post`; the transport adds `Call::Conversation`,
+   `Call::ReadConversation` and `Call::Post`, takes the author from the admitted session and
+   refuses a non-editor post, so a viewer or commenter reads but does not post. The app's
+   conversation panel is a pure view behind `collab`, like the participant and share panels. A
+   backend that maps no conversation draws no panel; `Texts` is the one surface left.
