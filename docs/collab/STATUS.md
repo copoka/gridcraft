@@ -985,3 +985,21 @@ Increment 24 wires the egui formula bar's commit onto the room's lock-free `Text
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the next RFC-0020 slice.
+
+## 71. House rules: the shared agents block moves to canon 4c019fab (2026-12-12)
+
+`storytold/gridcraft#5216` (`chore/app-agents-bb36ef2`) carried the shared agents block from canon
+`bb36ef2`; the canon has since reverted RFC-0105, so the block records `source=4c019fab…`,
+`sha256=20a1813e…`. The delta is one rule: rule 4 no longer points at `standards/releases.md`; the
+approval rule itself is unchanged.
+
+- **Scope.** Only the text between `<!-- craft-agents:start -->` and `<!-- craft-agents:end -->`
+  changes (the marker line plus rule 4). `## This repository` and everything after the end marker are
+  untouched; no code, workflow or licence file is in the diff.
+- **Branch.** The commit sits on `db583657` and touches the block alone, so a plain push to the fork
+  is accepted without `workflow` scope; head `a2cd8d78`. `craft-rules.sh check gridcraft` still prints
+  `agents=stale(src 5b1a2b19, канон новее: 4c019fa)` until the PR merges into `main`, because the
+  check reads `origin/main`; the local merge tree against `origin/main` carries the 4c019fab block
+  and keeps main's `## This repository` line.
+- **State.** PR MERGEABLE, 0 unresolved threads; the description is rewritten for the new copy.
+  The truth line's code is unchanged.
