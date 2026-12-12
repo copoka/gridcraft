@@ -680,3 +680,40 @@ Increment 15 replaces the app's in-process relay with the WebSocket/JWT transpor
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) widen the feed (formatting,
 merges, pictures, Python) and add journal snapshots/compaction; (c) `#5230` manual merge or a
 workflow-scoped rebase.
+
+## 61. Increment 16: the wider feed and journal compaction (2026-12-12)
+
+Increment 16 widens the room's feed to the edits increment 14 left off the wire and compacts the
+relay's journal. Truth line `collab/integration`, parent `a1d8bb62`.
+
+- **Feed.** `apps/gridcraft/src/live.rs` now diffs merges, cell styles, cell pictures and Python
+  cells as well as cell content and sheet structure. A style travels as the `Style` value, which
+  the receiver interns into its own table, so two replicas never share style ids; a picture
+  travels as the `CellPicture` bytes; a Python cell travels as its `PyCode` (code, object flag and
+  kept result), so a peer lays the same value out without running Python. A text value the formula
+  bar would parse as a number is still skipped rather than retyped.
+- **Adapter.** `Op` gains `SetStyle`, `SetPicture` and `SetPython` (non-structural, so a format
+  set does not clear a peer's history); the `ChangeSet`/`Proposal` envelope, `CHANGE_SCOPE` and the
+  `craft-live` pin (`bd573ed6`) are unchanged. A format-only set is not recorded in the adapter's
+  per-user history, which owns cell steps.
+- **Journal compaction.** `LiveRelay` keeps a base replica one set behind the journal. Each set it
+  evicts advances that replica, so the relay holds the compacted document at the base version. A
+  client that resumes below the base receives a `Snapshot` frame (a `DocumentImage` at the base
+  version) first and the retained tail after it; `Replica::apply_snapshot` installs it wholesale
+  and clears local history, and `Replica::apply_entry` recognises such an entry and installs it in
+  one step. Entries keep the versions the relay assigned, so compaction only moves the journal's
+  oldest retained set and never renumbers a change.
+- **Tests (3).** Styles, pictures and Python cells round-trip and clear on both replicas
+  (`crates/collab-adapter/tests/conformance.rs`); formatting and a merge converge through the app
+  room (`live.rs`); a lagging client is caught up after compaction with no loss and no renumbering
+  (`crates/collab-server/tests/it`). Adapter conformance 62, server 4, room 7.
+- **Limits.** A snapshot is one frame, so the transport's 16 MiB frame limit bounds the largest
+  room a single snapshot can catch up; `Join::New` an editor still submits its own workbook only to
+  an empty room. `GRIDCRAFT_LIVE_URL`/`_TOKEN` are unchanged.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5657 tests, 0 failed, 5 skipped; parity 282/296).
+  `fork:collab/integration` pushed; `#5230` (`c67cb589`) untouched and MERGEABLE.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) a tail subscription and
+split/multi-frame snapshots for rooms above one frame; (c) `#5230` manual merge or a
+workflow-scoped rebase.
