@@ -61,6 +61,10 @@ use gridcraft_model::{Cell, CellPicture, Formula, PyCode, Sheet, Style, StyleId,
 use gridcraft_xlsx::{KeptDrawingParts, KeptDrawings};
 use serde::{Deserialize, Serialize};
 
+mod text;
+
+pub use text::{TextAddress, TextDraft, TextStore, cell_text_id, parse_text_id, range_text_id};
+
 /// The largest merged area this increment will clear. Excel allows bigger areas, but clearing
 /// them cell by cell is the expensive part of a merge, and the server contract bounds work.
 pub const MERGE_CELL_LIMIT: u64 = 1_000_000;
@@ -795,6 +799,28 @@ impl Document {
         self.wb.sheet(self.index(key)?).and_then(|sheet| sheet.cell(at))
     }
 
+    /// A cell as the formula bar would show it: `=formula` for a formula, the text of a text
+    /// value, and the displayed value otherwise. `None` for an unknown sheet.
+    pub fn input_text(&self, key: SheetKey, at: CellRef) -> Option<String> {
+        Some(input_of(self.cell(key, at)?))
+    }
+
+    /// A rectangular block as the text surface carries it: rows separated by `\n`, cells by `\t`.
+    /// `None` for an unknown sheet.
+    pub fn range_input_text(&self, key: SheetKey, range: RangeRef) -> Option<String> {
+        let sheet = self.wb.sheet(self.index(key)?)?;
+        let mut rows = Vec::with_capacity(range.height() as usize);
+        for row in range.start.row..=range.end.row {
+            let mut cells = Vec::with_capacity(range.width() as usize);
+            for col in range.start.col..=range.end.col {
+                let at = CellRef::new(row, col);
+                cells.push(sheet.cell(at).map(input_of).unwrap_or_default());
+            }
+            rows.push(cells.join("\t"));
+        }
+        Some(rows.join("\n"))
+    }
+
     fn picture(&self, key: SheetKey, at: CellRef) -> Option<Arc<CellPicture>> {
         self.wb.sheet(self.index(key)?).and_then(|sheet| sheet.cell_pictures.get(&at).cloned())
     }
@@ -1084,6 +1110,56 @@ impl Replica {
 
     pub fn version(&self) -> u64 {
         self.doc.version()
+    }
+
+    /// A cell as the formula bar would show it, through the document's sheet key.
+    pub fn input_text(&self, sheet: SheetKey, at: &str) -> Option<String> {
+        let at = CellRef::parse(at)?;
+        self.doc.input_text(sheet, at)
+    }
+
+    /// A rectangular block as the text surface carries it.
+    pub fn range_input_text(&self, sheet: SheetKey, range: &str) -> Option<String> {
+        let range = RangeRef::parse(range)?;
+        self.doc.range_input_text(sheet, range)
+    }
+
+    /// Apply a resolved text to one cell outside the ordered journal.
+    ///
+    /// The text surface is lock-free, so this write moves no version: the cell is written and the
+    /// workbook recalculated exactly as an ordered cell write would be. It is the room's local
+    /// mirror of a text the relay's engine resolved, not a substitute for the ordered feed.
+    pub fn apply_cell_text(&mut self, sheet: SheetKey, at: &str, text: &str) -> Result<(), ApplyError> {
+        let at = CellRef::parse(at).ok_or(ApplyError::InvalidCell(CellRef::default()))?;
+        let index = self.doc.index(sheet).ok_or(ApplyError::UnknownSheet(sheet))?;
+        write_cell(&mut self.doc.wb, sheet, index, at, &CellInput::Auto(text.to_owned()))?;
+        let mut calc = Calc::default();
+        calc.recalc_all(&mut self.doc.wb);
+        Ok(())
+    }
+
+    /// Apply a resolved tab-separated block to a range outside the ordered journal. Rows past the
+    /// range's height and cells past its width are ignored, so a longer text never spills.
+    pub fn apply_range_text(&mut self, sheet: SheetKey, range: &str, text: &str) -> Result<(), ApplyError> {
+        let range = RangeRef::parse(range).ok_or_else(|| ApplyError::InvalidRange(RangeRef::new(CellRef::default(), CellRef::default())))?;
+        let index = self.doc.index(sheet).ok_or(ApplyError::UnknownSheet(sheet))?;
+        let mut wb = self.doc.wb.clone();
+        for (row, line) in text.split('\n').enumerate() {
+            if row as u32 >= range.height() {
+                break;
+            }
+            for (col, input) in line.split('\t').enumerate() {
+                if col as u32 >= range.width() {
+                    break;
+                }
+                let at = CellRef::new(range.start.row + row as u32, range.start.col + col as u32);
+                write_cell(&mut wb, sheet, index, at, &CellInput::Auto(input.to_owned()))?;
+            }
+        }
+        let mut calc = Calc::default();
+        calc.recalc_all(&mut wb);
+        self.doc.wb = wb;
+        Ok(())
     }
 
     /// Save the current document as a `.xlsx` commit, with the session version and key order that
@@ -1492,6 +1568,15 @@ fn validate_range(range: RangeRef) -> Result<(), ApplyError> {
     // rows and columns without checking, so a reversed pair would underflow before any bound test.
     let ordered = range.start.row <= range.end.row && range.start.col <= range.end.col;
     if ordered && range.start.is_valid() && range.end.is_valid() { Ok(()) } else { Err(ApplyError::InvalidRange(range)) }
+}
+
+/// What the formula bar shows for a cell: the formula text with its `=`, the value display
+/// otherwise. A cell with neither is the empty string.
+fn input_of(cell: &Cell) -> String {
+    match &cell.formula {
+        Some(formula) => format!("={}", formula.text),
+        None => cell.value.display(),
+    }
 }
 
 fn write_cell(wb: &mut Workbook, key: SheetKey, index: usize, at: CellRef, input: &CellInput) -> Result<(), ApplyError> {

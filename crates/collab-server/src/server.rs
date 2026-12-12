@@ -13,7 +13,9 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use craft_live::{ConversationId, Conversations, DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId};
+use craft_live::{
+    ConversationId, Conversations, DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId, TextId, Texts,
+};
 use sha1::{Digest, Sha1};
 
 use crate::auth::{self, Claims};
@@ -388,6 +390,34 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
                     .map_err(|error| (protocol::conversation_error_kind(&error), error.to_string()))
             })
         }
+        // Text is lock-free, but only an editor writes it. The contract carries no session, so
+        // the transport names the admitted session and checks its role; a viewer or commenter
+        // may read a text but not create or change one.
+        Call::CreateText { session, text, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session, "create a text").and_then(|()| {
+                relay
+                    .create(&document, &TextId::new(text))
+                    .map(|_| Reply::Done)
+                    .map_err(|error| (protocol::text_error_kind(&error), error.to_string()))
+            })
+        }
+        Call::ApplyText { session, text, operation, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session, "edit a text").and_then(|()| {
+                let op = operation.to_op().map_err(|message| ("invalid", message))?;
+                let text = TextId::new(text);
+                relay
+                    .apply(&document, &text, &op)
+                    .and_then(|_| relay.text(&document, &text))
+                    .map(|resolved| Reply::Text { text: resolved })
+                    .map_err(|error| (protocol::text_error_kind(&error), error.to_string()))
+            })
+        }
+        Call::ReadText { text, .. } => relay
+            .text(&document, &TextId::new(text))
+            .map(|resolved| Reply::Text { text: resolved })
+            .map_err(|error| (protocol::text_error_kind(&error), error.to_string())),
     };
     match result {
         Ok(reply) => Response::Ok { id, reply },

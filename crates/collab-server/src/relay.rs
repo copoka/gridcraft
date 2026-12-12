@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use craft_live::{
     Access, Body, ConversationError, ConversationId, Conversations, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId,
     InviteKey, Invites, Join, JoinRequest, Joined, Lock, Message, OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId,
-    ReplicaId, Scope, Sequence, Session, SessionError, SessionId,
+    ReplicaId, RgaEngine, Scope, Sequence, Session, SessionError, SessionId, TextEngine, TextError, TextId, TextOp, TextState, Texts,
 };
 use gridcraft_collab_adapter::{ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
@@ -82,6 +82,9 @@ struct State {
     invites: BTreeMap<InviteId, InviteRecord>,
     grants: BTreeMap<GrantId, Grant>,
     conversations: BTreeMap<ConversationId, ConversationRecord>,
+    /// The lock-free text surface: one opaque engine state per text id, never part of a version.
+    engine: RgaEngine,
+    texts: BTreeMap<TextId, TextState>,
     journal: VecDeque<JournalEntry>,
 }
 
@@ -193,6 +196,8 @@ impl LiveRelay {
                 invites: BTreeMap::new(),
                 grants: BTreeMap::new(),
                 conversations: BTreeMap::new(),
+                engine: RgaEngine,
+                texts: BTreeMap::new(),
                 journal: VecDeque::new(),
             }),
         }
@@ -565,6 +570,49 @@ impl Conversations for LiveRelay {
         record.next = record.next.saturating_add(1);
         record.messages.push(message.clone());
         Ok(message)
+    }
+}
+
+/// The lock-free text surface. A text is created before it is used, and an operation merges with
+/// the engine's own rule, so the relay stores no order and moves no version. The contract carries
+/// no session: the transport checks the role and admits the connection, exactly as it does for a
+/// change set.
+impl Texts for LiveRelay {
+    fn create(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
+        let mut state = self.lock();
+        if document != &state.document {
+            return Err(TextError::Unknown);
+        }
+        let empty = state.engine.empty();
+        Ok(state.texts.entry(text.clone()).or_insert(empty).clone())
+    }
+
+    fn apply(&self, document: &DocumentId, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {
+        let mut state = self.lock();
+        if document != &state.document {
+            return Err(TextError::Unknown);
+        }
+        let current = state.texts.get(text).cloned().ok_or(TextError::Unknown)?;
+        let next = state.engine.apply(&current, op);
+        state.texts.insert(text.clone(), next.clone());
+        Ok(next)
+    }
+
+    fn state(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
+        let state = self.lock();
+        if document != &state.document {
+            return Err(TextError::Unknown);
+        }
+        state.texts.get(text).cloned().ok_or(TextError::Unknown)
+    }
+
+    fn text(&self, document: &DocumentId, text: &TextId) -> Result<String, TextError> {
+        let state = self.lock();
+        if document != &state.document {
+            return Err(TextError::Unknown);
+        }
+        let held = state.texts.get(text).ok_or(TextError::Unknown)?;
+        Ok(state.engine.text(held))
     }
 }
 

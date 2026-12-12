@@ -1,8 +1,8 @@
 use craft_live::{
     Access, Body, ConversationError, Conversations, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome,
-    Role, Sequence, Session,
+    ReplicaId, Role, Sequence, Session, TextError, Texts,
 };
-use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey};
+use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, TextDraft, cell_text_id};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
 use gridcraft_core::{CellRef, Value};
 
@@ -497,4 +497,55 @@ fn a_guest_with_edit_access_posts_under_its_display() {
     let message = Conversations::post(&guest, &conversation, "alice", "hi from a guest").expect("an edit guest posts");
     assert_eq!(message.author, "alice");
     assert_eq!(message.body, "hi from a guest");
+}
+
+/// The `Texts` surface over the transport: character operations merge without moving a version,
+/// a repeat does not duplicate, and a viewer may read but not write.
+#[test]
+fn a_cell_text_converges_over_the_transport_and_a_viewer_cannot_write_it() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let text = cell_text_id(SheetKey(0), CellRef::parse("A1").expect("a cell address"));
+    Texts::create(&ann, &document, &text).expect("ann creates the text");
+
+    let mut draft = TextDraft::new(text.clone(), ReplicaId(1));
+    let ops = draft.append("hello");
+    for op in &ops {
+        Texts::apply(&ann, &document, &text, op).expect("ann merges the op");
+    }
+    assert_eq!(Texts::text(&ann, &document, &text).expect("the text reads"), "hello");
+
+    // A second editor applies the same operations again; the engine de-duplicates by element id.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let _ = join(&bob, &document, "bob", Join::New);
+    for op in &ops {
+        Texts::apply(&bob, &document, &text, op).expect("a repeat is accepted");
+    }
+    assert_eq!(Texts::text(&bob, &document, &text).expect("the text reads"), "hello", "a repeat does not duplicate");
+
+    // A viewer reads the merged text and is refused a write by the transport.
+    let vic = RemoteSession::connect(&server.url(), &token("vic", "book", Role::View, "s-vic"), document.clone()).expect("vic connects");
+    let _ = join(&vic, &document, "vic", Join::New);
+    assert_eq!(Texts::text(&vic, &document, &text).expect("a viewer reads"), "hello");
+    assert_eq!(Texts::apply(&vic, &document, &text, &ops[0]), Err(TextError::Invalid), "a viewer cannot write a text");
+}
+
+/// A text is created before it is used, is bound to its document, and an operation against a
+/// missing text is refused without inventing one.
+#[test]
+fn a_text_must_be_created_and_is_scoped_to_its_document() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let text = cell_text_id(SheetKey(0), CellRef::parse("A1").expect("a cell address"));
+
+    assert_eq!(Texts::text(&ann, &document, &text), Err(TextError::Unknown), "a text is created before it is read");
+    let op = TextDraft::new(text.clone(), ReplicaId(1)).append("x").remove(0);
+    assert_eq!(Texts::apply(&ann, &document, &text, &op), Err(TextError::Unknown), "an apply needs a created text");
+    Texts::create(&ann, &document, &text).expect("the text is created");
+
+    // The connection is bound to its document; another id is refused before the wire.
+    let other = DocumentId::new("other");
+    assert!(Texts::create(&ann, &other, &text).is_err(), "a text cannot be created under a foreign document");
 }

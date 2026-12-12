@@ -1455,3 +1455,54 @@ fn a_relay_sequence_gap_stops_and_a_snapshot_carries_the_version() {
     assert_eq!(fresh.version(), 2, "the snapshot carries the relay's version");
     assert_eq!(fresh.value(key(0), "A2"), Some(Value::Number(2.0)));
 }
+
+// ---------------------------------------------------------------- the `Texts` path: surface 4
+
+#[test]
+fn a_text_store_merges_character_operations_in_any_order() {
+    use craft_live::{DocumentId, ReplicaId, Texts};
+    use gridcraft_collab_adapter::{TextAddress, TextDraft, TextStore, cell_text_id, parse_text_id};
+
+    let document = DocumentId::new("book");
+    let text = cell_text_id(key(0), at("A1"));
+    assert_eq!(parse_text_id(&text), Some(TextAddress::Cell { sheet: key(0), at: at("A1") }));
+
+    let left = TextStore::new(document.clone());
+    let right = TextStore::new(document.clone());
+    left.create(&document, &text).expect("the left text exists");
+    right.create(&document, &text).expect("the right text exists");
+
+    let mut first = TextDraft::new(text.clone(), ReplicaId(1));
+    let mut second = TextDraft::new(text.clone(), ReplicaId(2));
+    let first_ops = first.append("abc");
+    let second_ops = second.append("XY");
+    for op in first_ops.iter().chain(second_ops.iter()) {
+        left.apply(&document, &text, op).expect("the left store merges");
+    }
+    for op in second_ops.iter().rev().chain(first_ops.iter().rev()) {
+        right.apply(&document, &text, op).expect("the right store merges");
+    }
+    assert_eq!(left.text(&document, &text), right.text(&document, &text), "the engine merges in any order");
+    let converged = left.text(&document, &text).expect("the text reads");
+
+    // A replay of the same operations changes nothing: the engine de-duplicates by element id.
+    for op in first_ops.iter().chain(second_ops.iter()) {
+        left.apply(&document, &text, op).expect("a replay is accepted");
+    }
+    assert_eq!(left.text(&document, &text), Ok(converged), "a repeat does not duplicate a character");
+}
+
+#[test]
+fn a_resolved_text_writes_a_cell_and_a_range_outside_the_journal() {
+    let mut replica = Replica::blank("ann", Role::Edit);
+    replica.apply_cell_text(key(0), "A1", "=1+2").expect("the resolved formula writes the cell");
+    assert_eq!(replica.value(key(0), "A1"), Some(Value::Number(3.0)), "the formula recalculates");
+    assert_eq!(replica.input_text(key(0), "A1"), Some("=1+2".to_owned()), "the formula text reads back");
+    assert_eq!(replica.version(), 0, "a text write moves no version");
+
+    replica.apply_range_text(key(0), "B1:C2", "x\ty\n1\t2").expect("the resolved block writes the range");
+    assert_eq!(replica.value(key(0), "B1"), Some(Value::text("x")));
+    assert_eq!(replica.value(key(0), "C2"), Some(Value::Number(2.0)));
+    assert_eq!(replica.range_input_text(key(0), "B1:C2"), Some("x\ty\n1\t2".to_owned()));
+    assert_eq!(replica.version(), 0, "the block write moves no version either");
+}

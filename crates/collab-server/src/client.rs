@@ -15,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
     Access, Body, ConversationError, ConversationId, Conversations, DocumentId, Entry, Frame, GrantId, Invite, InviteError, InviteId, InviteKey,
     Invites, JoinRequest, Joined, Lock, Message, OpenOutcome, PeerPresence, Presence, PresenceError, Preview, Scope, Sequence, Session as Contract,
-    SessionError, SessionId,
+    SessionError, SessionId, TextError, TextId, TextOp, TextState, Texts,
 };
 use sha1::{Digest, Sha1};
 
@@ -60,6 +60,9 @@ pub struct RemoteSession {
     /// The session this connection joined, remembered so the session-less `Invites` calls can
     /// name it. A guest leaves it empty until it joins.
     session: Mutex<Option<SessionId>>,
+    /// The client's mirror of the text surface. The relay is authoritative for the resolved
+    /// string; this store only answers `state`, which the opaque contract keeps local to a replica.
+    texts: gridcraft_collab_adapter::TextStore,
 }
 
 struct Link {
@@ -70,7 +73,9 @@ struct Link {
 impl RemoteSession {
     /// Dial the relay and present `token`. A refused token fails here, before any call.
     pub fn connect(url: &str, token: &str, document: DocumentId) -> Result<RemoteSession, ClientError> {
-        let client = RemoteSession { url: url.to_owned(), token: token.to_owned(), document, link: Mutex::new(None), session: Mutex::new(None) };
+        let texts = gridcraft_collab_adapter::TextStore::new(document.clone());
+        let client =
+            RemoteSession { url: url.to_owned(), token: token.to_owned(), document, link: Mutex::new(None), session: Mutex::new(None), texts };
         let link = client.open()?;
         *client.lock() = Some(link);
         Ok(client)
@@ -86,6 +91,7 @@ impl RemoteSession {
             document: DocumentId::new(""),
             link: Mutex::new(None),
             session: Mutex::new(None),
+            texts: gridcraft_collab_adapter::TextStore::new(""),
         };
         let link = client.open()?;
         *client.lock() = Some(link);
@@ -96,6 +102,7 @@ impl RemoteSession {
             _ => return Err(ClientError::Protocol("the relay did not answer an arrival".to_owned())),
         };
         client.document = preview.document.clone();
+        client.texts = gridcraft_collab_adapter::TextStore::new(client.document.clone());
         Ok((client, preview))
     }
 
@@ -387,7 +394,50 @@ impl Conversations for RemoteSession {
     }
 }
 
+impl Texts for RemoteSession {
+    fn create(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
+        self.text_document(document)?;
+        let session = self.session_slot().clone().ok_or(TextError::Absent)?;
+        let call = Call::CreateText { document: document.as_str().to_owned(), session: session.as_str().to_owned(), text: text.as_str().to_owned() };
+        self.call(call).map_err(text_transport)?;
+        Ok(self.texts.ensure(text))
+    }
+
+    fn apply(&self, document: &DocumentId, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {
+        self.text_document(document)?;
+        let session = self.session_slot().clone().ok_or(TextError::Absent)?;
+        let call = Call::ApplyText {
+            document: document.as_str().to_owned(),
+            session: session.as_str().to_owned(),
+            text: text.as_str().to_owned(),
+            operation: protocol::TextOpDto::of(op),
+        };
+        self.call(call).map_err(text_transport)?;
+        self.texts.ensure(text);
+        self.texts.merge_op(text, op)
+    }
+
+    fn state(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
+        self.text_document(document)?;
+        self.texts.snapshot(text).ok_or(TextError::Unknown)
+    }
+
+    fn text(&self, document: &DocumentId, text: &TextId) -> Result<String, TextError> {
+        self.text_document(document)?;
+        let session = self.session_slot().clone().ok_or(TextError::Absent)?;
+        let call = Call::ReadText { document: document.as_str().to_owned(), session: session.as_str().to_owned(), text: text.as_str().to_owned() };
+        match self.call(call).map_err(text_transport)? {
+            Reply::Text { text } => Ok(text),
+            _ => Err(TextError::Invalid),
+        }
+    }
+}
+
 impl RemoteSession {
+    fn text_document(&self, document: &DocumentId) -> Result<(), TextError> {
+        if document == &self.document { Ok(()) } else { Err(TextError::Unknown) }
+    }
+
     fn conversation_session(&self) -> Result<SessionId, ConversationError> {
         self.session_slot().clone().ok_or(ConversationError::Absent)
     }
@@ -479,6 +529,15 @@ fn transport(error: ClientError) -> SessionError {
 
 /// Map a transport refusal onto the conversation contract. `Refused` covers an authorization
 /// refusal (a non-editor post) and a body the relay will not take; `Unknown` a foreign id.
+fn text_transport(error: ClientError) -> TextError {
+    match error {
+        ClientError::Auth => TextError::Absent,
+        ClientError::Protocol(message) if message.starts_with("unknown_session") || message.starts_with("absent") => TextError::Absent,
+        ClientError::Protocol(message) if message.starts_with("unknown") => TextError::Unknown,
+        _ => TextError::Invalid,
+    }
+}
+
 fn conversation_transport(error: ClientError) -> ConversationError {
     match error {
         ClientError::Auth => ConversationError::Absent,

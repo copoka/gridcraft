@@ -30,12 +30,14 @@ use std::sync::Arc;
 
 use craft_live::{
     Access, ConversationId, Conversations, DocumentId, Entry, Invite, InviteError, InviteKey, Invites, Join, JoinRequest, Message,
-    Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionError, SessionId,
+    Presence as PresenceContract, ReplicaId, Role, Sequence, Session as SessionContract, SessionError, SessionId, TextError, TextId, TextOp, Texts,
 };
-use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
+use gridcraft_collab_adapter::{
+    CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError, TextDraft, cell_text_id, range_text_id,
+};
 use gridcraft_collab_server::command_tail;
 use gridcraft_engine::core::parse::parse_input;
-use gridcraft_engine::core::{CellRef, Value};
+use gridcraft_engine::core::{CellRef, RangeRef, Value};
 use gridcraft_engine::model::{Cell, Style, Workbook};
 
 /// Where the room's link stands. Only `Live` publishes; a `Connecting` or `Down` tick is refused,
@@ -93,7 +95,7 @@ pub(crate) struct Tick {
 /// What the room needs from a relay: the contract traits it is written against, plus a tail
 /// subscription so a poll does not mint and drop a join every tick. Chat is one more optional
 /// contract surface: a room that maps no conversation simply draws no panel.
-pub(crate) trait Relay: SessionContract + PresenceContract + Conversations {
+pub(crate) trait Relay: SessionContract + PresenceContract + Conversations + Texts {
     /// The ordered tail after `after`, served on the already-admitted `session`. A backend with a
     /// subscription (the WebSocket relay) asks for the tail directly; the in-process `MockHub`,
     /// which has none, falls back to a short-lived `Join::After`.
@@ -163,6 +165,11 @@ pub(crate) struct LiveRoom {
     /// Every message the room has read, in id order. `read` is asked from the last id, so a
     /// reconnecting client replays only what it has not seen.
     messages: Vec<Message>,
+    /// The replica the relay granted; text operations this room authors carry its identity.
+    replica_id: ReplicaId,
+    /// The character runs this room has written, by text id. The engine is the merge authority;
+    /// the draft only names the ids a later delete tombstones.
+    drafts: BTreeMap<TextId, TextDraft>,
 }
 
 impl LiveRoom {
@@ -207,6 +214,8 @@ impl LiveRoom {
             announced: BTreeMap::new(),
             conversation: None,
             messages: Vec::new(),
+            replica_id: joined.replica,
+            drafts: BTreeMap::new(),
         })
     }
 
@@ -229,6 +238,7 @@ impl LiveRoom {
         match SessionContract::join(&*self.relay, &self.document, &request) {
             Ok(joined) => {
                 self.session = joined.session;
+                self.replica_id = joined.replica;
                 self.link = Link::Live;
                 Ok(())
             }
@@ -319,6 +329,97 @@ impl LiveRoom {
             self.messages.push(message);
         }
         Ok(())
+    }
+
+    /// Read a cell's text/formula through the relay's `Texts` surface. `None` means the room has
+    /// no text for that cell yet, not that the cell is empty.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn read_cell_text(&self, sheet: SheetKey, at: CellRef) -> Result<Option<String>, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        match Texts::text(&*self.relay, &self.document, &cell_text_id(sheet, at)) {
+            Ok(text) => Ok(Some(text)),
+            Err(TextError::Unknown) => Ok(None),
+            Err(error) => Err(relay_error(error)),
+        }
+    }
+
+    /// Read a range's tab-separated block through the relay's `Texts` surface.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn read_range_text(&self, sheet: SheetKey, range: RangeRef) -> Result<Option<String>, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        match Texts::text(&*self.relay, &self.document, &range_text_id(sheet, range)) {
+            Ok(text) => Ok(Some(text)),
+            Err(TextError::Unknown) => Ok(None),
+            Err(error) => Err(relay_error(error)),
+        }
+    }
+
+    /// Pull a cell's text from the relay and mirror the resolved string into the room's replica.
+    /// A poll after a peer's edit is this call; `None` means the room has no text for the cell.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn adopt_cell_text(&mut self, sheet: SheetKey, at: CellRef) -> Result<Option<Workbook>, LiveError> {
+        let Some(resolved) = self.read_cell_text(sheet, at)? else {
+            return Ok(None);
+        };
+        self.replica.apply_cell_text(sheet, &at.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// Pull a range's text from the relay and mirror the resolved block into the room's replica.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn adopt_range_text(&mut self, sheet: SheetKey, range: RangeRef) -> Result<Option<Workbook>, LiveError> {
+        let Some(resolved) = self.read_range_text(sheet, range)? else {
+            return Ok(None);
+        };
+        self.replica.apply_range_text(sheet, &range.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// Append characters to a cell's text and mirror the resolved string into the room's replica.
+    /// A viewer is refused before anything reaches the relay; the transport checks the same rule.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn append_cell_text(&mut self, sheet: SheetKey, at: CellRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        let id = cell_text_id(sheet, at);
+        let ops = self.draft(&id).append(text);
+        let resolved = self.apply_text(&id, &ops)?;
+        self.replica.apply_cell_text(sheet, &at.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    /// Append a tab-separated block to a range's text and mirror the resolved block into the
+    /// room's replica cells.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn append_range_text(&mut self, sheet: SheetKey, range: RangeRef, text: &str) -> Result<Option<Workbook>, LiveError> {
+        let id = range_text_id(sheet, range);
+        let ops = self.draft(&id).append(text);
+        let resolved = self.apply_text(&id, &ops)?;
+        self.replica.apply_range_text(sheet, &range.a1(), &resolved).map_err(relay_error)?;
+        Ok(Some(self.replica.workbook().clone()))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn draft(&mut self, id: &TextId) -> &mut TextDraft {
+        let replica = self.replica_id;
+        self.drafts.entry(id.clone()).or_insert_with(|| TextDraft::new(id.clone(), replica))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn apply_text(&mut self, id: &TextId, ops: &[TextOp]) -> Result<String, LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        Texts::create(&*self.relay, &self.document, id).map_err(relay_error)?;
+        for op in ops {
+            Texts::apply(&*self.relay, &self.document, id, op).map_err(relay_error)?;
+        }
+        Texts::text(&*self.relay, &self.document, id).map_err(relay_error)
     }
 
     /// Publish the active sheet for this session's presence, when the replica knows its key.
@@ -871,5 +972,57 @@ mod tests {
         // A viewer sees the room but may not share it; the transport refuses the same way.
         let viewer = room(&hub, "vic", Role::View, &Workbook::new());
         assert_eq!(viewer.share(Access::View, None), Err(LiveError::Viewer));
+    }
+
+    #[test]
+    fn a_cell_text_converges_through_the_text_surface() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let _ = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+
+        // Both editors append to the same cell text; the engine orders the runs, neither is lost.
+        assert!(ann.append_cell_text(sheet, at, "hel").expect("ann appends").is_some());
+        assert!(bob.append_cell_text(sheet, at, "lo").expect("bob appends").is_some());
+        let from_ann = ann.read_cell_text(sheet, at).expect("read").expect("a text");
+        let from_bob = bob.read_cell_text(sheet, at).expect("read").expect("a text");
+        assert_eq!(from_ann, from_bob, "both editors read the same merged text");
+        assert!(from_ann == "hello" || from_ann == "lohel", "both runs survive: {from_ann}");
+
+        // A pull mirrors the relay's text into each replica, and the two cells then agree.
+        let ann_doc = ann.adopt_cell_text(sheet, at).expect("pull").expect("a text");
+        let bob_doc = bob.adopt_cell_text(sheet, at).expect("pull").expect("a text");
+        assert_eq!(value(&ann_doc, "A1"), Some(Value::text(from_ann.clone())));
+        assert_eq!(value(&bob_doc, "A1"), Some(Value::text(from_ann)));
+    }
+
+    #[test]
+    fn a_range_text_block_reaches_the_cells() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &Workbook::new());
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let range = RangeRef::parse("A1:B2").expect("a range address");
+        assert!(ann.append_range_text(sheet, range, "x\ty\n1\t2").expect("append").is_some());
+        assert_eq!(ann.read_range_text(sheet, range).expect("read").as_deref(), Some("x\ty\n1\t2"));
+        let adopted = ann.adopt_range_text(sheet, range).expect("pull").expect("a block");
+        assert_eq!(value(&adopted, "A1"), Some(Value::text("x")));
+        assert_eq!(value(&adopted, "B2"), Some(Value::Number(2.0)));
+    }
+
+    #[test]
+    fn a_viewer_may_read_but_not_write_a_text() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let sheet = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
+        let at = CellRef::parse("A1").expect("cell address");
+        ann.append_cell_text(sheet, at, "hi").expect("the editor writes");
+
+        let mut viewer = room(&hub, "vic", Role::View, &Workbook::new());
+        let _ = viewer.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        let sheet = viewer.replica.sheet_key("Sheet1").expect("the first sheet key");
+        assert_eq!(viewer.read_cell_text(sheet, at).expect("read").as_deref(), Some("hi"));
+        assert_eq!(viewer.append_cell_text(sheet, at, "!"), Err(LiveError::Viewer), "a viewer cannot write a text");
     }
 }

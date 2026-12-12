@@ -3,8 +3,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    Access, Body, ConversationError, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, Join, JoinRequest, Joined, Lock,
-    Message, Peer, PeerPresence, PresenceError, Preview, Role, Scope, Sequence, SessionError, SessionId,
+    Access, Body, ConversationError, DocumentId, ElementId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId, Join, JoinRequest, Joined,
+    Lock, Message, Peer, PeerPresence, PresenceError, Preview, ReplicaId, Role, Scope, Sequence, SessionError, SessionId, TextError, TextOp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +119,26 @@ pub(crate) enum Call {
         conversation: String,
         body: String,
     },
+    /// Create a text before the first operation. Only an editor may create or edit text.
+    CreateText {
+        document: String,
+        session: String,
+        text: String,
+    },
+    /// Merge one lock-free character operation. The op carries the causal element id, so order
+    /// and repeats do not matter; the reply is the resolved text.
+    ApplyText {
+        document: String,
+        session: String,
+        text: String,
+        operation: TextOpDto,
+    },
+    /// Read a text's resolved string. A text that was never created is `unknown`.
+    ReadText {
+        document: String,
+        session: String,
+        text: String,
+    },
 }
 
 impl Call {
@@ -139,7 +159,10 @@ impl Call {
             | Call::RevokeGrant { document, .. }
             | Call::Conversation { document, .. }
             | Call::ReadConversation { document, .. }
-            | Call::Post { document, .. } => Some(document),
+            | Call::Post { document, .. }
+            | Call::CreateText { document, .. }
+            | Call::ApplyText { document, .. }
+            | Call::ReadText { document, .. } => Some(document),
             Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
@@ -159,7 +182,10 @@ impl Call {
             | Call::RevokeGrant { session, .. }
             | Call::Conversation { session, .. }
             | Call::ReadConversation { session, .. }
-            | Call::Post { session, .. } => Some(session),
+            | Call::Post { session, .. }
+            | Call::CreateText { session, .. }
+            | Call::ApplyText { session, .. }
+            | Call::ReadText { session, .. } => Some(session),
             Call::Join { .. } | Call::Snapshot { .. } | Call::Arrive { .. } | Call::Open { .. } => None,
         }
     }
@@ -185,6 +211,54 @@ pub(crate) enum BodyDto {
 pub(crate) struct EntryDto {
     pub sequence: u64,
     pub body: BodyDto,
+}
+
+/// One character position on the wire. The element id is the causal name the engine merges by,
+/// never a byte offset.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct ElementDto {
+    pub replica: u64,
+    pub counter: u64,
+}
+
+/// One `craft_live::TextOp` on the wire. An insert carries one scalar; a multi-character edit is a
+/// run of these, so the engine's causal merge applies unchanged.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum TextOpDto {
+    Insert { id: ElementDto, after: Option<ElementDto>, text: String },
+    Delete { id: ElementDto },
+}
+
+impl TextOpDto {
+    pub(crate) fn of(op: &TextOp) -> TextOpDto {
+        match *op {
+            TextOp::Insert { id, after, text } => TextOpDto::Insert { id: element_out(id), after: after.map(element_out), text: text.to_string() },
+            TextOp::Delete { id } => TextOpDto::Delete { id: element_out(id) },
+        }
+    }
+
+    pub(crate) fn to_op(&self) -> Result<TextOp, String> {
+        match self {
+            TextOpDto::Insert { id, after, text } => {
+                let mut scalars = text.chars();
+                let scalar = scalars.next().ok_or_else(|| "an inserted text is one scalar".to_owned())?;
+                if scalars.next().is_some() {
+                    return Err("an inserted text is one scalar".to_owned());
+                }
+                Ok(TextOp::Insert { id: element_in(*id), after: after.map(element_in), text: scalar })
+            }
+            TextOpDto::Delete { id } => Ok(TextOp::Delete { id: element_in(*id) }),
+        }
+    }
+}
+
+fn element_out(id: ElementId) -> ElementDto {
+    ElementDto { replica: id.replica.0, counter: id.counter }
+}
+
+fn element_in(dto: ElementDto) -> ElementId {
+    ElementId { replica: ReplicaId(dto.replica), counter: dto.counter }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -318,6 +392,11 @@ pub(crate) enum Reply {
     Posted {
         message: MessageDto,
     },
+    /// A text's resolved string after a create/apply/read. The opaque `TextState` never crosses
+    /// the wire: the engine merges the operations, and only the reading is shared.
+    Text {
+        text: String,
+    },
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> String {
@@ -441,6 +520,14 @@ pub(crate) fn conversation_error_kind(error: &ConversationError) -> &'static str
         ConversationError::Unsupported => "unsupported",
         ConversationError::Unknown => "unknown",
         ConversationError::Refused => "refused",
+    }
+}
+
+pub(crate) fn text_error_kind(error: &TextError) -> &'static str {
+    match error {
+        TextError::Absent => "absent",
+        TextError::Unknown => "unknown",
+        TextError::Invalid => "invalid",
     }
 }
 
