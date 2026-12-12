@@ -508,3 +508,28 @@ accepts the push without the `workflow` scope.
 Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
 (b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
 each drift repeats the command-file conflicts while the line has no merge parent.
+
+## 55. `main` drift to `a13d6261` on the truth line (2026-12-12)
+
+`origin/main` moved `03dafaa5` → `a13d6261` (two commits, `#5352`/`#5353`: README cross-links to
+the public Craft apps; +7 lines, `README.md` only). The truth branch carries it as the usual
+single-parent content commit `3959cf1d` (parent `092c01d3`): tree = `origin/main` plus the
+adapter, engine, model, xlsx, docs and `xtask` files of the truth line; `.github` is
+byte-identical to the branch base (`git diff 640fbf22 3959cf1d -- .github` empty), so the fork
+accepts the push without the `workflow` scope. Against its parent the commit changes only
+`README.md` +7 lines.
+
+- No conflicts: main changed only `README.md`, which the truth line did not own (truth's README
+  equals `03dafaa5`), so it takes main verbatim; `Cargo.lock`, the crates (collab-adapter,
+  engine, model, xlsx), docs and `xtask` keep the truth versions unchanged.
+- Gate on `3959cf1d` with the accepted pins (`CRAFT_FONTS_DIR=$HOME/craft-fonts`,
+  `CRAFT_I18N_DIR=$HOME/craft-i18n`): `cargo xtask ci` **all 10 steps passed** — i18n-report,
+  fmt, clippy, test (0 failed), doctest, assets (40/40), layers (20 crates, no violations),
+  wasm, parity (282/296), keytips.
+- Push: `fork:collab/integration` `092c01d3..3959cf1d` accepted.
+- `#5230` is untouched at `c67cb589` (MERGEABLE since the 2026-12-12 sweep, 13 threads
+  resolved); `#5216` (`db583657`) and `#15` (`gate/increment11`) are unchanged.
+
+Queue: (a) session contracts in `craft-libs` when the revision merges, then per-user history;
+(b) `#5230` manual merge or a workflow-scoped rebase; (c) keep truth green on the next drift —
+each drift repeats the command-file conflicts while the line has no merge parent.
