@@ -1030,3 +1030,34 @@ base.
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
 workflow-scoped rebase; (c) the next RFC-0020 slice.
+
+## 73. Increment 25: the client's text sequence is the shared craft-crdt engine (2026-12-12)
+
+Increment 25 puts the shared `craft-crdt` backend behind the adapter's `Texts` address instead of
+a local `RgaEngine` list (storytold/craft-libs#8201, rev `269f4327`; truth line
+`collab/integration`, code `c0bf711b`).
+
+- **Store.** `TextStore` is `craft_crdt::CrdtTexts` behind the document binding: one replicated
+  character sequence per text, children ordered by `ElementId`, a repeated operation id a no-op,
+  a delete a tombstone. `create`/`apply`/`state`/`text` delegate, so the opaque `TextState` token
+  stays in step with the contract's reference engine and the app reads text only.
+- **Behaviour kept.** `gridcraft:cell/<sheet>/<A1>` and `gridcraft:range/<sheet>/<A1:B2>` still
+  name the text; another document's id is refused `Unknown` before the engine sees it; op-id
+  de-duplication is the shared engine's; per-user history never names a text, so undo/redo is
+  unchanged. The structural image check is untouched.
+- **Pin.** `craft-live` and `craft-crdt` are both `copoka/craft-libs` `feat/live-relay-crdt` rev
+  `269f4327`; `crates/live` is byte-identical to `bd573ed6` (#8139/#8201); re-pin later.
+- **Tests.** Adapter conformance 67 (66 before:
+  `concurrent_inserts_inside_a_deleted_run_and_a_range_block_survive_the_shared_engine` — bob's
+  insert inside ann's run survives her re-entry in a cell and in a range block, both stores
+  converge in any order, a replay does not duplicate, the mirror moves no version). Server
+  integration 26 (25 before: per-user undo after a multi-part snapshot catch-up lands on the next
+  ordered version, leaves the lock-free text and the peers' cells alone). Adapter unit 4 unchanged.
+- **Drift.** `origin/main` `b118cb30` (19 commits, 9 files under `crates/{engine,functions}`, no
+  workflow file) content-merged as `a992797e`; `.github` stays on the branch base.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5731 tests run / 5731 passed, 0 failed, 5 skipped; parity
+  282/296). Pushed to `fork:collab/integration`; `#5230` (`c67cb589`) and `#5216` untouched.
+
+Queue: (a) re-pin `craft-live`/`craft-crdt` when `craft-libs#8139`/`#8201` merge; (b) `#5230`
+manual merge or a workflow-scoped rebase; (c) the next RFC-0020 slice.
