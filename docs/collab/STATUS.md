@@ -772,3 +772,34 @@ Drift task `gridcraft-main-drift-20261212e` on truth `collab/integration` `384fb
 
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual
 merge or a workflow-scoped rebase; (c) the next RFC-0020 increment.
+
+## 64. Increment 18: one-time-key invites on the relay (2026-12-12)
+
+Increment 18 gives the room RFC-0020's invite surface on the relay (truth line `collab/integration`, code head `9765edac`).
+
+- **Contract.** `LiveRelay` implements `craft_live::Invites` over the same authoritative state as
+  `Session`/`Presence`, so there is no second backend and no new contract surface: `Invite`,
+  `InviteKey`, `Preview`, `Grant` and `OpenOutcome` are the pinned `bd573ed6` shapes.
+- **Mint.** `mint` returns the public invite and an opaque 128-bit one-time key (two freshly
+  seeded `RandomState`s, never derived from the document or a counter), with an optional absolute
+  expiry.
+- **Preview and redeem.** `arrive` previews document, access, expiry and `redeemable` and never
+  consumes the key; a redeemed, revoked or expired link still previews its room. `open` redeems
+  atomically: one winner, a second redeemer gets `AlreadyRedeemed`, and a same-redeemer retry
+  replays the same `Grant` (`OpenOutcome::Replayed`), so a lost response is safe to retry.
+- **Revoke and expire.** `revoke` kills an unredeemed key and leaves an issued grant alone;
+  `revoke_grant` is the separate call that ends that access. An `open` after expiry is `Expired`.
+  `LiveRelay::advance_ms` moves the relay clock, so lock TTL and invite expiry are deterministic in a test.
+- **Scope.** The trait carries no session, so the relay cannot enforce "only an editor mints":
+  authorization stays on the transport (a mint must arrive on an `Edit` session) and the host owns
+  the sharing UI. Wiring the calls over the WebSocket (with the guest `arrive`/`open` path that
+  needs no account) and the app surface are the next slice; `craft-live` stays pinned `bd573ed6`.
+- **Tests.** Four relay cases: preview-then-redeem with one winner and an idempotent retry;
+  revoke of a key versus a grant; expiry after `advance_ms`; an unknown key/id refusal. Server
+  integration 12 (8 before); adapter conformance 62 and room 7 unchanged.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5668 tests, 0 failed, 5 skipped; parity 282/296).
+  `fork:collab/integration` pushed; `#5230` (`c67cb589`) untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) `#5230` manual merge or a
+workflow-scoped rebase; (c) the invite transport and host sharing surface, then `Conversations`.

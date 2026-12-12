@@ -370,6 +370,34 @@ joining a room with history adopts the room's document rather than its own file.
 | engine/model/calc hooks | app-side policy; the equivalent of `apply_remote`/`apply_values` is this crate's commit path for now. |
 | `ui-egui` glue | presence rendering and the viewer gate; the widget comes from the contracts slice. |
 
+## Increment 18 in this branch: one-time-key invites on the relay
+
+`LiveRelay` now implements `craft_live::Invites` over the same authoritative state, so a room can
+share a document without minting a second backend:
+
+- `mint` returns the public `Invite` and an opaque one-time `InviteKey` (128 bits from a freshly
+  seeded `RandomState`, never derived from the document or the counter), with an optional absolute
+  expiry.
+- `arrive` previews the link — document, access, expiry and `redeemable` — and never consumes it.
+  A redeemed, revoked or expired invite still previews its room, with `redeemable = false`.
+- `open` redeems atomically: exactly one redeemer wins; a second redeemer is `AlreadyRedeemed`,
+  and a retry by the same redeemer replays the same `Grant` (`OpenOutcome::Replayed`) instead of
+  issuing a second one.
+- `revoke` kills an unredeemed key but leaves a grant already issued untouched; `revoke_grant` is
+  the separate call that ends that access. An expired key refuses redemption with `Expired`.
+- `LiveRelay::advance_ms` moves the relay clock so lock TTL and invite expiry are deterministic in
+  a test; the transport does not drive it.
+
+The trait carries no session, so the relay cannot enforce "only an editor mints": authorization
+stays on the transport (a mint request must arrive on an `Edit` session) and the host owns the
+mint/arrive/open UI. Wiring the calls over the WebSocket (with the guest path for `arrive`/`open`
+that needs no account) and the app's sharing surface are the next slice; the contract traits are
+unchanged and `craft-live` stays pinned at `bd573ed6`.
+
+Scale in increment 18: four relay cases over one `LiveRelay` — preview-then-redeem with a single
+winner and an idempotent retry, revoke of a key versus a grant, expiry after `advance_ms`, and an
+unknown key/id refusal.
+
 ## Next increments
 
 1. ~~Contracts land in `craft-libs`; add the session trait and pin one revision (house rule 10).~~
@@ -386,3 +414,10 @@ joining a room with history adopts the room's document rather than its own file.
    relay hands a resume below the compaction point a `Snapshot` before the tail. A snapshot is
    larger than one change set, so the transport's frame limit (16 MiB) bounds the largest room a
    single snapshot can catch up.
+6. ~~Poll the room on its admitted session and lift the one-frame snapshot ceiling.~~ Done in
+   increment 17: `LiveRelay::subscribe` serves the tail on an admitted session (`Call::Subscribe`/
+   `Reply::Tail`, `RemoteSession::subscribe`), and a snapshot above one part is split with a
+   version/index/total header and reassembled before it applies.
+7. ~~Give the room one-time-key invites behind `craft_live::Invites`.~~ Done in increment 18 on
+   the relay; the transport calls and the host sharing surface are the next slice. `Conversations`
+   (surface 3) and the `Texts` path (surface 4) remain; this adapter still has no text path.
