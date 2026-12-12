@@ -51,6 +51,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // App-side live-collaboration seam: typed change sets applied to a workbook. It sits above
     // the document crates and below the engine and UI that will drive it.
     ("collab-adapter", Class::Layer(4)),
+    // The authoritative room and its WebSocket/JWT transport: above the adapter, below the app.
+    ("collab-server", Class::Layer(5)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later). Each chain is separate:

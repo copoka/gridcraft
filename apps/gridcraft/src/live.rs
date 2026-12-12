@@ -12,9 +12,9 @@
 //! - **presence** is latest-wins per peer and kind, published only when the value changes; the
 //!   panel reads the relay's snapshot.
 //!
-//! The relay is `craft_live::MockHub`: the in-process implementation the contract ships for early
-//! adapters. The transport (WebSocket, JWT) is a later increment and the envelope is the adapter's
-//! `ChangeSet`; nothing here invents a protocol.
+//! The backend is the WebSocket/JWT relay in `gridcraft-collab-server`; the in-process
+//! `MockHub` remains only in this module's tests. The envelope is the adapter's `ChangeSet`
+//! carried in contract entries, and nothing here invents a protocol.
 //!
 //! Limits of this increment, on purpose: cell values, formulas and sheet structure travel; cell
 //! formatting, pictures, merges and Python cells do not (a text value that the formula bar would
@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use craft_live::{DocumentId, Join, JoinRequest, Presence as PresenceContract, Role, Sequence, Session as SessionContract, SessionId};
 use gridcraft_collab_adapter::{CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError};
+use gridcraft_collab_server::command_tail;
 use gridcraft_engine::core::parse::parse_input;
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::{Cell, Workbook};
@@ -83,9 +84,13 @@ pub(crate) struct Tick {
     pub published: bool,
 }
 
+/// What the room needs from a relay: the two contract traits it is written against.
+pub(crate) trait Relay: SessionContract + PresenceContract {}
+impl<T: SessionContract + PresenceContract> Relay for T {}
+
 /// The live room: one replica in step with a `craft_live::Session`.
 pub(crate) struct LiveRoom {
-    hub: Arc<craft_live::MockHub>,
+    relay: Arc<dyn Relay>,
     document: DocumentId,
     session: SessionId,
     actor: String,
@@ -103,9 +108,11 @@ impl LiveRoom {
     /// Join a room. An editor starts the room from `workbook` when the room is fresh and adopts
     /// the room's document when it already has history; a viewer always adopts the room's
     /// document (a fresh room has none until an editor publishes).
-    pub fn connect(hub: Arc<craft_live::MockHub>, document: DocumentId, actor: &str, role: Role, workbook: &Workbook) -> Result<LiveRoom, LiveError> {
+    pub fn connect(relay: Arc<dyn Relay>, document: DocumentId, actor: &str, role: Role, workbook: &Workbook) -> Result<LiveRoom, LiveError> {
         let request = JoinRequest { display: actor.to_owned(), role, resume: Join::New };
-        let joined = SessionContract::join(&*hub, &document, &request).map_err(relay_error)?;
+        let joined = SessionContract::join(&*relay, &document, &request).map_err(relay_error)?;
+        // The relay resolves the role from the token; the request role was only a hint.
+        let role = joined.peer.role;
         let mut replica = Replica::blank(actor, role);
         let pending;
         if role.can_write() {
@@ -113,22 +120,22 @@ impl LiveRoom {
                 let next = replica.next_sheet_key().0;
                 let ops = diff(replica.workbook(), replica.sheet_keys(), next, workbook);
                 if !ops.is_empty() {
-                    replica.submit(&*hub, &document, &joined.session, actor, ops).map_err(submit_error)?;
+                    replica.submit(&*relay, &document, &joined.session, actor, ops).map_err(submit_error)?;
                 }
                 pending = None;
             } else {
-                replica.apply_entries(&joined.tail).map_err(entries_error)?;
+                replica.apply_entries(&command_tail(&joined.tail)).map_err(entries_error)?;
                 pending = Some(replica.workbook().clone());
             }
         } else {
             if !joined.tail.is_empty() {
-                replica.apply_entries(&joined.tail).map_err(entries_error)?;
+                replica.apply_entries(&command_tail(&joined.tail)).map_err(entries_error)?;
             }
             // A viewer shows the room's copy; it never feeds its own file back.
             pending = Some(replica.workbook().clone());
         }
         Ok(LiveRoom {
-            hub,
+            relay,
             document,
             session: joined.session,
             actor: actor.to_owned(),
@@ -156,7 +163,7 @@ impl LiveRoom {
         }
         self.link = Link::Connecting;
         let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::Session(self.session.clone()) };
-        match SessionContract::join(&*self.hub, &self.document, &request) {
+        match SessionContract::join(&*self.relay, &self.document, &request) {
             Ok(joined) => {
                 self.session = joined.session;
                 self.link = Link::Live;
@@ -209,14 +216,14 @@ impl LiveRoom {
         // Pump: a poll session joins after the held version and is dropped again; the ordered
         // tail is all this contract exposes without a subscription.
         let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::After(Sequence(self.replica.version())) };
-        let poll = SessionContract::join(&*self.hub, &self.document, &request).map_err(relay_error)?;
+        let poll = SessionContract::join(&*self.relay, &self.document, &request).map_err(relay_error)?;
         let tail = poll.tail.clone();
-        if let Err(error) = SessionContract::leave(&*self.hub, &self.document, &poll.session) {
+        if let Err(error) = SessionContract::leave(&*self.relay, &self.document, &poll.session) {
             // The tail is still the relay's answer; a failed leave only leaves an idle session.
             let _ = error;
         }
         if !tail.is_empty() {
-            let applied = self.replica.apply_entries(&tail).map_err(entries_error)?;
+            let applied = self.replica.apply_entries(&command_tail(&tail)).map_err(entries_error)?;
             if applied.iter().any(|step| !step.duplicate) {
                 return Ok(Tick { applied: Some(self.replica.workbook().clone()), published: false });
             }
@@ -231,7 +238,7 @@ impl LiveRoom {
             return Err(LiveError::Viewer);
         }
         let actor = self.actor.clone();
-        self.replica.submit(&*self.hub, &self.document, &self.session, &actor, ops).map_err(submit_error)?;
+        self.replica.submit(&*self.relay, &self.document, &self.session, &actor, ops).map_err(submit_error)?;
         Ok(Tick { applied: None, published: true })
     }
 
@@ -244,14 +251,18 @@ impl LiveRoom {
             return Ok(());
         }
         let (kind, payload) = value.to_payload().map_err(|error| LiveError::Relay(error.to_string()))?;
-        PresenceContract::publish(&*self.hub, &self.document, &self.session, &kind, payload).map_err(relay_error)?;
+        PresenceContract::publish(&*self.relay, &self.document, &self.session, &kind, payload).map_err(relay_error)?;
         self.announced.insert(value.kind(), value);
         Ok(())
     }
 
     /// Everyone the relay reports, one row per peer, with the place from their newest presence.
+    /// A link that is not live asks the relay nothing, so a down socket cannot stall the panel.
     pub fn participants(&self) -> Vec<Participant> {
-        let Ok(snapshot) = PresenceContract::snapshot(&*self.hub, &self.document) else {
+        if self.link != Link::Live {
+            return Vec::new();
+        }
+        let Ok(snapshot) = PresenceContract::snapshot(&*self.relay, &self.document) else {
             return Vec::new();
         };
         // One row per peer, with the most telling place (cursor over selection over sheet).
@@ -302,6 +313,16 @@ pub(crate) fn config_from_env() -> Option<(DocumentId, String, Role)> {
         _ => Role::Edit,
     };
     Some((DocumentId::new(document.to_owned()), actor, role))
+}
+
+/// The relay this client dials: a WebSocket URL and the cabinet-issued token. Both are required;
+/// without them the app stays single-user rather than opening an in-process room.
+pub(crate) fn transport_from_env() -> Option<(String, String)> {
+    let url = std::env::var("GRIDCRAFT_LIVE_URL").ok()?;
+    let url = url.trim();
+    let token = std::env::var("GRIDCRAFT_LIVE_TOKEN").ok()?;
+    let token = token.trim();
+    (!url.is_empty() && !token.is_empty()).then(|| (url.to_owned(), token.to_owned()))
 }
 
 /// Which presence kind names a place best when a peer holds several.

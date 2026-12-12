@@ -1,0 +1,25 @@
+[package]
+name = "gridcraft-collab-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "GridCraft live room: the authoritative replica, the ordered journal and the WebSocket/JWT transport"
+
+[lints]
+workspace = true
+
+[dependencies]
+gridcraft-collab-adapter = { workspace = true }
+craft-live = { workspace = true }
+base64 = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+web-time = { workspace = true }
+
+[dev-dependencies]
+gridcraft-core = { workspace = true }

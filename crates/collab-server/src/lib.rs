@@ -1,0 +1,43 @@
+//! The authoritative half of a GridCraft live room and its WebSocket/JWT transport.
+//!
+//! [`LiveRelay`] is RFC-0020 (`craft-live`) over one authoritative
+//! [`Replica`](gridcraft_collab_adapter::Replica): a join receives the ordered tail as
+//! `Body::Frame` entries, a command is sequenced with the relay's role, and presence is opaque.
+//! [`Server`] is the RFC 6455 host behind HS256 JWT; [`RemoteSession`] is the client half. Signing
+//! and issuance stay with the cabinet, [`sign`] exists for hosts and tests.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
+pub mod auth;
+mod client;
+mod protocol;
+mod relay;
+mod server;
+mod wire;
+
+pub use auth::{APP, AuthError, Claims, sign, verify};
+pub use client::{ClientError, RemoteSession};
+pub use relay::LiveRelay;
+pub use server::Server;
+
+use craft_live::{Body, Entry, Frame, Scope};
+
+/// Re-wrap a relay's `Body::Frame` tail in the adapter's command envelope. The frame bytes are the
+/// same JSON `ChangeSet` a client submits; a command entry passes through unchanged.
+pub fn command_tail(tail: &[Entry]) -> Vec<Entry> {
+    tail.iter()
+        .map(|entry| match &entry.body {
+            Body::Frame(frame) => Entry {
+                sequence: entry.sequence,
+                body: Body::Command { scope: Scope::new(gridcraft_collab_adapter::CHANGE_SCOPE), payload: frame.bytes().to_vec() },
+            },
+            _ => entry.clone(),
+        })
+        .collect()
+}
+
+/// The frame a committed change set travels as in a relay tail.
+pub(crate) fn frame_of(change: &gridcraft_collab_adapter::ChangeSet) -> Option<Frame> {
+    serde_json::to_vec(change).ok().map(Frame::new)
+}

@@ -90,9 +90,18 @@ impl App {
         if self.live.is_none() {
             let Some((document, actor, role)) = live::config_from_env() else { return };
             let Some((uid, workbook)) = self.app.session.active().map(|doc| (doc.uid, doc.wb.clone())) else { return };
-            // The relay is the contract's in-process hub: the transport is a later increment.
-            let hub = Arc::new(craft_live::MockHub::new());
-            match live::LiveRoom::connect(hub, document, &actor, role, &workbook) {
+            let Some((url, token)) = live::transport_from_env() else {
+                log::warn!("collab: GRIDCRAFT_LIVE_URL/GRIDCRAFT_LIVE_TOKEN are not set; no room is opened");
+                return;
+            };
+            let relay: Arc<dyn live::Relay> = match gridcraft_collab_server::RemoteSession::connect(&url, &token, document.clone()) {
+                Ok(session) => Arc::new(session),
+                Err(error) => {
+                    log::warn!("collab: the relay refused the connection: {error}");
+                    return;
+                }
+            };
+            match live::LiveRoom::connect(relay, document, &actor, role, &workbook) {
                 Ok(room) => {
                     self.live = Some(room);
                     self.live_doc = uid;

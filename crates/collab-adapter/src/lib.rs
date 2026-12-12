@@ -1047,7 +1047,7 @@ impl Replica {
     /// sequenced the set past the document's next position, nothing is applied: the set is
     /// already in the relay history, and the caller replays the missing tail (or reloads a
     /// [`Commit`] snapshot) before continuing. The role is checked here and again by the relay.
-    pub fn submit<S: Session>(
+    pub fn submit<S: Session + ?Sized>(
         &mut self,
         relay: &S,
         document: &DocumentId,

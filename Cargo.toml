@@ -25,6 +25,7 @@ gridcraft-chart = { path = "crates/chart" }
 gridcraft-engine = { path = "crates/engine" }
 gridcraft-ui-egui = { path = "crates/ui-egui" }
 gridcraft-collab-adapter = { path = "crates/collab-adapter" }
+gridcraft-collab-server = { path = "crates/collab-server" }
 gridcraft-mcp = { path = "crates/mcp" }
 gridcraft-pdf = { path = "crates/pdf" }
 gridcraft-math = { path = "crates/math" }
@@ -78,6 +79,11 @@ web-time = "1.1.0"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 quick-xml = "0.42"
+# The live transport: RFC 6455 framing and HS256 JWT verification. The digests below are the
+# workspace's existing sha1/sha2; base64 and hmac are already in the lock file through other
+# dependencies and the server crate names them directly.
+base64 = "0.22"
+hmac = "0.13"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 sha2 = { version = "0.11", default-features = false }
 # Verifying SHA-1 iterated protection hashes (`crates/model/src/password.rs`).

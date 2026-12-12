@@ -1,0 +1,240 @@
+//! The WebSocket/JWT host side: one text frame is one JSON request, one reply. A closing socket
+//! keeps the session so a reconnect under the same cabinet `sid` resumes from its acknowledged
+//! version.
+
+use std::io::{ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::UNIX_EPOCH;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use craft_live::{DocumentId, Presence, Session, SessionId};
+use sha1::{Digest, Sha1};
+
+use crate::auth::{self, Claims};
+use crate::protocol::{self, Call, Reply, Request, Response, Resume};
+use crate::relay::LiveRelay;
+use crate::wire::{read_frame, read_head, write_frame};
+
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub struct Server {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Server {
+    /// Bind a loopback listener and serve `relay` until the handle is dropped or shut down.
+    pub fn serve(relay: LiveRelay, document: DocumentId, secret: Vec<u8>) -> std::io::Result<Server> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let relay = Arc::new(relay);
+        let secret = Arc::new(secret);
+        let document = Arc::new(document.as_str().to_owned());
+        let flag = shutdown.clone();
+        thread::Builder::new().name("gridcraft-collab-server".into()).spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (relay, secret, document) = (relay.clone(), secret.clone(), document.clone());
+                        let _ = thread::Builder::new().name("gridcraft-collab-link".into()).spawn(move || {
+                            if let Ok(probe) = stream.try_clone()
+                                && let Ok(claims) = handshake(probe, &secret, &document)
+                            {
+                                links(stream, &relay, &claims);
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        })?;
+        Ok(Server { addr, shutdown })
+    }
+
+    pub fn url(&self) -> String {
+        format!("ws://{}/", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+fn handshake(mut stream: TcpStream, secret: &[u8], document: &str) -> Result<Claims, ()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let head = read_head(&mut stream).map_err(|_| ())?;
+    let mut lines = head.lines();
+    let request = lines.next().ok_or(())?;
+    let mut parts = request.split_whitespace();
+    let (Some("GET"), Some(target), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return Err(()) };
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    let header = |name: &str| headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+    let key = header("sec-websocket-key").ok_or(())?;
+    let token = header("authorization").and_then(|value| value.strip_prefix("Bearer ")).map(str::to_owned).or_else(|| query_token(target));
+    let Some(token) = token else {
+        let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Err(());
+    };
+    let claims = auth::verify(&token, secret, now_seconds(), document).map_err(|_| {
+        let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    })?;
+    let accept = STANDARD.encode(Sha1::digest(format!("{key}{GUID}").as_bytes()));
+    let response = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    write_head(&mut stream, &response).map_err(|_| ())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    Ok(claims)
+}
+
+fn write_head(stream: &mut TcpStream, head: &str) -> std::io::Result<()> {
+    stream.write_all(head.as_bytes())
+}
+
+fn query_token(target: &str) -> Option<String> {
+    target.split_once('?')?.1.split('&').find_map(|pair| pair.strip_prefix("token=").map(str::to_owned))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods, reason = "the socket server is native-only; JWT `exp` needs the wall clock")]
+fn now_seconds() -> u64 {
+    web_time::SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_seconds() -> u64 {
+    0
+}
+
+fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims) {
+    loop {
+        match read_frame(&mut stream, true) {
+            Ok(Some((0x1 | 0x2, payload))) => {
+                let Ok(text) = std::str::from_utf8(&payload) else { break };
+                let Ok(request) = serde_json::from_str::<Request>(text) else { break };
+                let Ok(bytes) = serde_json::to_vec(&dispatch(relay, claims, request)) else { break };
+                if write_frame(&mut stream, 0x1, &bytes, false).is_err() {
+                    break;
+                }
+            }
+            Ok(Some((0x8, _))) => {
+                let _ = write_frame(&mut stream, 0x8, &[], false);
+                break;
+            }
+            Ok(Some((0x9, payload))) => {
+                if write_frame(&mut stream, 0xA, &payload, false).is_err() {
+                    break;
+                }
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request) -> Response {
+    let id = request.id;
+    let document = DocumentId::new(request.call.document().to_owned());
+    if document.as_str() != claims.doc {
+        return failed(id, "wrong_doc", "the request is for another document");
+    }
+    if let Some(session) = request.call.session()
+        && !relay.admits(&SessionId::new(session), &claims.sid)
+    {
+        return failed(id, "unknown_session", "this session belongs to another connection");
+    }
+    if let Call::Join { resume: Resume::Session { session }, .. } = &request.call
+        && !relay.admits(&SessionId::new(session.clone()), &claims.sid)
+    {
+        return failed(id, "unknown_session", "this session belongs to another connection");
+    }
+    let result = match request.call {
+        Call::Join { .. } => join(relay, claims, &request.call),
+        Call::Acquire { session, scope, ttl_ms, .. } => relay
+            .acquire(&document, &SessionId::new(session), &craft_live::Scope::new(scope), ttl_ms)
+            .map(|lock| Reply::Lock {
+                scope: lock.scope.as_str().to_owned(),
+                session: lock.session.as_str().to_owned(),
+                expires_in_ms: lock.expires_in_ms,
+            })
+            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        Call::Refresh { session, scope, ttl_ms, .. } => relay
+            .refresh(&document, &SessionId::new(session), &craft_live::Scope::new(scope), ttl_ms)
+            .map(|lock| Reply::Lock {
+                scope: lock.scope.as_str().to_owned(),
+                session: lock.session.as_str().to_owned(),
+                expires_in_ms: lock.expires_in_ms,
+            })
+            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        Call::Release { session, scope, .. } => relay
+            .release(&document, &SessionId::new(session), &craft_live::Scope::new(scope))
+            .map(|()| Reply::Done)
+            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        Call::Submit { session, body, .. } => protocol::body_in(&body).map_err(|message| ("invalid", message)).and_then(|body| {
+            relay
+                .submit(&document, &SessionId::new(session), body)
+                .map(|sequence| Reply::Sequence { sequence: sequence.0 })
+                .map_err(|error| (protocol::error_kind(&error), error.to_string()))
+        }),
+        Call::Leave { session, .. } => Session::leave(relay, &document, &SessionId::new(session))
+            .map(|()| Reply::Done)
+            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        Call::Publish { session, kind, payload, .. } => protocol::decode(&payload).map_err(|message| ("invalid", message)).and_then(|payload| {
+            relay
+                .publish(&document, &SessionId::new(session), &kind, payload)
+                .map(|()| Reply::Done)
+                .map_err(|error| (protocol::presence_kind(&error), "the presence frame was refused".to_owned()))
+        }),
+        Call::Snapshot { .. } => relay
+            .snapshot(&document)
+            .map(|peers| Reply::Presence { peers: peers.iter().map(protocol::presence_out).collect() })
+            .map_err(|error| (protocol::presence_kind(&error), "the presence snapshot was refused".to_owned())),
+        Call::PresenceLeave { session, .. } => Presence::leave(relay, &document, &SessionId::new(session))
+            .map(|()| Reply::Done)
+            .map_err(|error| (protocol::presence_kind(&error), "the presence leave was refused".to_owned())),
+    };
+    match result {
+        Ok(reply) => Response::Ok { id, reply },
+        Err((kind, message)) => failed(id, kind, &message),
+    }
+}
+
+fn join(relay: &LiveRelay, claims: &Claims, call: &Call) -> Result<Reply, (&'static str, String)> {
+    let (document, mut request) = protocol::join_in(call).map_err(|message| ("invalid", message))?;
+    request.role = claims.role;
+    let joined = relay.join(&document, &request).map_err(|error| (protocol::error_kind(&error), error.to_string()))?;
+    relay.bind(&joined.session, &claims.sid);
+    Ok(protocol::joined_out(&joined))
+}
+
+fn failed(id: u64, kind: &str, message: &str) -> Response {
+    Response::Error { id, kind: kind.to_owned(), message: message.to_owned() }
+}
+
+/// Resolve a `ws://host:port/path` target for the client.
+pub(crate) fn target(url: &str) -> Result<(String, SocketAddr, String), String> {
+    let rest = url.strip_prefix("ws://").ok_or_else(|| "only ws:// is dialed here".to_owned())?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_owned()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().map_err(|_| "the port is not a number".to_owned())?),
+        None => (authority, 80),
+    };
+    let addr = (host, port).to_socket_addrs().map_err(|error| error.to_string())?.next().ok_or_else(|| "the host does not resolve".to_owned())?;
+    Ok((host.to_owned(), addr, path))
+}

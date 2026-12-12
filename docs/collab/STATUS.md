@@ -653,3 +653,30 @@ parity 282/296).
 Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) the room transport
 (`MockHub` → WebSocket/JWT with journal and snapshots); (c) `#5230` manual merge or a
 workflow-scoped rebase.
+
+## 60. Increment 15: the room over the transport (2026-12-12)
+
+Increment 15 replaces the app's in-process relay with the WebSocket/JWT transport. Truth line
+`collab/integration`, parent `d9928ad5`.
+
+- **Server half** (`crates/collab-server`, layer 5): `LiveRelay` implements `craft_live::Session`
+  and `Presence` over one authoritative `Replica`: sessions and locks, relay-assigned versions, a
+  bounded journal handed out as `Body::Frame` entries, reconnect from the session's acknowledged
+  version, and ephemeral presence. `Server` is the RFC 6455 host behind HS256 JWT (`sub`, `app`,
+  `doc`, `role`, `sid`, `exp`): a missing or bad token is refused at the handshake, the token's
+  role and cabinet session are authoritative, and closing a socket keeps the session for a resume.
+  `RemoteSession` is the client half over the same traits.
+- **App**: `apps/gridcraft/src/live.rs` talks to a `Relay` trait object. The non-test path dials
+  `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN` and takes the role the relay grants; `MockHub`
+  remains only in the room's tests. The adapter API gains only `S: Session + ?Sized` on
+  `Replica::submit`; the change-set envelope is unchanged.
+- **Tests (3 transport).** Two clients over one socket converge (tails at 0 and 1); a reconnect
+  replays the acknowledged tail as duplicates without moving the version, and the next resume is
+  empty; missing, malformed, foreign-signature and wrong-document tokens are refused.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5655 tests, 0 failed, 5 skipped; parity 282/296).
+  `fork:collab/integration` pushed; `#5230` untouched.
+
+Queue: (a) re-pin `craft-live` when `craft-libs#8139` merges; (b) widen the feed (formatting,
+merges, pictures, Python) and add journal snapshots/compaction; (c) `#5230` manual merge or a
+workflow-scoped rebase.
