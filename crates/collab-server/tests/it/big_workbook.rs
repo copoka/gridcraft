@@ -75,8 +75,7 @@ fn seed_ops(data: SheetKey, calc: SheetKey, log: SheetKey) -> Vec<Op> {
         ops.push(cell(calc, row, 4, &((row as f64).sqrt()).to_string()));
         ops.push(cell(calc, row, 5, &format!("=E{at}*2")));
         for col in 0..10u32 {
-            let input =
-                if col % 2 == 0 { ((row as f64) * (col as f64 + 1.0) % 997.0).to_string() } else { format!("log-{row}-{col}") };
+            let input = if col % 2 == 0 { ((row as f64) * (col as f64 + 1.0) % 997.0).to_string() } else { format!("log-{row}-{col}") };
             ops.push(cell(log, row, col, &input));
         }
     }
@@ -260,9 +259,7 @@ fn the_ten_thousand_row_workbook_lives_in_a_socket_room() {
 
     // A second set moves the compaction point above the seed, so the seed is the snapshot.
     let started = Instant::now();
-    ann_replica
-        .submit(&ann, &document, &ann_session, "ann", vec![cell(data, 0, 10, "open")])
-        .expect("the room moves past the seed");
+    ann_replica.submit(&ann, &document, &ann_session, "ann", vec![cell(data, 0, 10, "open")]).expect("the room moves past the seed");
     let compaction_ms = ms(started.elapsed());
     assert_eq!(ann_replica.version(), 2);
     assert_eq!(ann_replica.value(data, "K1"), Some(Value::text("open")), "the seed kept its sheets");
@@ -337,9 +334,7 @@ fn the_ten_thousand_row_workbook_lives_in_a_socket_room() {
 
     // --- a dropped link: bob goes away, ann keeps writing, bob's session resumes on the tail
     bob.reconnect().expect("bob's socket dials again");
-    ann_replica
-        .submit(&ann, &document, &ann_session, "ann", vec![cell(log, 1, 12, "late-1")])
-        .expect("ann's set is sequenced while bob is away");
+    ann_replica.submit(&ann, &document, &ann_session, "ann", vec![cell(log, 1, 12, "late-1")]).expect("ann's set is sequenced while bob is away");
     assert_eq!(ann_replica.version(), 6);
     let started = Instant::now();
     let (_, resumed) = join(&bob, &document, "bob", Join::Session(bob_session.clone()));
@@ -357,9 +352,7 @@ fn the_ten_thousand_row_workbook_lives_in_a_socket_room() {
     // limits"): the retained tail is the path that keeps bob's own steps.
     let mut bob_tail_ms = 0.0;
     for row in 2..=3u32 {
-        ann_replica
-            .submit(&ann, &document, &ann_session, "ann", vec![cell(log, row, 12, &format!("late-{row}"))])
-            .expect("ann's set is sequenced");
+        ann_replica.submit(&ann, &document, &ann_session, "ann", vec![cell(log, row, 12, &format!("late-{row}"))]).expect("ann's set is sequenced");
         let (arrived, bob_tail) = catch_up(&bob, &document, &bob_session, 4 + row as u64, &mut bob_replica);
         assert_eq!(arrived, 1, "the subscription carried the set");
         bob_tail_ms = ms(bob_tail);
@@ -432,8 +425,7 @@ fn the_ten_thousand_row_workbook_lives_in_a_socket_room() {
         expected.sort();
         assert_eq!(paths, expected, "LibreOffice exported one CSV per sheet, by sheet name");
         let values: Vec<Vec<Vec<String>>> = names.iter().map(|name| read_csv(&root.join("values").join(format!("room-{name}.csv")))).collect();
-        let texts: Vec<Vec<Vec<String>>> =
-            names.iter().map(|name| read_csv(&root.join("formulas").join(format!("room-{name}.csv")))).collect();
+        let texts: Vec<Vec<Vec<String>>> = names.iter().map(|name| read_csv(&root.join("formulas").join(format!("room-{name}.csv")))).collect();
         let anchors = ["Calc!H2", "Calc!J2"];
         let (cells, found) = compare_the_commit(&check, &names, &values, &texts, &anchors);
         compared = cells;
