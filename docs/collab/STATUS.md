@@ -1306,3 +1306,34 @@ Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`): 10/10 
 `#5216`, `.github` and the pin `269f4327` untouched; main still `607466fa`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
+
+## 82. TASK §3: the other participants on the sheet (2026-12-13)
+
+TASK §3's remaining line is drawing the other participants: their cursor and selection frame on
+the sheet, a colour per peer. The data was already there — `LiveRoom::participants()` reports the
+place from presence — so the work is the UI half plus the sheet a place does not carry. The
+contract, its payload and the pin `269f4327` are untouched.
+
+- **Colour.** `collab::peer_color(name)` hashes the name (FNV-1a) into a fixed eight-colour palette
+  clear of the selection's blue; the panel shows the colour as a swatch beside the name.
+- **Sheet.** A place names a cell, never a sheet, so `Participant` gained `sheet`: `live.rs` reads
+  the peer's `PresenceValue::ActiveSheet` through the replica (an unknown key matches no sheet).
+- **Frame.** `grid/peers.rs` draws each peer on the active sheet only: two-point side bands (the
+  viewport-safe shape the selection uses) in the peer's colour, with their name on the top-left
+  corner, once per pane so frozen rows and columns clip it. A peer on another sheet, or one the
+  relay stopped reporting, draws nothing; a viewer draws the frames and is still refused a write.
+- **Status.** The status bar shows `Live · v<version>` while the link is live and a red
+  `Reconnecting…` while the shell is reconnecting; a single-user app draws neither.
+- **Tests.** UI integration `it/collab_presence` (5, new): the frame spans the peer's cell with the
+  name above it, another sheet hides it and switching back restores it, a peer that leaves takes
+  the frame, a viewer sees the frames and is refused a write, the status bar names the room or the
+  reconnect. UI lib `collab` 5 (2 new); the app room test now reads the announced sheet back.
+  Feature runs with `collab`: UI 1343 integration, 446 lib, app bin 89, all green.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5793 tests, 0 failed,
+5 skipped, parity 282/296. A first run failed two wall-clock bounds at load ~94 (`math::gate`
+18.1 s, `xlsx controls` 4.7 s); both pass alone and the rerun with four test threads is green.
+Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`, `.github` and pin `269f4327`
+untouched; main still `607466fa`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
