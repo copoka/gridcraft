@@ -558,3 +558,22 @@ unknown key/id refusal.
   51 passed. GridCraft does not take `craft-live-relay`.
 - **Next.** Fold this rev into #8201's branch again if the review round moves it; after
   #8139/#8201 land, re-pin to `storytold`'s merge commit and drop the fork exception.
+
+## 2026-12-13 — the marks a peer's paste leaves in the history are linear
+
+- **The bound §Next 17 named is closed.** `History::mark_touched` asked, for every recorded
+  `CellState`, whether the remote set's changed list holds that cell: `recorded × changed`
+  comparisons. A set of 32 changed cells or more (`TOUCH_INDEX_MIN`) is now collected into a
+  `HashSet` once and each recorded state costs one lookup; below the threshold the scan stays,
+  because the common set is one cell and a table for one key costs more. A touched step still
+  refuses undo with `CellChanged`, an untouched step still undoes, and an empty history or set
+  returns before the table is built. The contract, the relay and the `Texts` surface are untouched.
+- **Measured** (`crates/collab-adapter/tests/history_touch.rs`, `CRAFT_BIG_HISTORY=1`; one sheet of
+  10 000 × 10, ten pastes of 10 000 cells leave 100 000 recorded states, record 1.8 s): each peer
+  set is applied twice on the same document, by the replica holding the history and by a clone of
+  the peer that holds it without history, so the difference is the marks alone. A 10 000-cell set
+  against 100 000 recorded cells: 515 ms of marks before, 15–27 ms after, next to a 130–170 ms
+  document apply; a 100 000-cell paste: 3 052 ms before, 0–21 ms after, next to 364–442 ms. Fifty
+  small sets after the paste average 220–258 ms each — the adapter's deliberate whole-workbook
+  recalculation, not the marks — and a peer's structural set still clears the history, so the next
+  set pays nothing. The case is skipped in a plain `cargo test`, as §74/§75/§90's are.

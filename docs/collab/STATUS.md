@@ -1610,3 +1610,34 @@ Drift re-measured: `origin/main` is still `607466fa` (0 behind / 134 ahead), `#5
 Queue: (a) re-pin to `storytold`'s merge commit once #8139/#8201 land (external; the fork exception
 stands until then); (b) `#5230` manual merge; (c) `History::mark_touched` — the quadratic cost the
 §8 socket run named is the next measure; (d) `#5216`, sync-PR only.
+
+## 92. A peer's mass paste marks the history linearly: 3 052 ms of marks become 21 ms (2026-12-13)
+
+`origin/main` is still `607466fa` (0 behind / 137 ahead); `#5230` (`c67cb589`) and `#5216`
+`mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost.** `History::mark_touched` asked, for every recorded `CellState`, whether the remote
+  set's changed list holds that cell: `recorded × changed` comparisons — ten billion for a
+  hundred-thousand-cell paste against a hundred-thousand-cell history, the next cost §90 named.
+- **The fix.** `crates/collab-adapter/src/lib.rs`: 32 changed cells or more (`TOUCH_INDEX_MIN`)
+  are indexed once in a `HashSet`; each recorded state costs one lookup, below the threshold the
+  scan stays (the common set is one cell) and an empty set or history returns first. Undo is
+  unchanged: a touched step refuses with `CellChanged`, an untouched step still undoes.
+- **The measurement.** `crates/collab-adapter/tests/history_touch.rs` (`CRAFT_BIG_HISTORY=1`, one
+  sheet 10 000 × 10, ten pastes → 100 000 recorded states); each set runs twice on one document,
+  with the history and without:
+
+  | peer set | document apply | marks before | marks after |
+  |---|---|---|---|
+  | 10 000 cells, 100 000 recorded | 130–170 ms | 515 ms | 15–27 ms |
+  | 100 000 cells, 100 000 recorded | 364–442 ms | 3 052 ms | 0–21 ms |
+
+  Fifty small sets after the paste average 220–258 ms each, the whole-workbook recalculation not
+  the marks; the structural set clears the history. Skipped in `cargo test`, the case bounds the
+  marks within 250 ms of the same apply, and the pre-fix `lib.rs` misses that by seconds.
+- **Tests.** Adapter 76 (+1 measurement, +1 conformance crossing the index threshold both ways),
+  `clippy -D warnings` clean. **Next:** `apply_ops`' whole-workbook recalc is the next profile.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, **5800 tests run, 5800
+passed, 0 failed, 5 skipped**, parity 282/296 (load 1.0 at the end, `/tmp/gc-inc41-gate.log`).
+Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
