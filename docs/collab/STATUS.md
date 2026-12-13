@@ -1521,3 +1521,34 @@ rerun was green — a busy host, not the diff.
 
 Queue unchanged: (a) re-pin #8139/#8201; (b) #5230 sync; (c) the guest participant
 panel and the disconnect notice.
+
+## 89. The guest's panel and a link notice that outlives the tick (2026-12-13)
+
+Drift re-measured: `origin/main` is still `607466fa`, the line stood at `2e362c82` (0/128), and
+`git diff origin/main HEAD` stays inside the collab perimeter and `.github`. `#8139`/`#8201` are
+still open (API), so the re-pin stays external; `#5230` and `#5216` are `mergeable=true`, and the
+pin `269f4327` is untouched.
+
+The slice §88 named: the room's peers beside the link surface, and a notice that survives a tick.
+- **The panel opens with the room.** `collab::panel_starts_open` gives a window that had no room (a
+  link surface, or nothing yet) the open panel with its first room, and keeps a room the user
+  closed closed; a guest joining a link now sees the peers' names, relay roles and presence
+  colours instead of a closed panel. Role labels go through the translation table.
+- **The roster survives the drop.** `View::stale`: while the link is not `Live` the shell keeps the
+  last peer list (a down relay is not asked) and the panel says "Showing the room as it was when
+  the link dropped." instead of emptying the list; the status bar still says `Reconnecting…`.
+- **The notice.** `collab::Notice` (`Lost`/`Back`) is drawn above the grid in the theme's notice
+  colours with a `Dismiss` button and a polite live region; `live::LinkNotice` owns its lifetime on
+  the app's 0.25 s tick: a failed reconnect or tick raises `Lost` (refreshed while the room is
+  down), the reconnect that ends it raises `Back`, which stays for 16 ticks (4 s) instead of
+  blinking for one. A dismissal is read from the previous view and holds until the link changes.
+- No contract, pin, relay or `.github` change.
+- **Tests.** App bin 107 (+2: the notice across ticks and its dismissal), UI with `collab` 1905
+  (+3 `it/collab_presence`: peers/roles/swatches, the stale roster on a down link, the notice after
+  five frames and its dismissal; +1 lib: the panel's start).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5797 tests, 0 failed,
+5 skipped, parity 282/296. With `collab` the UI runs 1905 and the app bin 107, all green.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next `TASK.md` acceptance
+gap in the room; (d) `#5216` untouched, sync-PR only.
