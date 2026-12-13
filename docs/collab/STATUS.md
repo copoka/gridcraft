@@ -1649,27 +1649,24 @@ Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouche
 
 - **The cost.** `Document::apply_ops` ran `Calc::recalc_all` for every set — rebuild the dependency
   graph from every formula, then evaluate every formula. One keystroke cost the workbook, and grew
-  faster than it: a series of single-cell text sets measured **18.4 / 47.6 / 121.8 / 279.8 ms per
-  set** on 2 500 / 5 000 / 10 000 / 20 000 rows — each doubling of the sheet multiplied the per-set
-  cost by 2.3–2.6, while the recalculation itself (21/57/143/302 ms) was already superlinear in the
-  formula count.
-- **The fix.** `Document` keeps the `Calc` graph (`calc: Option<Calc>`). A content set writes into
-  the copy of the workbook and calls `Calc::cells_changed` for its own cells: the graph stays, only
-  the written cells and what reads them are evaluated. A structural set, a snapshot, the block text
-  entry and the first set of a document that arrived uncalculated still run `recalc_all`, so the
-  wholesale pass remains the safety net.
+  faster than it: single-cell text sets measured **18.4 / 47.6 / 121.8 / 279.8 ms per set** on
+  2 500 / 5 000 / 10 000 / 20 000 rows — per-doubling factors of 2.3–2.6, while `recalc_all` itself
+  (21/57/143/302 ms) was already superlinear in the formula count.
+- **The fix.** `Document` keeps the `Calc` graph (`calc: Option<Calc>`): a content set writes into
+  the copy of the workbook and calls `Calc::cells_changed` for its own cells, so only the written
+  cells and what reads them are evaluated. A structural set, a snapshot, the block text entry and
+  the first set of a document that arrived uncalculated still run `recalc_all`, so the wholesale
+  pass stays the safety net.
 - **Measured after** (`crates/collab-adapter/tests/apply_recalc.rs`, `CRAFT_BIG_APPLY=1`; the same
   four sizes, fifty sets each; table in `adapters.md`): the first set pays the whole pass
   (21/46/109/250 ms), then **0.02–0.03 ms per set at every size** (max 0.07), next to a 0.00–0.04 ms
-  replica copy. A paste through the room applies in 10–13 ms where §90 read 0.4 s; content applies
-  over §8's room average 23.5 ms.
-- **Correctness.** New case in `conformance.rs`: `A1 → B1 → C1` plus a `SEQUENCE` array anchored at
-  `E1`, both replicas over an uncalculated workbook, twenty content sets checked cell by cell after
-  each, a row insert and a write behind it, then the room's `.xlsx` commit reopened as a third
-  opinion — the wholesale recalculation agrees with the incremental path. The big workbook through
-  the socket and its LibreOffice phase are green.
-- **Next:** the structural set's rebuild (21–302 ms for 10 000–80 000 formulas) is the remaining
-  superlinear term, now off the typing path.
+  replica copy. A paste through the room applies in 10–13 ms where §90 read 0.4 s.
+- **Correctness and next.** New case in `conformance.rs`: `A1 → B1 → C1` plus a `SEQUENCE` array
+  anchored at `E1`, both replicas over an uncalculated workbook, twenty content sets checked cell by
+  cell after each, a row insert and a write behind it, then the room's `.xlsx` commit reopened as a
+  third opinion — the wholesale recalculation agrees with the incremental path; the big workbook
+  through the socket and its LibreOffice phase are green. What remains is the structural set's
+  rebuild (21–302 ms for 10 000–80 000 formulas), now off the typing path.
 
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, **5802 tests run,
 5802 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI runs 1905 and the app bin
