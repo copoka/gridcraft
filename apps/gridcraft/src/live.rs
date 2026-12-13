@@ -31,7 +31,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use craft_live::{
-    Access, ConversationId, Conversations, DocumentId, Entry, Invite, InviteError, InviteKey, Invites, Join, JoinRequest, Message,
+    Access, ConversationId, Conversations, DocumentId, Entry, Invite, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, Message,
     Presence as PresenceContract, ReplicaId, Role, Sequence, Session as SessionContract, SessionError, SessionId, TextError, TextId, TextOp, Texts,
 };
 use gridcraft_collab_adapter::{
@@ -108,6 +108,10 @@ pub(crate) trait Relay: SessionContract + PresenceContract + Conversations + Tex
     /// Mint a one-time invite for the room. The transport enforces "only an editor mints"; the
     /// shell only offers the control to an editor, and a refusal surfaces as an error.
     fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError>;
+
+    /// End an invite the room minted, so an unopened link stops admitting. The contract keeps a
+    /// grant an invite already handed out; the transport checks the editor role the same way.
+    fn revoke_invite(&self, invite: &InviteId) -> Result<(), InviteError>;
 }
 
 impl Relay for craft_live::MockHub {
@@ -130,6 +134,10 @@ impl Relay for craft_live::MockHub {
     fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
         Invites::mint(self, document, access, expires_at_ms)
     }
+
+    fn revoke_invite(&self, invite: &InviteId) -> Result<(), InviteError> {
+        Invites::revoke(self, invite)
+    }
 }
 
 impl Relay for gridcraft_collab_server::RemoteSession {
@@ -146,6 +154,10 @@ impl Relay for gridcraft_collab_server::RemoteSession {
 
     fn mint_invite(&self, document: &DocumentId, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), InviteError> {
         Invites::mint(self, document, access, expires_at_ms)
+    }
+
+    fn revoke_invite(&self, invite: &InviteId) -> Result<(), InviteError> {
+        Invites::revoke(self, invite)
     }
 }
 
@@ -290,14 +302,28 @@ impl LiveRoom {
 
     /// Mint a one-time invite link for this room. Only an editor may share; the transport checks
     /// the session role too, so a shell that shows the control to a viewer cannot mint anyway.
-    pub fn share(&self, access: Access, expires_at_ms: Option<u64>) -> Result<InviteKey, LiveError> {
+    /// The invite comes back with the key so the shell can end the link it minted.
+    pub fn share(&self, access: Access, expires_at_ms: Option<u64>) -> Result<(Invite, InviteKey), LiveError> {
         if self.link != Link::Live {
             return Err(LiveError::NotLive(self.link));
         }
         if !self.role.can_write() {
             return Err(LiveError::Viewer);
         }
-        self.relay.mint_invite(&self.document, access, expires_at_ms).map(|(_, key)| key).map_err(relay_error)
+        self.relay.mint_invite(&self.document, access, expires_at_ms).map_err(relay_error)
+    }
+
+    /// End a link this room minted: an unopened key stops admitting at once. A grant the invite
+    /// already handed out outlives it, as the contract says, so this never cuts a guest who has
+    /// joined; the transport refuses the same way for a viewer.
+    pub fn end_invite(&self, invite: &InviteId) -> Result<(), LiveError> {
+        if self.link != Link::Live {
+            return Err(LiveError::NotLive(self.link));
+        }
+        if !self.role.can_write() {
+            return Err(LiveError::Viewer);
+        }
+        self.relay.revoke_invite(invite).map_err(relay_error)
     }
 
     /// The room's conversation, resolved on the first call. `None` means the backend has no chat,
@@ -1110,7 +1136,7 @@ mod tests {
     fn only_an_editor_mints_and_an_invite_previews() {
         let hub = Arc::new(craft_live::MockHub::new());
         let ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
-        let key = ann.share(Access::View, None).expect("the editor mints an invite");
+        let (_, key) = ann.share(Access::View, None).expect("the editor mints an invite");
         let preview = Invites::arrive(&*hub, &key).expect("the link previews");
         assert!(preview.redeemable, "a fresh invite is redeemable");
         assert_eq!(preview.access, Access::View);
@@ -1123,6 +1149,25 @@ mod tests {
         // A viewer sees the room but may not share it; the transport refuses the same way.
         let viewer = room(&hub, "vic", Role::View, &Workbook::new());
         assert_eq!(viewer.share(Access::View, None), Err(LiveError::Viewer));
+    }
+
+    #[test]
+    fn a_link_carries_its_expiry_and_the_editor_can_end_it() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let (invite, key) = ann.share(Access::Edit, Some(60_000)).expect("the editor mints with an expiry");
+        assert_eq!(invite.access, Access::Edit);
+        assert_eq!(Invites::arrive(&*hub, &key).expect("the link previews").expires_at_ms, Some(60_000), "the expiry travels with the link");
+
+        // Ending the link stops an unopened key from admitting; before that it redeems.
+        assert_eq!(ann.end_invite(&invite.id), Ok(()));
+        assert!(!Invites::arrive(&*hub, &key).expect("an ended link still previews").redeemable, "an ended link is not redeemable");
+        assert_eq!(Invites::open(&*hub, &key, "bob"), Err(InviteError::Revoked), "and it refuses a redemption");
+
+        // A viewer can neither mint nor end a link, and ending an unknown one is the relay's refusal.
+        let viewer = room(&hub, "vic", Role::View, &Workbook::new());
+        assert_eq!(viewer.end_invite(&invite.id), Err(LiveError::Viewer));
+        assert!(ann.end_invite(&InviteId::new("no-such-invite")).is_err(), "an unknown invite is refused, not ignored");
     }
 
     #[test]

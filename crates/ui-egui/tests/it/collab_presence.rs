@@ -6,7 +6,7 @@ use egui::{Shape, vec2};
 use egui_kittest::kittest::Queryable;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::CellRef;
-use gridcraft_ui_egui::collab::{Access, Participant, Share, View, peer_color};
+use gridcraft_ui_egui::collab::{Access, Expiry, Participant, Share, ShareLink, View, peer_color};
 use gridcraft_ui_egui::{SheetApp, grid::Geo};
 use serde_json::json;
 
@@ -144,4 +144,50 @@ fn the_status_bar_names_the_live_room_or_the_reconnect() {
     h.run_steps(2);
     assert!(h.query_by_label("Reconnecting…").is_some(), "a down link says so");
     assert!(h.query_by_label("Live · v0").is_none());
+}
+
+#[test]
+fn the_share_panel_asks_for_a_lifetime_and_can_end_the_link() {
+    let mut h = harness("ann", Access::Edit, vec![]);
+    h.state_mut().collab.as_mut().unwrap().open = true;
+    h.run_steps(2);
+
+    // The panel owns the lifetime choice; the shell reads it when the mint happens.
+    h.get_by_label("in an hour").click();
+    h.run_steps(2);
+    assert_eq!(h.state().collab.as_ref().unwrap().share.expires, Expiry::Hour, "the choice is the next mint's lifetime");
+
+    // A button only asks: the shell performs the mint on its own tick.
+    h.get_by_label("Invite to view").click();
+    h.run_steps(2);
+    assert_eq!(h.state().collab.as_ref().unwrap().share.pending, Some(Access::View), "the panel asks, the shell mints");
+    assert!(h.state().collab.as_ref().unwrap().share.link.is_none(), "the panel shows only what the shell reported");
+
+    // The shell reports the minted link: the panel shows it and can end it.
+    {
+        let share = &mut h.state_mut().collab.as_mut().unwrap().share;
+        share.pending = None;
+        share.link = Some(link("invite-1"));
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("Copy invite link").is_some(), "a minted link can be copied");
+    h.get_by_label("End the link").click();
+    h.run_steps(2);
+    assert_eq!(h.state().collab.as_ref().unwrap().share.end_pending.as_deref(), Some("invite-1"), "ending names the invite the shell minted");
+
+    // An ended link disappears from the panel; the panel says it is gone instead.
+    {
+        let share = &mut h.state_mut().collab.as_mut().unwrap().share;
+        share.end_pending = None;
+        share.link = None;
+        share.ended = true;
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("The link is ended.").is_some());
+    assert!(h.query_by_label("Copy invite link").is_none(), "an ended link is not offered again");
+}
+
+/// The link the shell would report back for a mint.
+fn link(id: &str) -> ShareLink {
+    ShareLink { access: Access::View, url: format!("gridcraft://live/room?relay=ws://relay/&invite=key-{id}"), id: id.into() }
 }

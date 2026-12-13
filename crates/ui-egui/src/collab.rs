@@ -70,20 +70,52 @@ pub fn peer_color(name: &str) -> egui::Color32 {
     palette[(hash % palette.len() as u64) as usize]
 }
 
+/// How long a minted link stays redeemable. The panel offers the three choices; the shell turns
+/// the choice into an absolute expiry at the moment it mints, so a link minted yesterday can
+/// still be shown with its deadline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Expiry {
+    #[default]
+    Never,
+    Hour,
+    Day,
+}
+
+impl Expiry {
+    /// The absolute expiry for a mint at `now_ms`; `None` for a link that never expires.
+    pub fn at(self, now_ms: u64) -> Option<u64> {
+        const HOUR: u64 = 60 * 60 * 1000;
+        match self {
+            Self::Never => None,
+            Self::Hour => Some(now_ms.saturating_add(HOUR)),
+            Self::Day => Some(now_ms.saturating_add(24 * HOUR)),
+        }
+    }
+}
+
 /// A minted invite the host can copy. The app composes the string (relay, room and one-time key);
-/// the panel only shows it and offers the clipboard.
+/// the panel only shows it and offers the clipboard. `id` names the invite itself, which is what
+/// ending the link needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareLink {
     pub access: Access,
     pub url: String,
+    pub id: String,
 }
 
 /// The host sharing surface's state. `pending` is set by a button and consumed by the app shell on
-/// its next tick; `link` and `error` are what the shell reported back.
+/// its next tick; `end_pending` asks the shell to end the link it minted; `link`, `ended` and
+/// `error` are what the shell reported back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Share {
+    /// The lifetime the next mint asks for.
+    pub expires: Expiry,
     pub pending: Option<Access>,
+    /// An invite id the panel asked to end; the shell performs it on its next tick.
+    pub end_pending: Option<String>,
     pub link: Option<ShareLink>,
+    /// The last link was ended, so the panel says so instead of showing it again.
+    pub ended: bool,
     pub error: Option<String>,
 }
 
@@ -200,6 +232,12 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
             if access == Access::Edit {
                 ui.separator();
                 ui.label(language.tr("Share"));
+                ui.horizontal(|ui| {
+                    ui.weak(language.tr("Link ends:"));
+                    ui.selectable_value(&mut view.share.expires, Expiry::Never, language.tr("never"));
+                    ui.selectable_value(&mut view.share.expires, Expiry::Hour, language.tr("in an hour"));
+                    ui.selectable_value(&mut view.share.expires, Expiry::Day, language.tr("in a day"));
+                });
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(language.tr("Invite to view")).clicked() {
                         view.share.pending = Some(Access::View);
@@ -211,11 +249,19 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
                         view.share.pending = Some(Access::Edit);
                     }
                 });
-                if let Some(link) = &view.share.link {
+                if let Some(link) = view.share.link.clone() {
                     ui.monospace(link.url.as_str());
-                    if ui.button(language.tr("Copy invite link")).clicked() {
-                        ui.ctx().copy_text(link.url.clone());
-                    }
+                    ui.weak(link.access.label());
+                    ui.horizontal(|ui| {
+                        if ui.button(language.tr("Copy invite link")).clicked() {
+                            ui.ctx().copy_text(link.url.clone());
+                        }
+                        if ui.button(language.tr("End the link")).clicked() {
+                            view.share.end_pending = Some(link.id.clone());
+                        }
+                    });
+                } else if view.share.ended {
+                    ui.weak(language.tr("The link is ended."));
                 }
                 if let Some(error) = &view.share.error {
                     ui.label(error);
@@ -398,6 +444,15 @@ mod tests {
         assert_eq!(peer_color("bob"), peer_color("bob"), "the same name, the same colour");
         assert_ne!(peer_color("bob"), peer_color("ann"), "neighbouring peers differ");
         assert_eq!(participant("bob", None, None).color(), peer_color("bob"));
+    }
+
+    #[test]
+    fn a_link_lifetime_is_absolute_from_the_mint() {
+        assert_eq!(Expiry::Never.at(1_000), None, "a link that never ends asks for no deadline");
+        assert_eq!(Expiry::Hour.at(1_000), Some(3_601_000));
+        assert_eq!(Expiry::Day.at(1_000), Some(86_401_000));
+        assert_eq!(Expiry::Hour.at(u64::MAX), Some(u64::MAX), "a saturated clock never wraps to the past");
+        assert_eq!(Expiry::default(), Expiry::Never);
     }
 
     #[test]

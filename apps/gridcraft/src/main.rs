@@ -188,12 +188,36 @@ impl App {
         // The share panel asks for a mint by setting `pending`; the shell performs it here so the
         // panel stays a pure view and the relay call rides the app's own tick.
         let previous_share = self.app.collab.as_ref().map(|view| view.share.clone()).unwrap_or_default();
-        let mut share = gridcraft_ui_egui::collab::Share { pending: None, link: previous_share.link.clone(), error: previous_share.error.clone() };
+        let mut share = gridcraft_ui_egui::collab::Share {
+            expires: previous_share.expires,
+            pending: None,
+            end_pending: None,
+            link: previous_share.link.clone(),
+            ended: previous_share.ended && previous_share.link.is_none(),
+            error: previous_share.error.clone(),
+        };
         if let Some(pending) = previous_share.pending {
-            match room.share(contract_access(pending), None) {
-                Ok(key) => {
+            // The panel's lifetime choice becomes an absolute deadline at the moment of the mint.
+            let expires_at_ms = share.expires.at(now_ms());
+            match room.share(contract_access(pending), expires_at_ms) {
+                Ok((invite, key)) => {
                     let relay = live::transport_from_env().map(|(url, _)| url).unwrap_or_default();
-                    share.link = Some(gridcraft_ui_egui::collab::ShareLink { access: pending, url: live::share_link(&relay, room.document(), &key) });
+                    share.link = Some(gridcraft_ui_egui::collab::ShareLink {
+                        access: pending,
+                        url: live::share_link(&relay, room.document(), &key),
+                        id: invite.id.as_str().to_owned(),
+                    });
+                    share.ended = false;
+                    share.error = None;
+                }
+                Err(error) => share.error = Some(error.to_string()),
+            }
+        }
+        if let Some(id) = previous_share.end_pending {
+            match room.end_invite(&craft_live::InviteId::new(id)) {
+                Ok(()) => {
+                    share.link = None;
+                    share.ended = true;
                     share.error = None;
                 }
                 Err(error) => share.error = Some(error.to_string()),
@@ -283,6 +307,13 @@ fn contract_access(access: gridcraft_ui_egui::collab::Access) -> craft_live::Acc
         gridcraft_ui_egui::collab::Access::Comment => craft_live::Access::Comment,
         gridcraft_ui_egui::collab::Access::View => craft_live::Access::View,
     }
+}
+
+/// Milliseconds since the Unix epoch, for an invite's absolute deadline. A clock below the epoch
+/// (a badly set host clock) mints a link that is already expired rather than one that never ends.
+#[cfg(feature = "collab")]
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default()
 }
 
 impl eframe::App for App {
