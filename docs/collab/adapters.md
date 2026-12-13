@@ -665,3 +665,40 @@ unknown key/id refusal.
 - **Next.** The patch still builds the reverse index from the moved nodes (≈40–56 ms at 80 000);
   shifting the indexes in place is the next term, and the reference rewrite of a line edit (~130 ms
   at 80 000) is behind it.
+
+## 2026-12-13 — the reverse index shifts with the cells instead of being rebuilt
+
+- **The cost §Next 19 named.** A structural set re-inserted every moved node into a fresh graph:
+  `Graph::restructure` took the whole old graph, built a new one and called `Graph::insert` per
+  node, which re-derives each formula's index entries (`entries` sorts and dedups the areas), allocates
+  a `HashSet` per precedent cell and a fresh interval index per column, sorts each of them and then
+  merges. Measured on the same workbook as §94, warming the allocator first, that rebuild cost
+  **6.7 / 14.4 / 30.1 / 62.2 ms** (insert) and **6.4 / 15.2 / 30.2 / 60.4 ms** (delete) at
+  10 000 / 20 000 / 40 000 / 80 000 formulas — below §94's 104 ms only because that run was the
+  first structural pass after a wholesale recalculation and paid fresh pages.
+- **The fix.** `Graph::restructure` now takes out only the nodes and index entries of the edited
+  sheet (all of them under a sheet map), maps their keys and intervals through the same
+  `adjust::map_index`/`map_span` pair that rewrote the references, and puts them back: a precedent
+  cell key moves with its cell, a dependent key with its formula, a column key only on a column
+  edit, the rows and columns of an interval only on their axis. A node on another sheet that reads
+  the edited one keeps its key but moves its areas, and one whose area the patch cannot place is
+  taken out and resolved again from the workbook. `Intervals::remap` shifts every
+  entry and its payload, drops the dead ones and rebuilds just the segment-tree maxima — the
+  sorted order is monotone under a shift, so nothing is re-sorted or re-derived from areas. A
+  formula that has to be resolved again (`#REF!`, a deleted sheet) leaves the index and its new
+  areas are inserted when the caller resolves it; an index left empty is dropped.
+- **Measured after** (`structural_recalc.rs`: the second of two runs on the same graph state, so
+  the first-touch pages of the allocator are not counted): **3.0 / 5.7 / 12.1 / 26.5 ms** (insert)
+  and **3.0 / 6.2 / 12.5 / 28.9 ms** (delete) against 32.1 / 71.4 / 160.7 / 337.7 ms for the
+  wholesale pass on the same edited workbook — 2.1–2.3× the rebuild it replaces, linear in the
+  formulas instead of paying a per-node allocation. An added sheet stays at the edit (0.8 ms at
+  80 000).
+- **Correctness.** Two new `calc` cases: one moves a single-cell, a column and a wide-range
+  precedent through an insertion, checks `Graph::dependents` under the new keys, edits a moved
+  precedent and a wide-range cell and compares both sheets with a whole recalculation, then
+  deletes the lines back and edits again; the other moves a sheet and edits the precedent across
+  the move. The §94 conformance case (references, `#REF!`, an array in a deleted block, `INDIRECT`,
+  a sheet add/move/rename/remove, the `.xlsx` commit as a third opinion) still agrees cell for cell.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+- **Next.** The reference rewrite of a line edit (~130 ms at 80 000) is the term left, and it is
+  paid by the app too; then the rest of `TASK.md`'s acceptance gaps.

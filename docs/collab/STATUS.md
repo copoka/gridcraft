@@ -1704,3 +1704,34 @@ untouched.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, **5807 tests run, 5807
 passed, 0 failed, 5 skipped**, parity 282/296; adapter 80, calc 164. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 95. The graph's reverse index shifts with the cells: 62 ms of rebuild becomes 27 ms (2026-12-13)
+
+`origin/main` moved to `4e8fe95d` (five commits, the autofill spill seed) and is merged; `#5230`
+(`c67cb589`) and `#5216` are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost.** §94's patch followed the cells but re-inserted every moved node into a fresh graph:
+  `entries` sorted each formula's areas, every precedent cell allocated a `HashSet`, every column
+  interval a fresh index, then sorted and merged. On the same harness that rebuild costs
+  **6.7 / 14.4 / 30.1 / 62.2 ms** (insert) and **6.4 / 15.2 / 30.2 / 60.4 ms** (delete) at
+  10 000 / 20 000 / 40 000 / 80 000 formulas, so §94's 104 ms was the first-touch page cost of a
+  cold run.
+- **The fix.** The patch now takes out only the nodes and index entries of the edited sheet (all
+  under a sheet map), maps keys and intervals through `adjust::map_index`/`map_span` and puts them
+  back, rebuilding only the segment-tree maxima: a precedent key moves with its cell, a dependent
+  with its formula, a column key only on a column edit, an interval's rows or columns only on its
+  axis. A node on another sheet that reads the edited one keeps its key but moves its areas, and a
+  formula resolved again leaves the index and returns with the areas the workbook gave it.
+- **Measured after** (`structural_recalc.rs`, second of two runs so first-touch pages are out):
+  **3.0 / 5.7 / 12.1 / 26.5 ms** insert and **3.0 / 6.2 / 12.5 / 28.9 ms** delete against
+  32.1 / 71.4 / 160.7 / 337.7 ms wholesale — 2.1–2.3× the rebuild; an added sheet stays 0.8 ms;
+  a replica's whole insert at 80 000 is ~240 ms, ~130 of it the reference rewrite.
+- **Tests.** Two `calc` cases move the single-cell, column and wide-range indexes through an
+  insertion, a deletion and a sheet move, check `dependents` and the cross-sheet node's
+  `precedents_of` under the new keys, and compare both sheets with a whole recalculation after each
+  edit; the §94 conformance case is green.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): fmt, clippy and i18n-report green;
+the fail-fast test step stopped on a timing test under host load 181, so `nextest --no-fail-fast`
+ran the workspace: **5810 tests run, 5809 passed, 5 skipped**, the one failure
+(`gridcraft-math::gate`, 15 s) passed alone in isolation; adapter 80, calc 166; pushed to `fork:collab/integration`, contract, pin, relay and `.github` untouched.
