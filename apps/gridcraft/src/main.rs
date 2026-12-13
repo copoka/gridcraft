@@ -106,21 +106,40 @@ impl App {
             }
         }
         self.enter_queued_text();
+        let Some(doc) = self.app.session.active() else { return };
+        let uid = doc.uid;
+        let mut workbook = doc.wb.clone();
+        let selection = doc.selection.current();
+        let sheet = doc.wb.active().map(|sheet| sheet.name.clone());
         // A broken link is rejoined before the pump; a grant that was revoked during the stay is
-        // not a broken link, so the room is closed with the relay's reason instead.
+        // not a broken link, so the room is closed with the relay's reason instead. Edits made
+        // while the link was down ride the rejoin: the room merges them on top of the relay's
+        // caught-up state and hands back the document to adopt.
         let reconnect = {
             let Some(room) = self.live.as_mut() else { return };
-            if room.link() != live::Link::Live { room.reconnect().err() } else { None }
+            if room.link() != live::Link::Live { room.reconnect(&workbook) } else { Ok(None) }
         };
-        if let Some(error) = reconnect {
-            if let live::LiveError::Revoked(reason) = error {
+        match reconnect {
+            Ok(Some(merged)) => {
+                if uid == self.live_doc
+                    && let Some(doc) = self.app.session.active_mut()
+                {
+                    doc.wb = Arc::new(merged);
+                    doc.calc.rebuild(&doc.wb);
+                    doc.revision = doc.revision.wrapping_add(1);
+                    doc.undo.clear();
+                    doc.redo.clear();
+                    workbook = doc.wb.clone();
+                }
+            }
+            Ok(None) => {}
+            Err(live::LiveError::Revoked(reason)) => {
                 self.end_room(reason);
                 return;
             }
-            log::debug!("collab: reconnect failed: {error}");
+            Err(error) => log::debug!("collab: reconnect failed: {error}"),
         }
-        let Some(doc) = self.app.session.active() else { return };
-        if doc.uid != self.live_doc {
+        if uid != self.live_doc {
             // Another workbook was opened: it is a different document, so the room is closed
             // rather than publishing the new file into it.
             log::warn!("collab: the active workbook changed; the live room is closed");
@@ -129,9 +148,6 @@ impl App {
             self.app.collab = None;
             return;
         }
-        let workbook = doc.wb.clone();
-        let selection = doc.selection.current();
-        let sheet = doc.wb.active().map(|sheet| sheet.name.clone());
         let stepped = self.live.as_mut().map(|room| room.tick(&workbook));
         match stepped {
             Some(Ok(tick)) => {
@@ -307,12 +323,10 @@ impl App {
         };
         if let Some(link) = asked {
             let Some(uid) = self.app.session.active().map(|doc| doc.uid) else { return };
-            match live::join_share_link(&link, &live::guest_actor_from_env()) {
-                Ok(room) => {
+            match live::join_asked(&link, &live::guest_actor_from_env()) {
+                Ok((room, relay)) => {
                     log::info!("collab: joined {} from a shared link", room.document().as_str());
-                    if let Ok(address) = live::parse_share_link(&link) {
-                        self.live_relay = address.relay;
-                    }
+                    self.live_relay = relay;
                     self.live = Some(room);
                     self.live_doc = uid;
                 }

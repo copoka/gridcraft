@@ -240,6 +240,22 @@ impl SheetApp {
                 self.check_for_updates();
                 Ok(Json::Null)
             }
+            // The Share menu's "Join a Shared Link…": a window started without a link gets the
+            // same guest surface a link argument opens. The shell dials it on its next tick, so
+            // this only shows the field. A live room keeps its own surface; the item is a no-op
+            // there rather than tearing the room down behind the user's back.
+            #[cfg(feature = "collab")]
+            "ui.collabJoin" => {
+                if self.collab.is_none() {
+                    self.collab = Some(crate::collab::View::join_surface());
+                } else if let Some(view) = self.collab.as_mut()
+                    && view.join.is_none()
+                    && view.document.is_empty()
+                {
+                    view.join = Some(crate::collab::Join::default());
+                }
+                Ok(Json::Null)
+            }
             "data.fromClipboard" => self.import_clipboard_text(p),
             "ui.printSettings" => printing::settings(&mut self.printing, p, self.services.printers.as_ref()),
             "ui.printSubmit" => self.submit_print(p.clone()),

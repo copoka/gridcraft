@@ -200,6 +200,23 @@ impl View {
     pub fn in_room(&self) -> bool {
         self.join.is_none() && !self.document.is_empty()
     }
+
+    /// The join surface a menu item opens in a window that was not started with a link: an empty
+    /// link field and no room behind it, so the sheet stays editable until the user asks to join.
+    pub fn join_surface() -> View {
+        View {
+            document: String::new(),
+            me: String::new(),
+            access: Access::View,
+            connected: false,
+            version: 0,
+            participants: Vec::new(),
+            open: false,
+            share: Share::default(),
+            conversation: None,
+            join: Some(Join::default()),
+        }
+    }
 }
 
 /// Draw the participant panel for this window's viewport.

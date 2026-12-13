@@ -48,6 +48,62 @@ fn harness(view: View) -> Harness {
     h
 }
 
+/// A window started with no link at all: no `collab` view, so the sheet is an ordinary
+/// single-user workbook until the user asks to join one.
+fn bare() -> Harness {
+    let mut session = Session::new();
+    session.new_workbook();
+    let app = crate::common::app(session);
+    let mut h = crate::common::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn the_share_menu_opens_the_join_surface_without_a_link() {
+    let mut h = bare();
+    assert!(h.state().collab.is_none(), "a window with no link has no room surface");
+
+    h.get_by_label("Share").click();
+    h.run_steps(2);
+    h.get_by_label("Join a Shared Link…").click();
+    h.run_steps(3);
+
+    let view = h.state().collab.as_ref().expect("the menu opens the guest surface");
+    let join = view.join.as_ref().expect("a join surface, not a room");
+    assert!(join.link.is_empty(), "the menu needs no link to open the field");
+    assert!(!view.in_room(), "the sheet is still the user's own");
+    assert!(h.query_by_label("Open a shared link").is_some(), "the entry surface is drawn");
+}
+
+#[test]
+fn a_link_opened_from_the_menu_asks_the_shell_and_a_dead_link_says_why() {
+    let mut h = bare();
+    h.state_mut().run("ui.collabJoin", serde_json::json!({})).expect("the menu command");
+    h.run_steps(2);
+
+    // A pasted link is what the shell consumes: the surface only asks.
+    h.state_mut().collab.as_mut().unwrap().join.as_mut().unwrap().link = link();
+    h.run_steps(2);
+    h.get_by_label("Join the room").click();
+    h.run_steps(2);
+    assert!(h.state().collab.as_ref().unwrap().join.as_ref().unwrap().pending, "the surface asks, the shell joins");
+
+    // The shell reports a refusal back onto the same surface: an expired and a revoked key are
+    // both the relay's own reason, not a silent single-user window.
+    for reason in ["the invite has expired", "the invite was revoked"] {
+        h.state_mut().collab.as_mut().unwrap().join.as_mut().unwrap().error = Some(reason.to_owned());
+        h.run_steps(2);
+        assert!(h.query_by_label(reason).is_some(), "the reason is drawn: {reason}");
+    }
+}
+
 #[test]
 fn a_link_surface_names_the_link_and_asks_the_shell_to_join() {
     let mut h = harness(link_view(link(), false, None));

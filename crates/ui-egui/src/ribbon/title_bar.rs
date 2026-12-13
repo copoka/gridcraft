@@ -131,6 +131,15 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
                 egui::Popup::menu(&share).show(|ui| {
+                    // A window opened without a link can still join one: the menu opens the same
+                    // guest surface a `gridcraft://live/…` argument does (collab build only).
+                    #[cfg(feature = "collab")]
+                    {
+                        if ui.button("Join a Shared Link…").clicked() {
+                            app.run_or_alert("ui.collabJoin", json!({}));
+                        }
+                        ui.separator();
+                    }
                     if ui.button("Export as PDF…").clicked() {
                         app.run_or_alert("file.exportPdf", json!({}));
                     }

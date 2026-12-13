@@ -273,10 +273,26 @@ impl LiveRoom {
 
     /// Rejoin the relay's session after a broken link. The ordered tail still comes from
     /// [`LiveRoom::tick`]'s pump, so a reconnect never replays the document itself.
-    pub fn reconnect(&mut self) -> Result<(), LiveError> {
+    ///
+    /// Edits made while the link was down are not thrown away by the catch-up. The difference
+    /// between the engine's document and the replica is taken before the rejoin, the relay's
+    /// missed sets are applied first, and those local operations are then re-pointed at the
+    /// caught-up sheets and submitted on top: the relay orders them last, so they win their cells
+    /// as ordinary last writes instead of being reverted by the peer's state. A sheet a peer
+    /// deleted meanwhile is the one structural loss — the delete wins visibility, and an edit to
+    /// it is dropped rather than resurrecting the sheet under another name. Returns the merged
+    /// workbook to adopt when the catch-up (or the re-anchored local write) changed it.
+    pub fn reconnect(&mut self, engine: &Workbook) -> Result<Option<Workbook>, LiveError> {
         if self.link == Link::Live {
-            return Ok(());
+            return Ok(None);
         }
+        // The sheets as they are before the catch-up: a local op names a key, and after the
+        // relay's tail the same sheet may have been renamed, and an added key may have been
+        // taken by a peer's own addition.
+        let before: Vec<(SheetKey, String)> =
+            self.replica.sheet_keys().iter().copied().zip(self.replica.workbook().sheets.iter().map(|sheet| sheet.name.clone())).collect();
+        let next = self.replica.next_sheet_key().0;
+        let local = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
         self.link = Link::Connecting;
         let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::Session(self.session.clone()) };
         match SessionContract::join(&*self.relay, &self.document, &request) {
@@ -284,11 +300,34 @@ impl LiveRoom {
                 self.session = joined.session;
                 self.replica_id = joined.replica;
                 self.link = Link::Live;
-                Ok(())
             }
             Err(error) => {
                 self.link = Link::Down;
-                Err(relay_error(error))
+                return Err(relay_error(error));
+            }
+        }
+        // Catch up before writing anything: the local ops are rebased on what peers wrote.
+        let caught_up = match self.replay_after(self.replica.version()) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.link = Link::Down;
+                return Err(error);
+            }
+        };
+        let local = rebase_local(local, &before, &self.replica);
+        if local.is_empty() || !self.role.can_write() {
+            // A viewer's edits are refused by the gate and never reach here; if one does, the
+            // caught-up document still replaces the engine so no room write is invented.
+            return Ok(caught_up.then(|| self.replica.workbook().clone()));
+        }
+        let actor = self.actor.clone();
+        match self.replica.submit(&*self.relay, &self.document, &self.session, &actor, local) {
+            Ok(_) => Ok(caught_up.then(|| self.replica.workbook().clone())),
+            Err(error) => {
+                // The retained write is still in the engine; the next tick dials and merges again
+                // from the replica, which is the only state that may be published.
+                self.link = Link::Down;
+                Err(submit_error(error))
             }
         }
     }
@@ -821,6 +860,16 @@ pub(crate) fn join_share_link(text: &str, actor: &str) -> Result<LiveRoom, Guest
     LiveRoom::connect_guest(relay, preview.document, actor, role).map_err(|error| GuestError::Refused(error.to_string()))
 }
 
+/// The rejoin a join surface asks the shell for: the room and the relay URL the link named, so a
+/// guest editor's later mint uses that same relay. The refusal is the parser's or the relay's own
+/// reason (expired, revoked, spent, unknown key), and it is returned before any local document is
+/// published, so a link opened from the menu behaves exactly like one the window started with.
+pub(crate) fn join_asked(text: &str, actor: &str) -> Result<(LiveRoom, String), GuestError> {
+    let address = parse_share_link(text)?;
+    let room = join_share_link(text, actor)?;
+    Ok((room, address.relay))
+}
+
 /// A dial that never reached a preview: an unknown key is refused at the handshake, which the
 /// transport reports as a refused token — the link is what to tell the user about, not the token.
 fn dial_error(error: gridcraft_collab_server::ClientError) -> GuestError {
@@ -1026,6 +1075,71 @@ fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workboo
     ops
 }
 
+/// Re-point a local diff at the sheets the caught-up replica still holds.
+///
+/// The diff was taken against the replica as it stood when the link dropped, so its keys name
+/// sheets that may have moved since: a rename keeps the key, an addition may have taken a key a
+/// peer then also assigned, and a deletion leaves nothing to write to. The helper maps the same
+/// operations onto the caught-up keys: an addition whose name now exists lands on that sheet, a
+/// colliding new key takes the next free one, and an edit on a sheet a peer deleted is dropped
+/// (the structural change wins visibility; it is not resurrected under a different name).
+fn rebase_local(ops: Vec<Op>, before: &[(SheetKey, String)], replica: &Replica) -> Vec<Op> {
+    let current: BTreeMap<SheetKey, String> =
+        replica.sheet_keys().iter().copied().zip(replica.workbook().sheets.iter().map(|sheet| sheet.name.clone())).collect();
+    let old_names: BTreeMap<SheetKey, String> = before.iter().cloned().collect();
+    let mut names: BTreeMap<String, SheetKey> = current.iter().map(|(key, name)| (name.clone(), *key)).collect();
+    let mut mapped: BTreeMap<SheetKey, SheetKey> = current.keys().map(|key| (*key, *key)).collect();
+    let mut next = replica.next_sheet_key().0;
+    let target = |key: SheetKey, mapped: &BTreeMap<SheetKey, SheetKey>, names: &BTreeMap<String, SheetKey>| {
+        mapped.get(&key).copied().or_else(|| old_names.get(&key).and_then(|name| names.get(name)).copied())
+    };
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        macro_rules! with_sheet {
+            ($sheet:expr, |$key:ident| $build:expr) => {
+                match target($sheet, &mapped, &names) {
+                    Some($key) => out.push($build),
+                    None => {}
+                }
+            };
+        }
+        match op {
+            Op::AddSheet { key: old, name } => {
+                if let Some(existing) = names.get(&name) {
+                    // A peer added the same sheet: the local cells below go onto that one.
+                    mapped.insert(old, *existing);
+                    continue;
+                }
+                // A peer's own addition may already hold the key this diff had picked.
+                let key = if current.contains_key(&old) || mapped.values().any(|taken| *taken == old) {
+                    let fresh = SheetKey(next);
+                    next = next.saturating_add(1);
+                    fresh
+                } else {
+                    old
+                };
+                mapped.insert(old, key);
+                names.insert(name.clone(), key);
+                out.push(Op::AddSheet { key, name });
+            }
+            Op::Cell { sheet, at, input } => with_sheet!(sheet, |sheet| Op::Cell { sheet, at, input }),
+            Op::Merge { sheet, range } => with_sheet!(sheet, |sheet| Op::Merge { sheet, range }),
+            Op::Unmerge { sheet, range } => with_sheet!(sheet, |sheet| Op::Unmerge { sheet, range }),
+            Op::SetStyle { sheet, at, style } => with_sheet!(sheet, |sheet| Op::SetStyle { sheet, at, style }),
+            Op::SetPicture { sheet, at, picture } => with_sheet!(sheet, |sheet| Op::SetPicture { sheet, at, picture }),
+            Op::SetPython { sheet, at, py } => with_sheet!(sheet, |sheet| Op::SetPython { sheet, at, py }),
+            Op::RenameSheet { sheet, name } => with_sheet!(sheet, |sheet| Op::RenameSheet { sheet, name }),
+            Op::InsertLines { sheet, axis, at, count } => with_sheet!(sheet, |sheet| Op::InsertLines { sheet, axis, at, count }),
+            Op::DeleteLines { sheet, axis, at, count } => with_sheet!(sheet, |sheet| Op::DeleteLines { sheet, axis, at, count }),
+            Op::DeleteSheet { sheet } => with_sheet!(sheet, |sheet| Op::DeleteSheet { sheet }),
+            Op::MoveSheet { sheet, to } => with_sheet!(sheet, |sheet| Op::MoveSheet { sheet, to }),
+            Op::RestoreCell { sheet, at, cell, picture } => with_sheet!(sheet, |sheet| Op::RestoreCell { sheet, at, cell, picture }),
+            op @ Op::RestoreStructure { .. } => out.push(op),
+        }
+    }
+    out
+}
+
 /// One cell's content op, or none when the wire cannot carry it faithfully.
 fn push_content(ops: &mut Vec<Op>, sheet: SheetKey, at: CellRef, after: Option<&Cell>, system: gridcraft_engine::core::DateSystem) {
     match after {
@@ -1198,10 +1312,54 @@ mod tests {
         ann.set_link(Link::Down);
         assert_eq!(ann.tick(&edited), Err(LiveError::NotLive(Link::Down)));
         assert_eq!(ann.version(), 1);
-        ann.reconnect().expect("the session is rejoined");
+        assert_eq!(ann.reconnect(&edited).expect("the session is rejoined"), None, "only the local side moved");
         assert_eq!(ann.link(), Link::Live);
-        assert!(ann.tick(&edited).expect("reconnected").published);
-        assert_eq!(ann.version(), 2);
+        assert_eq!(ann.version(), 2, "the offline edit was published on the rejoin");
+        assert_eq!(ann.tick(&edited).expect("a caught-up tick"), Tick::default());
+    }
+
+    #[test]
+    fn a_reconnect_merges_both_sides_and_keeps_the_offline_edit() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let adopted = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+        assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)));
+
+        // Bob's link drops. Ann writes A2 while he is cut off; Bob writes B1 without the room.
+        bob.set_link(Link::Down);
+        let ann_doc = workbook(&[("A1", "1"), ("A2", "ann")]);
+        assert!(ann.tick(&ann_doc).expect("ann feeds").published);
+        let mut bob_doc = adopted;
+        Arc::make_mut(&mut bob_doc.sheets[0]).set_cell(CellRef::parse("B1").expect("cell address"), cell("B1", "bob"));
+        assert_eq!(bob.tick(&bob_doc), Err(LiveError::NotLive(Link::Down)), "a down link publishes nothing");
+
+        // The rejoin catches up first, then writes the offline edit on top of the new state.
+        let merged = bob.reconnect(&bob_doc).expect("reconnect").expect("a merged document to adopt");
+        assert_eq!(value(&merged, "A2"), Some(Value::text("ann")), "the peer's write arrives");
+        assert_eq!(value(&merged, "B1"), Some(Value::text("bob")), "the offline edit survives");
+        assert_eq!(value(&merged, "A1"), Some(Value::Number(1.0)));
+        assert_eq!(bob.tick(&merged).expect("a caught-up tick"), Tick::default(), "nothing left to apply or publish");
+        let ann_sees = ann.tick(&ann_doc).expect("pump").applied.expect("bob's re-anchored set");
+        assert_eq!(value(&ann_sees, "B1"), Some(Value::text("bob")), "the room receives the offline edit");
+        assert_eq!(bob.version(), 3);
+        assert_eq!(ann.version(), 3);
+    }
+
+    #[test]
+    fn a_reconnect_without_local_edits_just_catches_up() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
+        let adopted = bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+
+        bob.set_link(Link::Down);
+        let ann_doc = workbook(&[("A1", "1"), ("A2", "ann")]);
+        assert!(ann.tick(&ann_doc).expect("ann feeds").published);
+
+        let merged = bob.reconnect(&adopted).expect("reconnect").expect("the caught-up document");
+        assert_eq!(value(&merged, "A2"), Some(Value::text("ann")));
+        assert_eq!(bob.tick(&merged).expect("a caught-up tick"), Tick::default());
     }
 
     #[test]
@@ -1591,7 +1749,8 @@ mod tests {
             let (_, key) = ann.share(Access::View, None).expect("the editor mints");
             let link = share_link(&server.url(), &document, &key);
 
-            let mut guest = join_share_link(&link, "alice").expect("the valid link opens");
+            let (mut guest, relay) = join_asked(&link, "alice").expect("the valid link opens");
+            assert_eq!(relay, server.url(), "the surface hears the relay the link names");
             assert_eq!(guest.document(), &document);
             assert_eq!(guest.role(), Role::View, "the invite's access is the role, not the caller's");
             let adopted = guest.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
@@ -1605,7 +1764,36 @@ mod tests {
             let ann = editor(&server, &document);
             let (_, key) = ann.share(Access::Edit, Some(0)).expect("mint a link that is already expired");
             let link = share_link(&server.url(), &document, &key);
-            assert_eq!(join_share_link(&link, "alice").err().expect("an expired link"), GuestError::Refused("the invite has expired".to_owned()));
+            assert_eq!(join_asked(&link, "alice").err().expect("an expired link"), GuestError::Refused("the invite has expired".to_owned()));
+        }
+
+        /// A guest editor whose link drops keeps the edits made while it was down: the rejoin
+        /// catches up on the relay's tail and re-anchors the local write on top, so the host sees
+        /// it as an ordinary last write.
+        #[test]
+        fn a_guest_editor_keeps_its_offline_edits_across_a_reconnect() {
+            let (server, document) = server("book");
+            let mut ann = editor(&server, &document);
+            let (_, key) = ann.share(Access::Edit, None).expect("the host mints an edit link");
+            let link = share_link(&server.url(), &document, &key);
+
+            let (mut guest, _) = join_asked(&link, "alice").expect("the guest joins");
+            let adopted = guest.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+            assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)));
+
+            guest.set_link(Link::Down);
+            let ann_doc = workbook(&[("A1", "1"), ("A2", "ann")]);
+            assert!(ann.tick(&ann_doc).expect("the host feeds").published, "the host writes while the guest is cut off");
+
+            let mut local = adopted;
+            Arc::make_mut(&mut local.sheets[0]).set_cell(CellRef::parse("B1").expect("cell address"), cell("B1", "guest"));
+            assert_eq!(guest.tick(&local), Err(LiveError::NotLive(Link::Down)));
+
+            let merged = guest.reconnect(&local).expect("the session resumes").expect("a merged document");
+            assert_eq!(value(&merged, "A2"), Some(Value::text("ann")), "the host's write arrives");
+            assert_eq!(value(&merged, "B1"), Some(Value::text("guest")), "the guest's offline edit survives");
+            let seen = ann.tick(&ann_doc).expect("pump").applied.expect("the guest's set");
+            assert_eq!(value(&seen, "B1"), Some(Value::text("guest")), "the host receives the offline edit");
         }
 
         #[test]
@@ -1615,7 +1803,7 @@ mod tests {
             let (invite, key) = ann.share(Access::Edit, None).expect("mint");
             ann.end_invite(&invite.id).expect("the editor ends the link");
             let link = share_link(&server.url(), &document, &key);
-            assert_eq!(join_share_link(&link, "alice").err().expect("a revoked link"), GuestError::Refused("the invite was revoked".to_owned()));
+            assert_eq!(join_asked(&link, "alice").err().expect("a revoked link"), GuestError::Refused("the invite was revoked".to_owned()));
         }
 
         #[test]

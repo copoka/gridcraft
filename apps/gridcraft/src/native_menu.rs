@@ -32,6 +32,10 @@ fn tree() -> Vec<(&'static str, Vec<Entry>)> {
                 ("Print…", "file.print", Some("CMD+P")),
                 ("-", "", None),
                 ("Properties…", "dialog:backstage:info", None),
+                #[cfg(feature = "collab")]
+                ("-", "", None),
+                #[cfg(feature = "collab")]
+                ("Join a Shared Link…", "ui.collabJoin", None),
             ],
         ),
         (
@@ -400,6 +404,19 @@ mod tests {
         let item = file.iter().find(|e| e.0 == "Export as PDF…").expect("Export as PDF… in the File menu");
         assert_eq!(item.1, "file.exportPdf");
         assert!(gridcraft_engine::find_command("file.exportPdf").is_some());
+    }
+
+    #[cfg(feature = "collab")]
+    #[test]
+    fn the_file_menu_opens_the_join_surface_for_a_window_without_a_link() {
+        let tree = super::tree();
+        let (_, file) = tree.iter().find(|(title, _)| *title == "File").expect("File menu");
+        let item = file.iter().find(|e| e.0 == "Join a Shared Link…").expect("Join a Shared Link… in the File menu");
+        assert_eq!(item.1, "ui.collabJoin", "the item runs the UI command, not an engine command");
+        let mut app = super::SheetApp::new(gridcraft_engine::Session::new(), Default::default());
+        assert!(app.run(item.1, serde_json::json!({})).is_ok());
+        let join = app.collab.as_ref().and_then(|view| view.join.as_ref()).expect("the guest surface is open");
+        assert!(join.link.is_empty(), "the menu asks for a link instead of requiring one");
     }
 
     #[test]
