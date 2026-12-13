@@ -1118,3 +1118,34 @@ is checked headlessly; truth line `collab/integration`.
 
 Queue: (a) re-pin `craft-live`/`craft-crdt` when `craft-libs#8139`/`#8201` merge; (b) `#5230`
 manual merge; (c) chunked change-set frames.
+
+## 76. Change-set frames above the transport limit cross in parts (2026-12-13)
+
+The limit §74 recorded — a change set above the 16 MiB frame — is closed in the GridCraft
+transport; truth line `collab/integration`, pin `269f4327` untouched.
+
+- **Framing.** `crates/collab-server/src/changes.rs`: the snapshot header under a `GCCS` magic
+  (magic, version, index, total) and 4 MiB parts. The relay splits a journal entry above the part
+  size and every part keeps the entry's version, so a peer assembles the same bytes at the same
+  position; the parts travel as `Reply::EntryPart` ahead of the join or tail reply.
+- **Submission.** `Call::SubmitPart` and the server's `Submissions` buffer: a client splits a
+  command above the part size and the relay applies the assembled set once, at one version. Parts
+  may arrive in any order; a repeat with the same bytes is a no-op, a repeat with other bytes is
+  refused, and a missing part leaves the set incomplete, so no version moves. A finished set
+  remembers its version for 64 names, so a retry after a lost reply does not apply it twice.
+- **Limits.** 64 parts and 64 MiB per set; above them the client refuses by name before sending.
+  A leaving session drops the parts it had not finished. The protocol string is `gridcraft-live/2`.
+- **Refusal the contract dictates.** A structural image is authored only by a replica, so a
+  caller's `RestoreStructure` set crosses in parts and is refused on the live link with the rule's
+  name: the next set lands on the next version and the socket survives.
+- **Tests.** Server integration 31 (27 before): a small part size splits one set and the parts
+  rejoin byte-for-byte at its version; a chunked submit lands on one version, a stopped run leaves
+  the journal where it stood, and a repeated slice is a no-op; an image set is refused by name with
+  no version moved. Crate unit 7 (3 framing cases, 1 assembler case).
+- **Measured** (`CRAFT_BIG_WORKBOOK=1`, 33 000 padded cells): the set is 22 274 391 bytes, six
+  4 MiB parts, submitted and assembled at the peer at version 1 with all 33 000 operations; the image is 22 115 155 bytes, refused by name after crossing in parts.
+
+Gate: `cargo xtask ci` on `agents` with the font/i18n pins and `umask 022`: all 10 steps passed
+(5 754 tests, 0 failed, 5 skipped; parity 282/296). Pushed to `fork:collab/integration`; `#5230`,
+`#5216`, `.github` and the pin untouched. No new `origin/main` commit since `607466fa`.
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
