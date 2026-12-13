@@ -508,8 +508,11 @@ fn revoking_the_grant_ends_the_guest_admission_but_revoking_the_invite_does_not(
     let _ = Session::join(&guest, &document, &request).expect("the grant survives the invite");
 
     // The grant is the separate call: it ends the admission, so the held connection is refused and
-    // a reconnect cannot resume.
+    // a reconnect cannot resume. The refusal names the grant, not an unknown session, so a guest
+    // whose socket is still open learns why the room went away on its next poll.
     Invites::revoke_grant(&ann, &grant.id).expect("the editor ends the grant");
+    let held = guest.subscribe(&document, &session, Sequence(0)).expect_err("the held session is refused at once");
+    assert!(held.to_string().contains("revoked"), "the refusal names the grant, not an unknown session: {held}");
     guest.reconnect().expect("the key still opens a socket");
     let refused = Session::join(&guest, &document, &request).expect_err("a revoked grant admits no session");
     assert!(refused.to_string().contains("revoked"), "{refused}");

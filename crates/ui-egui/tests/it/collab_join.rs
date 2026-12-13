@@ -28,7 +28,7 @@ fn link_view(link: String, pending: bool, error: Option<&str>) -> View {
         open: false,
         share: Share::default(),
         conversation: None,
-        join: Some(Join { link, pending, error: error.map(str::to_owned) }),
+        join: Some(Join { link, pending, error: error.map(str::to_owned), ended: false }),
     }
 }
 
@@ -103,6 +103,32 @@ fn a_closed_link_surface_is_not_a_room() {
     let app = h.state_mut();
     app.begin_edit(Some("7".into()), false);
     assert!(app.commit_edit(0, 0, false, false), "the user's own sheet stays editable after closing a link");
+}
+
+#[test]
+fn a_revoked_grant_closes_the_room_and_keeps_the_users_copy() {
+    // The shell reports a stay that ended mid-room: the grant was revoked. The surface says so,
+    // offers no dead link again, and the document the room last showed is the user's own — the
+    // sheet stays editable and the reason is the relay's.
+    let mut view = link_view(link(), false, Some("revoked: the invite's grant was revoked"));
+    view.join.as_mut().expect("a link surface").ended = true;
+    let mut h = harness(view);
+    assert!(h.query_by_label("The room is closed").is_some(), "the panel says the room is closed");
+    assert!(h.query_by_label("revoked: the invite's grant was revoked").is_some(), "the relay's reason is shown");
+    assert!(h.query_by_label("Join the room").is_none(), "the dead link is not offered again");
+    assert!(
+        h.query_by_label("Your copy of the document stays open; save it to keep your changes.").is_some(),
+        "the adopted document is named as the user's copy"
+    );
+
+    let app = h.state_mut();
+    app.begin_edit(Some("42".into()), false);
+    assert!(app.commit_edit(0, 0, false, false), "the adopted document stays editable after the room closed");
+
+    h.get_by_label("Close").click();
+    h.run_steps(2);
+    assert!(h.state().collab.as_ref().expect("the view").join.is_none(), "closing the closed room ends the surface");
+    assert!(h.query_by_label("The room is closed").is_none());
 }
 
 #[test]

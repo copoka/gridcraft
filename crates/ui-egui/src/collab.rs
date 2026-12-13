@@ -122,12 +122,15 @@ pub struct Share {
 /// The guest entry surface: a share link this window was opened with, or one the user pasted, and
 /// what the shell reported back. `pending` asks the shell to dial, redeem and join on its next
 /// tick; `error` is the parser's refusal or the relay's own reason (expired, revoked, spent,
-/// unknown key), so a dead link is never shown as a live room.
+/// unknown key), so a dead link is never shown as a live room. `ended` marks the one refusal that
+/// ends a stay already underway: the grant was revoked while the room was open, so the panel shows
+/// the closed room (and that the document stays) instead of offering the dead link again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Join {
     pub link: String,
     pub pending: bool,
     pub error: Option<String>,
+    pub ended: bool,
 }
 
 /// A formula-bar commit the shell should carry on the room's lock-free text surface instead of
@@ -303,13 +306,28 @@ pub fn join_panel(view: &mut View, ctx: &egui::Context) {
     let Some(join) = view.join.as_mut() else { return };
     let language = i18n::current(ctx);
     let mut open = true;
-    egui::Window::new(language.tr("Open a shared link"))
+    let title = if join.ended { language.tr("The room is closed") } else { language.tr("Open a shared link") };
+    let mut closed = false;
+    egui::Window::new(title)
         .id(egui::Id::unique("gridcraft-collab-join"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .resizable(false)
         .collapsible(false)
         .open(&mut open)
         .show(ctx, |ui| {
+            if join.ended {
+                // The stay ended mid-room: the relay revoked the grant. The document the room
+                // last showed is still the open one, so say so instead of offering a link that
+                // will be refused.
+                if let Some(reason) = &join.error {
+                    ui.label(reason);
+                }
+                ui.label(language.tr("Your copy of the document stays open; save it to keep your changes."));
+                if ui.button(language.tr("Close")).clicked() {
+                    closed = true;
+                }
+                return;
+            }
             ui.label(language.tr("Paste a link to join a live document."));
             ui.add(egui::TextEdit::singleline(&mut join.link).desired_width(360.0).hint_text("gridcraft://live/…"));
             ui.horizontal(|ui| {
@@ -326,7 +344,7 @@ pub fn join_panel(view: &mut View, ctx: &egui::Context) {
                 ui.label(error);
             }
         });
-    if !open {
+    if !open || closed {
         view.join = None;
     }
 }

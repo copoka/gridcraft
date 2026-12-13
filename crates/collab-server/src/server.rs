@@ -578,6 +578,20 @@ fn dispatch(relay: &LiveRelay, room: &str, claims: &Claims, request: Request, op
         return failed(id, "wrong_doc", "the request is for another document");
     }
     let document = DocumentId::new(room.to_owned());
+    // A guest presents a capability, not an account: it may preview and redeem at once, but a
+    // fresh join waits for the redemption to record the grant. The admission is keyed by the
+    // stable guest sid, so a reconnect after a dropped socket keeps it. Revoking the grant ends
+    // the admission, and the refusal names the grant before any session lookup: a socket this
+    // guest already holds learns why it lost the room instead of "this session belongs to another
+    // connection". Leaving stays open, so the seat can still be given back.
+    if claims.is_guest() {
+        let revoked = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_revoked(room, &claims.sid);
+        let held = request.call.session().is_some() && !matches!(&request.call, Call::Leave { .. });
+        if revoked && (matches!(&request.call, Call::Join { .. }) || held) {
+            relay.refused();
+            return failed(id, "revoked", "the invite's grant was revoked");
+        }
+    }
     if let Some(session) = request.call.session()
         && !relay.admits(&SessionId::new(session), &claims.sid)
     {
@@ -590,23 +604,8 @@ fn dispatch(relay: &LiveRelay, room: &str, claims: &Claims, request: Request, op
         relay.refused();
         return failed(id, "unknown_session", "this session belongs to another connection");
     }
-    // A guest presents a capability, not an account: it may preview and redeem at once, but a
-    // fresh join waits for the redemption to record the grant. The admission is keyed by the
-    // stable guest sid, so a reconnect after a dropped socket keeps it. A resume of an
-    // already-admitted session passes, because `admits` proves the sid. Revoking the grant ends
-    // the admission, so both a reconnect and a resume are refused and the refusal says why.
     if claims.is_guest() {
-        let (revoked, admitted) = {
-            let admissions = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            (admissions.is_revoked(room, &claims.sid), admissions.admits(room, &claims.sid))
-        };
-        // A revoked grant ends the access, not only the next join: a session this guest already
-        // holds is refused too. Leaving stays open, so the seat can still be given back.
-        let held = request.call.session().is_some() && !matches!(&request.call, Call::Leave { .. });
-        if revoked && (matches!(&request.call, Call::Join { .. }) || held) {
-            relay.refused();
-            return failed(id, "revoked", "the invite's grant was revoked");
-        }
+        let admitted = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).admits(room, &claims.sid);
         if matches!(&request.call, Call::Join { resume: Resume::New, .. }) && !admitted {
             relay.refused();
             return failed(id, "forbidden", "open the invite before joining a fresh session");

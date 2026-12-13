@@ -70,6 +70,18 @@ struct App {
     /// A room was closed because the active workbook changed: do not reopen it this run.
     #[cfg(feature = "collab")]
     live_closed: bool,
+    /// The share link this window was opened with: the cabinet's own argument or
+    /// `GRIDCRAFT_LIVE_LINK` on the environment path.
+    #[cfg(feature = "collab")]
+    live_link: Option<String>,
+    /// The relay URL the room was dialled at, so a link minted from inside the room names the
+    /// same relay without a cabinet token in the environment.
+    #[cfg(feature = "collab")]
+    live_relay: String,
+    /// The guest's stay ended (its grant was revoked): the document is the user's own copy now
+    /// and no environment room is opened again this run. An explicit new link still joins.
+    #[cfg(feature = "collab")]
+    live_ended: bool,
 }
 
 #[cfg(feature = "collab")]
@@ -94,10 +106,17 @@ impl App {
             }
         }
         self.enter_queued_text();
-        let Some(room) = self.live.as_mut() else { return };
-        if room.link() != live::Link::Live
-            && let Err(error) = room.reconnect()
-        {
+        // A broken link is rejoined before the pump; a grant that was revoked during the stay is
+        // not a broken link, so the room is closed with the relay's reason instead.
+        let reconnect = {
+            let Some(room) = self.live.as_mut() else { return };
+            if room.link() != live::Link::Live { room.reconnect().err() } else { None }
+        };
+        if let Some(error) = reconnect {
+            if let live::LiveError::Revoked(reason) = error {
+                self.end_room(reason);
+                return;
+            }
             log::debug!("collab: reconnect failed: {error}");
         }
         let Some(doc) = self.app.session.active() else { return };
@@ -113,8 +132,9 @@ impl App {
         let workbook = doc.wb.clone();
         let selection = doc.selection.current();
         let sheet = doc.wb.active().map(|sheet| sheet.name.clone());
-        match room.tick(&workbook) {
-            Ok(tick) => {
+        let stepped = self.live.as_mut().map(|room| room.tick(&workbook));
+        match stepped {
+            Some(Ok(tick)) => {
                 if let Some(applied) = tick.applied
                     && let Some(doc) = self.app.session.active_mut()
                 {
@@ -125,19 +145,34 @@ impl App {
                     doc.undo.clear();
                     doc.redo.clear();
                 }
-                if let Some(sheet) = sheet
-                    && let Err(error) = room.announce_sheet(&sheet)
-                {
-                    log::debug!("collab: presence not published: {error}");
+                if let Some(room) = self.live.as_mut() {
+                    if let Some(sheet) = sheet
+                        && let Err(error) = room.announce_sheet(&sheet)
+                    {
+                        log::debug!("collab: presence not published: {error}");
+                    }
+                    let _ = room.announce(gridcraft_collab_adapter::PresenceValue::Selection(selection));
                 }
-                let _ = room.announce(gridcraft_collab_adapter::PresenceValue::Selection(selection));
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 log::debug!("collab: {error}");
-                if matches!(error, live::LiveError::Relay(_) | live::LiveError::Gap { .. }) {
-                    room.set_link(live::Link::Down);
+                match error {
+                    // The guest's grant was revoked while the room was open: the stay ends here,
+                    // with the relay's reason on the link surface, and the adopted document stays
+                    // in the editor as the user's own copy.
+                    live::LiveError::Revoked(reason) => {
+                        self.end_room(reason);
+                        return;
+                    }
+                    live::LiveError::Relay(_) | live::LiveError::Gap { .. } => {
+                        if let Some(room) = self.live.as_mut() {
+                            room.set_link(live::Link::Down);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            None => return,
         }
         // The conversation panel is a pure view too: resolve the room's conversation once, poll it
         // while the panel is open, and perform the post a button asked for. The draft stays in the
@@ -180,12 +215,12 @@ impl App {
         if let Some(pending) = previous_share.pending {
             // The panel's lifetime choice becomes an absolute deadline at the moment of the mint.
             let expires_at_ms = share.expires.at(now_ms());
+            let relay_url = self.live_relay.clone();
             match room.share(contract_access(pending), expires_at_ms) {
                 Ok((invite, key)) => {
-                    let relay = live::transport_from_env().map(|(url, _)| url).unwrap_or_default();
                     share.link = Some(gridcraft_ui_egui::collab::ShareLink {
                         access: pending,
-                        url: live::share_link(&relay, room.document(), &key),
+                        url: live::share_link(&relay_url, room.document(), &key),
                         id: invite.id.as_str().to_owned(),
                     });
                     share.ended = false;
@@ -254,9 +289,11 @@ impl App {
             self.app.collab = None;
         }
         // A share link opens the app without an account: the cabinet hands `gridcraft://live/…`
-        // to the app, and the guest entry surface starts with that link.
+        // to the app as its own argument, and `GRIDCRAFT_LIVE_LINK` still serves the environment
+        // path. A stay that already ended is not reopened from the same link.
         if self.app.collab.is_none()
-            && let Some(link) = live::share_link_from_env()
+            && !self.live_ended
+            && let Some(link) = self.live_link.clone()
         {
             self.app.collab = Some(guest_view(link));
         }
@@ -273,6 +310,9 @@ impl App {
             match live::join_share_link(&link, &live::guest_actor_from_env()) {
                 Ok(room) => {
                     log::info!("collab: joined {} from a shared link", room.document().as_str());
+                    if let Ok(address) = live::parse_share_link(&link) {
+                        self.live_relay = address.relay;
+                    }
                     self.live = Some(room);
                     self.live_doc = uid;
                 }
@@ -285,6 +325,11 @@ impl App {
             }
             return;
         }
+        // A guest's stay that ended is not followed by the account path: the cabinet's token
+        // belongs to another surface, and the adopted document is not published into a room.
+        if self.live_ended {
+            return;
+        }
         let Some((document, actor, role)) = live::config_from_env() else { return };
         let Some((uid, workbook)) = self.app.session.active().map(|doc| (doc.uid, doc.wb.clone())) else { return };
         let Some((url, token)) = live::transport_from_env() else {
@@ -292,7 +337,10 @@ impl App {
             return;
         };
         let relay: Arc<dyn live::Relay> = match gridcraft_collab_server::RemoteSession::connect(&url, &token, document.clone()) {
-            Ok(session) => Arc::new(session),
+            Ok(session) => {
+                self.live_relay = url.clone();
+                Arc::new(session)
+            }
             Err(error) => {
                 log::warn!("collab: the relay refused the connection: {error}");
                 return;
@@ -305,6 +353,19 @@ impl App {
             }
             Err(error) => log::warn!("collab: the live room did not open: {error}"),
         }
+    }
+
+    /// A guest's stay ends when the relay revokes the grant it joined under. The room is closed
+    /// for the rest of the run (the same link is not retried, and no cabinet room replaces it),
+    /// and the document the room last showed stays in the editor as the user's own copy: nothing
+    /// is rolled back, and saving it is an ordinary Save As. The link surface says why instead of
+    /// offering a room that will refuse every call.
+    fn end_room(&mut self, reason: String) {
+        log::warn!("collab: the guest's stay ended: {reason}");
+        self.live = None;
+        self.live_ended = true;
+        let link = self.app.collab.as_ref().and_then(|view| view.join.as_ref().map(|join| join.link.clone())).unwrap_or_default();
+        self.app.collab = Some(ended_view(link, reason));
     }
 
     /// Enter the formula-bar commits the UI queued on the room's lock-free text surface. The room
@@ -351,7 +412,26 @@ fn guest_view(link: String) -> gridcraft_ui_egui::collab::View {
         open: false,
         share: gridcraft_ui_egui::collab::Share::default(),
         conversation: None,
-        join: Some(gridcraft_ui_egui::collab::Join { link, pending: true, error: None }),
+        join: Some(gridcraft_ui_egui::collab::Join { link, pending: true, error: None, ended: false }),
+    }
+}
+
+/// The view a shared link leaves behind when the stay ends: the link that was joined and the
+/// relay's reason, with no document named, so nothing gates the sheet the user still holds. The
+/// panel draws the closed state and offers only closing it.
+#[cfg(feature = "collab")]
+fn ended_view(link: String, reason: String) -> gridcraft_ui_egui::collab::View {
+    gridcraft_ui_egui::collab::View {
+        document: String::new(),
+        me: live::guest_actor_from_env(),
+        access: gridcraft_ui_egui::collab::Access::View,
+        connected: false,
+        version: 0,
+        participants: Vec::new(),
+        open: false,
+        share: gridcraft_ui_egui::collab::Share::default(),
+        conversation: None,
+        join: Some(gridcraft_ui_egui::collab::Join { link, pending: false, error: Some(reason), ended: true }),
     }
 }
 
@@ -752,6 +832,10 @@ struct DesktopArgs {
     invalid: Option<String>,
     sample: Option<String>,
     files: Vec<String>,
+    /// The live share link this window was opened with. The cabinet hands the app its own
+    /// `gridcraft://live/…` as an argument (a platform deep link arrives the same way, as a
+    /// positional argument); a link is not a file and is never sent to the file opener.
+    live_link: Option<String>,
 }
 
 fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Option<String>) -> DesktopArgs {
@@ -787,7 +871,28 @@ fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Optio
                 i += 1;
                 parsed.sample = Some(args.get(i).cloned().unwrap_or_else(|| "sales".into()));
             }
+            "--live-link" => {
+                i += 1;
+                match args.get(i).filter(|v| !v.is_empty() && !v.starts_with("--")) {
+                    Some(link) => {
+                        parsed.live_link = Some(link.clone());
+                    }
+                    None => {
+                        parsed.invalid.get_or_insert_with(|| "--live-link needs a link".to_owned());
+                        // The option in the value position is read as an option again.
+                        i -= 1;
+                    }
+                }
+            }
             a if a.starts_with("-psn_") => {}
+            // The cabinet's own deep link, without an option: the app is launched with the
+            // `gridcraft://live/…` string the share panel minted. A bare URI names no file, so it
+            // never reaches the file list; the join surface refuses a malformed one by name.
+            a if a.starts_with("gridcraft://live/") => {
+                if parsed.live_link.is_none() {
+                    parsed.live_link = Some(a.to_string());
+                }
+            }
             a => parsed.files.push(a.to_string()),
         }
         i += 1;
@@ -876,6 +981,10 @@ fn main() -> eframe::Result<()> {
     let control_port: Option<u16> = (!nightly).then(|| std::env::var("GRIDCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())).flatten();
     let control_token: Option<String> = (!nightly).then(|| std::env::var("GRIDCRAFT_CONTROL_TOKEN").ok()).flatten();
     let parsed = desktop_args(&args, control_port, control_token);
+    // The live share link this window was opened with: the cabinet's argument first, then the
+    // `GRIDCRAFT_LIVE_LINK` environment path the earlier surface used.
+    #[cfg(feature = "collab")]
+    let live_link = parsed.live_link.clone().or_else(live::share_link_from_env);
     let (control_port, control_token, sample, files) =
         (parsed.control_port, parsed.control_token.clone(), parsed.sample.clone(), parsed.files.clone());
     if let Some(problem) = &parsed.invalid {
@@ -1040,6 +1149,12 @@ fn main() -> eframe::Result<()> {
                     live_doc: 0,
                     #[cfg(feature = "collab")]
                     live_closed: false,
+                    #[cfg(feature = "collab")]
+                    live_link: live_link.clone(),
+                    #[cfg(feature = "collab")]
+                    live_relay: String::new(),
+                    #[cfg(feature = "collab")]
+                    live_ended: false,
                 }))
             }),
         )
@@ -1178,6 +1293,28 @@ mod launch_separator_tests {
         let parsed = desktop_args(&plain, None, None);
         assert_eq!((parsed.control_port, parsed.files), (Some(7979), Vec::<String>::new()));
         assert!(!nightly_control_refused(false, &plain), "the stable app keeps its control channel");
+    }
+
+    #[test]
+    fn the_cabinets_live_link_is_an_argument_and_never_a_file() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let bare = "gridcraft://live/room?relay=ws://relay/&invite=k";
+        let positional = desktop_args(&args(&[bare]), None, None);
+        assert_eq!(positional.live_link.as_deref(), Some(bare), "the cabinet's link is the window's room");
+        assert!(positional.files.is_empty(), "a URI names no file, so the opener never sees it");
+
+        let flagged = desktop_args(&args(&["--live-link", bare, "book.xlsx"]), None, None);
+        assert_eq!(flagged.live_link.as_deref(), Some(bare));
+        assert_eq!(flagged.files, ["book.xlsx"], "a real file still opens beside the link");
+
+        let missing = desktop_args(&args(&["--live-link"]), None, None);
+        assert!(missing.invalid.is_some(), "an option without its link is refused, not guessed");
+        assert!(missing.live_link.is_none());
+
+        // After the Launcher's separator every word is a file, even a link.
+        let after = desktop_args(&launcher_argv(&[bare]), None, None);
+        assert!(after.live_link.is_none());
+        assert_eq!(after.files, [bare]);
     }
 
     #[test]

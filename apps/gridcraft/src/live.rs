@@ -63,6 +63,9 @@ pub(crate) enum LiveError {
     Gap { current: u64, got: u64 },
     /// The relay refused a join, a submit or a presence frame.
     Relay(String),
+    /// The grant this guest joined under was revoked: the room is closed, not reconnecting. The
+    /// relay's own reason travels with it, so the window can say why it lost the room.
+    Revoked(String),
 }
 
 impl fmt::Display for LiveError {
@@ -74,6 +77,7 @@ impl fmt::Display for LiveError {
                 write!(f, "the relay sequenced at {got} while the room is at {current}; replay the tail")
             }
             LiveError::Relay(message) => f.write_str(message),
+            LiveError::Revoked(message) => f.write_str(message),
         }
     }
 }
@@ -846,7 +850,14 @@ fn describe(value: PresenceValue, replica: &Replica) -> String {
 }
 
 fn relay_error(error: impl fmt::Display) -> LiveError {
-    LiveError::Relay(error.to_string())
+    let message = error.to_string();
+    // A revoked grant is not a broken link: reconnecting would only be refused again, so the
+    // shell closes the room and keeps the document instead of retrying forever. The transport
+    // wraps every protocol refusal as an invalid request, so the grant's name may sit inside it.
+    if message.starts_with("revoked") || message.contains(": revoked") {
+        return LiveError::Revoked(message);
+    }
+    LiveError::Relay(message)
 }
 
 fn submit_error(error: SubmitError) -> LiveError {
@@ -1191,6 +1202,18 @@ mod tests {
         assert_eq!(ann.link(), Link::Live);
         assert!(ann.tick(&edited).expect("reconnected").published);
         assert_eq!(ann.version(), 2);
+    }
+
+    #[test]
+    fn a_revoked_refusal_is_a_closed_room_not_a_broken_link() {
+        let revoked = "invalid request: revoked: the invite's grant was revoked";
+        assert_eq!(relay_error(revoked), LiveError::Revoked(revoked.to_owned()), "a revoked grant ends the stay");
+        assert_eq!(
+            relay_error("unknown session"),
+            LiveError::Relay("unknown session".to_owned()),
+            "every other refusal is a link that may be rejoined"
+        );
+        assert_eq!(LiveError::Revoked(revoked.to_owned()).to_string(), revoked);
     }
 
     #[test]
@@ -1605,6 +1628,65 @@ mod tests {
                 GuestError::Refused("the relay does not know this link's key".to_owned())
             );
             assert_eq!(join_share_link("gridcraft://workbook", "alice").err().expect("not a link"), GuestError::Link(LinkError::NotLive));
+        }
+
+        /// A guest editor shares from inside the room: the mint rides the guest's own admitted
+        /// session, so no cabinet token is involved, and the link it composes names the relay the
+        /// join actually dialled.
+        #[test]
+        fn a_guest_editor_mints_a_link_that_names_the_rooms_relay() {
+            let (server, document) = server("book");
+            let ann = editor(&server, &document);
+            let (_, key) = ann.share(Access::Edit, None).expect("the host mints an edit link");
+            let address = parse_share_link(&share_link(&server.url(), &document, &key)).expect("the host's link parses");
+
+            let guest = join_share_link(&share_link(&server.url(), &document, &key), "alice").expect("the guest joins");
+            assert_eq!(guest.role(), Role::Edit, "the invite's access is the guest's role");
+
+            let (invite, guest_key) = guest.share(Access::View, None).expect("a guest editor mints without a cabinet token");
+            assert_eq!(invite.document, document);
+            let link = share_link(&address.relay, guest.document(), &guest_key);
+            assert_eq!(parse_share_link(&link).expect("the composed link parses").relay, server.url(), "the link names the relay the room dialled");
+
+            let mut second = join_share_link(&link, "bob").expect("the guest's own link opens");
+            assert_eq!(second.role(), Role::View, "the second guest joins as the link grants");
+            let adopted = second.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+            assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)), "the invited guest reads the room");
+        }
+
+        /// The host revokes the grant while the guest's room is open: the next pump is not a
+        /// broken link but a closed room, and the relay's own reason travels on the refusal.
+        #[test]
+        fn a_grant_revoked_during_the_stay_ends_the_room_with_its_reason() {
+            let (server, document) = server("book");
+            let claims = gridcraft_collab_server::Claims {
+                sub: "ann".into(),
+                app: gridcraft_collab_server::APP.into(),
+                doc: document.as_str().to_owned(),
+                role: Role::Edit,
+                sid: "s-ann".into(),
+                exp: u64::MAX,
+            };
+            let token = gridcraft_collab_server::auth::sign(&claims, SECRET).expect("the token signs");
+            let host = gridcraft_collab_server::RemoteSession::connect(&server.url(), &token, document.clone()).expect("the host dials");
+            let _ = SessionContract::join(&host, &document, &JoinRequest { display: "ann".into(), role: Role::Edit, resume: Join::New })
+                .expect("the host joins");
+            let (_, key) = Invites::mint(&host, &document, Access::Edit, None).expect("the host mints");
+
+            // The guest's own dial and redemption, so the grant id is the one the test revokes.
+            let (session, preview) = gridcraft_collab_server::RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the guest dials");
+            let OpenOutcome::Granted(grant) = Invites::open(&session, &key, "alice").expect("alice redeems") else {
+                panic!("the first redemption grants");
+            };
+            let mut guest = LiveRoom::connect_guest(Arc::new(session), preview.document.clone(), "alice", Role::Edit).expect("the guest joins");
+            guest.tick(&Workbook::new()).expect("pump");
+            assert_eq!(guest.link(), Link::Live, "the guest's room is up before the grant ends");
+
+            Invites::revoke_grant(&host, &grant.id).expect("the host ends the grant");
+            match guest.tick(&Workbook::new()) {
+                Err(LiveError::Revoked(reason)) => assert!(reason.contains("revoked"), "the relay's reason travels: {reason}"),
+                other => panic!("a revoked grant must close the room, not break the link: {other:?}"),
+            }
         }
     }
 }
