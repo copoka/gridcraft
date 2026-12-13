@@ -1400,3 +1400,34 @@ all green with the pins; `clippy -D warnings` is clean for both. Pushed to fork 
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the guest side of the link —
 parse `gridcraft://live/…`, dial `RemoteSession::connect_guest`, `Invites::open`, join.
+
+## 85. The guest side: a link joins the room without an account (2026-12-13)
+
+The slice §84 named for this line: the link a share panel mints is now read and dialled on the
+guest side, where the key is the whole credential (no cabinet token, no `GRIDCRAFT_LIVE_ROOM`).
+
+- **Address.** `live::parse_share_link` reads `gridcraft://live/<room>?relay=<url>&invite=<key>`;
+  the parameters may swap and an unknown one is ignored, but a link missing the room, the relay
+  or the key is refused by name (`LinkError`). A `gridcraft://workbook` URI is not a link.
+- **Joining.** `live::join_share_link` dials `RemoteSession::connect_guest`, redeems the key with
+  `Invites::open` and joins with the grant's access, so a view link joins as a viewer.
+  `LiveRoom::connect_guest` shares the join path with `connect` but has no seed: a guest always
+  adopts the room's document, even an empty one, and never feeds its own file into it.
+- **The dead links.** An expired, revoked, spent or unknown key is refused with the relay's own
+  reason ("the invite has expired", "the invite was revoked"), before any local document is
+  published.
+- **Surface.** `collab::Join` on the view: a window with the link, a `Join the room` button the
+  shell consumes on its tick, and the reason on a refusal. `GRIDCRAFT_LIVE_LINK` opens the app
+  with it, and a dead link stays there instead of becoming a silent single-user window. A link
+  surface is not a room: the sheet stays editable and the status bar says nothing until a join.
+- **Tests.** App bin 98 (90 at §84; 8 new): the parser and its refusals, the mock-hub adoption,
+  and over the real transport a valid link joining as a viewer, an expired and a revoked key
+  refused with their reasons, an unknown key and a broken link. UI `it/collab_join` 5 (new):
+  the link, the button, the reason, the ungated sheet, a closed surface, the joined room.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5796 tests, 0 failed,
+5 skipped, parity 282/296. With `collab`: UI 1349 integration, UI lib 447, app bin 98, all green
+with the pins; `clippy -D warnings` is clean for both. Pushed to fork `collab/integration`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the cabinet surface of the
+link — hand the guest link to the shell and end the guest's stay on a revoked grant.
