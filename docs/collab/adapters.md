@@ -469,9 +469,9 @@ unknown key/id refusal.
     restores the workbook, the retained tail and the join sequence. A set is flushed before its
     reply; a torn last record is never an acknowledged version and is dropped on open; a log that
     names another room or has a hole in its versions is refused instead of served. The lock-free
-    text state and the invites/grants registries stay process-local, and a client's unacknowledged
-    submission is not de-duplicated by name across a restart (the transport's table is in memory):
-    both are named limits, and persisting text needs the contract to expose its state.
+    text state and the invites/grants registries stayed process-local, and a client's
+    unacknowledged submission was not de-duplicated by name across a restart: the text and name
+    limits are closed in item 14, and the invites/grants registries remain process-local.
 13. ~~Give the relay a healthcheck and metrics.~~ Done in increment 28: `crates/collab-server/src/health.rs`
     answers plain `GET /healthz` (JSON: status, version, contract, room and client counts, journal
     and store state, last durable version) and `GET /metrics` (Prometheus text) on the relay's
@@ -481,3 +481,14 @@ unknown key/id refusal.
     with a 503 until a restart drops the foreign tail. The counters are process-local, and a
     host-wide room registry under one listener is the next step only if the cabinet serves several
     documents from one process.
+14. ~~Make the text state durable and the submission name table outlive the process.~~ Done in
+    increment 29: the contract keeps `TextState` opaque (no wire form, no constructor), so the log
+    keeps the operations — `T` records for a text's creation and every merged insert or delete, no
+    version — and recreates the state by replaying them through `RgaEngine` on open, flushing each
+    before the state it produces is visible. A named chunked set is written as one `F` record
+    carrying the cabinet session and the client's content-addressed name with the set, so the flush
+    that acknowledged the version also makes a retry recognisable; `LiveRelay::submit_named`
+    answers a remembered `(sid, name)` before it authors, and the transport asks `landed` before it
+    buffers a part. A compaction rewrite carries the text records and the evicted names (`N`
+    records). The table holds the newest 64 finished submissions; a retry older than the window is
+    a fresh set. Health gained `texts` / `gridcraft_relay_texts`.

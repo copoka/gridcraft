@@ -1213,3 +1213,34 @@ and the rerun is the green one. Pushed to fork `collab/integration`; `#5230` (`c
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) done — health and metrics;
 (d) text-state durability and the submission name table across a restart; (e) a room registry over
 one listener if several documents share a host.
+
+## 79. Texts and submission names outlive the relay (2026-12-13)
+
+Queue item (d) is behaviour: a restarted room returns the same texts and answers a repeated
+submission under the same name with the version it already took. Pin `269f4327` untouched.
+
+- **Texts.** `TextState` is opaque — no wire form, no constructor — so the log keeps the operations:
+  `T` records (a text's creation, each merged insert and delete, no version) replayed through
+  `RgaEngine` on open. Each record is flushed before the state it produces is visible; a failed
+  append poisons the room exactly as a failed set does.
+- **Names.** A named chunked set is one `F` record carrying the cabinet session and the client's
+  content-addressed name with the set, so the flush that acknowledged the version also makes a
+  retry recognisable. `LiveRelay::submit_named` answers a remembered `(sid, name)` before it
+  authors, and the transport asks `landed` before buffering a part; the table keeps the newest 64
+  finished submissions, and `sid` is stable across a reconnect, so two clients' identical bytes
+  stay two submissions.
+- **Compaction** rewrites the text records and the evicted names (`N` records), so a restart after
+  a rewrite loses neither a text nor a retry window. **Health** gained `texts` /
+  `gridcraft_relay_texts` — the part of the room the journal position does not describe.
+- **Tests.** Server integration 43 (41 before): two clients' runs on one text, a restart, the same
+  text at the acknowledged version, a repeated chunked submission answered with its old version
+  and no version moved, then a new set on the restored counter; and a case that compacts past the
+  set and repeats it after the rewrite. Crate unit 21 (19 before). **Limit.** The table spans its
+  64 newest finished submissions; an older retry is a fresh set.
+
+Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`): 10/10 steps, 5 780 tests,
+0 failed, 5 skipped, parity 282/296. A first run failed two wall-clock bounds at load ~86 (xlsx
+controls 4.4 s, math::gate 17.4 s over its 15 s); both pass alone and the rerun is the green one.
+Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`, `.github`, pin untouched.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) done — health; (d) done — texts and names; (e) a room registry over one listener if several documents share a host.
