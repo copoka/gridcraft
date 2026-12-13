@@ -1244,3 +1244,34 @@ controls 4.4 s, math::gate 17.4 s over its 15 s); both pass alone and the rerun 
 Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`, `.github`, pin untouched.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) done — health; (d) done — texts and names; (e) a room registry over one listener if several documents share a host.
+
+## 80. One listener, several rooms (2026-12-13)
+
+Queue item (e) is behaviour: a host that holds several documents serves them from one address and
+port. Pin `269f4327` untouched.
+
+- **Registry.** `crates/collab-server/src/rooms.rs`: `Rooms` keys a `LiveRelay` by the document it
+  serves; `Server::serve_rooms` binds one listener and every connection is bound to one room.
+- **Selection.** A path segment (`/room/<id>` or `/<id>`) names the room and must agree with the
+  token's `doc`; with no path, the token's document or the one room that admits the session the
+  first frame resumes picks it. After selection the connection is pinned, so a call for another
+  document is `wrong_doc`; a path to a missing room is a 404 before the upgrade.
+- **Isolation.** Each room keeps its own journal, snapshot, store, texts, invites and health; a role
+  is a session's role in one room, so a viewer in one room edits its neighbour where the token says
+  so. `Rooms::remove` stops new connections and probes for a room; a connection already in it keeps
+  its handle, and the neighbours keep serving.
+- **Health.** `/healthz` and `/metrics` answer the listener's totals and each room's view
+  (`room.<id>`; labelled gauges); `/healthz/<id>` and `/metrics/<id>` answer one room, and an
+  unknown room is a 404. With one room the answers are the single-room bodies, so a one-document
+  host is unchanged.
+- **Tests.** Server integration 48 (43 before; five room cases: two rooms and two clients, a
+  path-less first frame, a reconnect, viewer/editor isolation with a cross-room token, and removing
+  a room). Crate unit 23 (21 before: path parsing and the registry).
+
+Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`): 10/10 steps, 5 787 tests,
+0 failed, 5 skipped, parity 282/296. A first run failed the wall-clock
+`xlsx::controls_tests::many_listed_controls_read_in_linear_time` (3.47 s against its 3 s bound) and
+the rerun is the green one. Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`,
+`.github` and the pin untouched; main still `607466fa`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.

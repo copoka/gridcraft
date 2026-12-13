@@ -492,3 +492,15 @@ unknown key/id refusal.
     buffers a part. A compaction rewrite carries the text records and the evicted names (`N`
     records). The table holds the newest 64 finished submissions; a retry older than the window is
     a fresh set. Health gained `texts` / `gridcraft_relay_texts`.
+15. ~~Serve several documents under one listener.~~ Done in increment 30: `Rooms` keys a
+    `LiveRelay` by the document it serves and `Server::serve_rooms` binds one address and port for
+    all of them. The room is chosen when a connection joins: a path segment (`/room/<id>` or
+    `/<id>`, which must agree with the token's document), or, with no path, the token's document
+    or the one room that admits the session the first frame resumes. A connection is pinned to its
+    room for its lifetime, so a call for another document is `wrong_doc`. Each room keeps its own
+    journal, snapshot, health and roles: a viewer in one room holds no role in the next, and
+    `Rooms::remove` stops new connections and probes for a room while its neighbours keep serving.
+    `/healthz` and `/metrics` answer the listener's totals and each room's view; `/healthz/<id>`
+    and `/metrics/<id>` answer one room, and an unknown room is a 404. With one room the answers
+    are the single-room ones, so a host that runs one document is unchanged. The `craft-live`
+    surface is untouched.
