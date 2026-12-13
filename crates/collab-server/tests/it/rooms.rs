@@ -115,6 +115,32 @@ fn a_reconnect_resumes_the_room_and_its_tail() {
     assert_eq!(health_at(&server, "/healthz/book-a")["journal"]["head"], 1, "the reconnect added no version");
 }
 
+/// A room that no socket has held for the TTL is unloaded while its neighbour, held by a client,
+/// keeps serving and writing: the idle sweep measures connections, not admitted sessions, so a
+/// reconnect inside the TTL still resumes.
+#[test]
+fn an_idle_room_is_unloaded_and_a_held_room_is_not() {
+    let rooms = Rooms::new();
+    for document in ["book-a", "book-b"] {
+        rooms.insert(document, Arc::new(LiveRelay::new(DocumentId::new(document), 100)));
+    }
+    let server = Server::serve_rooms(rooms.clone(), SECRET.to_vec()).expect("the listener binds");
+    let a = DocumentId::new("book-a");
+    let ann = connect(&server, "book-a", "ann", Role::Edit, "s-ann");
+    let (session, _) = join(&ann, &a, "ann", Join::New);
+    assert_eq!(rooms.active("book-a"), 1, "the listener counts the connection against its room");
+    assert_eq!(rooms.active("book-b"), 0);
+
+    assert!(rooms.reap(10_000, 30_000).is_empty(), "a room seen empty for the first time only starts its clock");
+    assert_eq!(rooms.reap(40_000, 30_000), vec!["book-b".to_owned()], "only the room no socket holds is unloaded");
+    assert_eq!(probe(&server, "/healthz/book-b").0, 404, "the unloaded room has no health");
+    assert_eq!(health_at(&server, "/healthz")["rooms"], 1, "the listener names the room it still serves");
+
+    let mut replica = Replica::blank("ann", Role::Edit);
+    write(&mut replica, &ann, &a, &session, "ann", "A1", "1");
+    assert_eq!(health_at(&server, "/healthz/book-a")["journal"]["head"], 1, "the held room still takes writes");
+}
+
 /// A viewer in one room is a viewer there only: the same account edits the neighbour, and the room
 /// where it reads never moves. A token for one document cannot open another room's path.
 #[test]

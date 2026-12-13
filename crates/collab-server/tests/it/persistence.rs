@@ -4,11 +4,12 @@
 //! reopen the room on the same file, once through the transport and once on a compacted journal.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_live::{Body, DocumentId, Join, JoinRequest, ReplicaId, Role, Scope, Sequence, Session, Texts};
+use craft_live::{Body, DocumentId, Join, JoinRequest, Presence, ReplicaId, Role, Scope, Sequence, Session, Texts};
 use gridcraft_collab_adapter::{CHANGE_SCOPE, CellInput, Op, Origin, Proposal, Replica, SheetKey, Snapshot, TextDraft, cell_text_id};
-use gridcraft_collab_server::{LiveRelay, RemoteSession, Server, command_tail};
+use gridcraft_collab_server::{LiveRelay, RemoteSession, Rooms, Server, command_tail};
 use gridcraft_core::CellRef;
 
 use super::{SECRET, join, token, write};
@@ -114,7 +115,8 @@ fn a_room_survives_a_restart_with_its_counter_and_tail() {
 
 /// A journal that compacted before the restart reopens on its snapshot and the retained tail: a
 /// peer below the compaction point gets the snapshot followed by the retained sets, a peer at the
-/// compaction point gets only the tail, and both land on the same workbook.
+/// compaction point gets only the tail, and both land on the same workbook — the restart from the
+/// snapshot is the journal replay the old host performed.
 #[test]
 fn a_compacted_room_reopens_on_its_snapshot_and_retained_tail() {
     let scratch = Scratch::new("compacted");
@@ -130,9 +132,15 @@ fn a_compacted_room_reopens_on_its_snapshot_and_retained_tail() {
             seed.submit(&relay, &document, &joined.session, "seed", ops).expect("the room sequences the set");
         }
         expected = seed.commit().expect("the room commits");
+        let health = relay.health();
+        assert_eq!((health.journal.base, health.journal.entries, health.journal.head), (3, 2, 5), "compaction starts at the threshold");
+        assert_eq!(health.store.last_durable_version, 5, "the snapshot and the durable tail agree on the head");
     }
 
     let relay = LiveRelay::open(scratch.log(), document.clone(), 2).expect("the compacted room reopens");
+    let health = relay.health();
+    assert_eq!((health.journal.base, health.journal.entries, health.journal.head), (3, 2, 5), "the snapshot kept its version and the tail its own");
+    assert_eq!(health.store.last_durable_version, 5, "the reopened room continues from the stored version");
     let below = Session::join(&relay, &document, &JoinRequest { display: "late".into(), role: Role::Edit, resume: Join::After(Sequence(0)) })
         .expect("the relay admits a peer below the compaction point");
     assert_eq!(below.sequence, Sequence(5), "the restored head is the stored counter");
@@ -334,6 +342,64 @@ fn a_compaction_keeps_the_texts_and_the_finished_names() {
     let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
     let (bob_session, _) = join(&bob, &document, "bob", Join::After(Sequence(2)));
     assert!(bob.subscribe(&document, &bob_session, Sequence(2)).expect("bob subscribes").is_empty(), "the retry moved no version");
+}
+
+/// Unloading an idle room is not deleting it: the TTL drops the registry's handle, the log stays on
+/// disk, and a host that opens the same path again finds the same journal and counter.
+#[test]
+fn an_idle_room_keeps_its_log_across_a_reap() {
+    let scratch = Scratch::new("reap");
+    let document = DocumentId::new("book");
+    {
+        let rooms = Rooms::new();
+        let relay = Arc::new(LiveRelay::open(scratch.log(), document.clone(), 100).expect("the room opens"));
+        rooms.insert("book", relay.clone());
+        let joined = Session::join(&*relay, &document, &JoinRequest { display: "seed".into(), role: Role::Edit, resume: Join::New })
+            .expect("the relay admits the seed");
+        let mut seed = Replica::blank("seed", Role::Edit);
+        let ops = vec![Op::Cell { sheet: SheetKey(0), at: CellRef::new(0, 0), input: CellInput::Auto("1".into()) }];
+        seed.submit(&*relay, &document, &joined.session, "seed", ops).expect("the room sequences the set");
+        assert!(rooms.reap(1_000, 1_000).is_empty(), "a room seen empty for the first time only starts its clock");
+        assert_eq!(rooms.reap(2_000, 1_000), vec!["book".to_owned()], "the empty room is unloaded after its TTL");
+        assert!(rooms.is_empty(), "the listener serves no room now");
+    }
+
+    let relay = LiveRelay::open(scratch.log(), document.clone(), 100).expect("the log outlived the unloaded room");
+    assert_eq!(relay.health().journal.head, 1, "the unloaded room kept its journal");
+    let joined = Session::join(&relay, &document, &JoinRequest { display: "late".into(), role: Role::Edit, resume: Join::After(Sequence(0)) })
+        .expect("the reopened room admits a peer");
+    let mut late = Replica::blank("late", Role::Edit);
+    late.apply_entries(&command_tail(&joined.tail)).expect("the restored set applies");
+    assert_eq!(late.version(), 1);
+}
+
+/// Presence is ephemeral by contract, so a restart drops it rather than restoring a stale cursor:
+/// a client that rejoins the restored room republishes, its peer reads the fresh value, and no
+/// version moves — the version the log restored is the one the room still answers.
+#[test]
+fn presence_is_rebuilt_after_a_restart_without_moving_the_restored_version() {
+    let scratch = Scratch::new("presence");
+    let document = DocumentId::new("book");
+    {
+        let relay = LiveRelay::open(scratch.log(), document.clone(), 100).expect("the room opens");
+        let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+        let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+        let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+        Presence::publish(&ann, &document, &ann_session, "cursor", b"A1".to_vec()).expect("ann publishes");
+    }
+
+    let relay = LiveRelay::open(scratch.log(), document.clone(), 100).expect("the room reopens");
+    assert_eq!(relay.health().journal.head, 0, "presence was never a version");
+    let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the restarted relay binds");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann rejoins");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    Presence::publish(&ann, &document, &ann_session, "cursor", b"B2".to_vec()).expect("the rejoined client republishes");
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (_, tail) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+    assert!(tail.is_empty(), "no set was authored after the restore");
+    let peers = Presence::snapshot(&bob, &document).expect("bob reads the room");
+    assert_eq!(peers.len(), 1, "the restored room carries the republished presence, not the stale one");
+    assert_eq!(peers[0].payload, b"B2", "the value is the one ann republished");
 }
 
 /// The restart measured on a room whose compacted snapshot is a real workbook rather than a test

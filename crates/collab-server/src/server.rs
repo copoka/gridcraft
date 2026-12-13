@@ -61,8 +61,13 @@ impl Server {
         // once, when its last part lands, so it takes one version like any other set. The room is
         // part of the key, because two rooms mint session ids from their own counters.
         let pending: Arc<Mutex<Submissions>> = Arc::new(Mutex::new(Submissions::default()));
+        // The idle sweep is the listener's job: a connection's end is a socket event, and the
+        // registry counts sockets, so only the accept loop can tell that a room has been empty for
+        // the TTL a host asked for.
+        let idle_ttl = rooms.idle_ttl();
         let flag = shutdown.clone();
         thread::Builder::new().name("gridcraft-collab-server".into()).spawn(move || {
+            let mut swept_at = now_ms();
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -76,7 +81,17 @@ impl Server {
                             }
                         });
                     }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                        if let Some(ttl) = idle_ttl {
+                            let now = now_ms();
+                            let period = (ttl / 4).clamp(50, 5_000);
+                            if now.saturating_sub(swept_at) >= period {
+                                swept_at = now;
+                                rooms.reap(now, ttl);
+                            }
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -236,6 +251,19 @@ fn now_seconds() -> u64 {
     0
 }
 
+/// Milliseconds since the epoch for the idle sweep. The socket server is native-only, so the wasm
+/// build has no clock either; an embedder on wasm runs its own sweep.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods, reason = "the socket server is native-only; the idle sweep needs the wall clock")]
+fn now_ms() -> u64 {
+    web_time::SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> u64 {
+    0
+}
+
 fn links(
     mut stream: TcpStream,
     rooms: &Rooms,
@@ -247,6 +275,9 @@ fn links(
     // The room is fixed by the path at the handshake, or by the first frame here. Once fixed it
     // never changes for this connection, so a later call cannot reach a neighbour.
     let mut room: Option<(String, Arc<LiveRelay>)> = fixed.and_then(|id| rooms.get(id).map(|relay| (id.to_owned(), relay)));
+    if let Some((document, _)) = &room {
+        rooms.attach(document);
+    }
     loop {
         match read_frame(&mut stream, true) {
             Ok(Some((0x1 | 0x2, payload))) => {
@@ -280,6 +311,11 @@ fn links(
             Err(_) => break,
         }
     }
+    if let Some((document, _)) = &room {
+        // The socket is gone; the idle clock starts at the moment the room became empty. The
+        // admitted session stays, so a reconnect still resumes it inside the TTL.
+        rooms.detach(document, now_ms());
+    }
 }
 
 /// Route one request to its room, selecting the room on the first frame when the path named none.
@@ -305,6 +341,9 @@ fn dispatch_rooms(
         Some((held, relay)) => (held.clone(), relay.clone()),
         None => match resolve_room(rooms, claims, &request) {
             Some(selected) => {
+                // The connection is bound to this room for its life; the registry counts it so the
+                // idle sweep cannot unload a room a client is still reading.
+                rooms.attach(&selected.0);
                 *room = Some(selected.clone());
                 selected
             }
