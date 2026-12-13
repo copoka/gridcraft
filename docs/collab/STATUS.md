@@ -1461,3 +1461,34 @@ fork `collab/integration`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) a menu item that opens the
 join surface without a link, then a guest's network reconnect that keeps local edits.
+
+## 87. A menu joins a link, and a reconnect keeps the offline edits (2026-12-13)
+
+Drift re-measured: `origin/main` is still `607466fa`, the fork's `collab/integration` stood at
+`f74bf9bb` (the line's own head), and `git diff origin/main HEAD` stays inside the collab
+perimeter and `.github`. `#8139`/`#8201` are still open, so the re-pin stays external; `#5230`,
+`#5216`, `.github` and the pin `269f4327` are untouched.
+
+The slice §86 named: the link had a guest surface only when the window *started* with one, and a
+network drop caught a client up by replacing the document, which threw away what was typed offline.
+
+- **The menu.** `ui.collabJoin` opens the same guest surface a link argument opens, in a window
+  with no room (the Share menu's "Join a Shared Link…", also the native File menu on macOS); the
+  sheet stays editable until the join. The shell consumes the surface's `pending` through
+  `live::join_asked`, which returns the room and the relay the link named.
+- **The reconnect.** `LiveRoom::reconnect(&engine)` takes the offline diff before rejoining,
+  catches up on the relay's tail first, then rebases the local ops on the caught-up sheets
+  (`rebase_local`: an added sheet whose name now exists lands on it, a colliding new key takes the
+  next free one, an edit on a sheet a peer deleted is dropped — the structural delete wins) and
+  submits them, so the relay orders the offline writes last. The merged workbook comes back for
+  the shell to adopt; a failed submit leaves the room `Down` and the next tick retries from the
+  replica.
+- **Tests.** App bin 105 (102 at §86; two `MockHub` reconnect cases and one guest editor over the
+  real transport); UI `it/collab_join` 8 (the menu surface, the ask, expired and revoked reasons).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 0 failed; with
+`collab` UI integration 1352, UI lib 447, app bin 105, all green; `fmt --check` clean. Pushed to
+fork `collab/integration`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the guest participant panel
+(the room's peers beside the link surface) and a disconnect notice that survives the next tick.
