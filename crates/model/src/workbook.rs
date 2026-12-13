@@ -1057,6 +1057,42 @@ mod tests {
         Ok(())
     }
 
+    /// A line rewrite adjusts only the references the line moves: a formula that moves without
+    /// crossing the line keeps its text, a moved reader prints the reference its data moved to,
+    /// and the text a tree has not printed yet is still written out by a JSON image.
+    #[test]
+    fn a_line_rewrite_leaves_the_text_of_unreached_formulas_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for row in 0..8 {
+                sheet.cells.set(gridcraft_core::CellRef::new(row, 0), crate::Cell::value(gridcraft_core::Value::Number(f64::from(row))));
+            }
+            for (a1, text) in [("B2", "=A2*2"), ("B5", "=A5*2"), ("B8", "=$A$1")] {
+                let at = gridcraft_core::CellRef::parse(a1).ok_or("a cell")?;
+                sheet.set_cell(
+                    at,
+                    crate::Cell { value: gridcraft_core::Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() },
+                );
+            }
+        }
+        // The cells move first, then the references follow them, as `Document::apply_ops` does.
+        wb.sheet_mut(0).ok_or("a sheet")?.cells.shift_rows(4, 1);
+        let edit = gridcraft_formula::adjust::Edit::Insert { axis: gridcraft_formula::adjust::Axis::Rows, at: 4, count: 1 };
+        wb.rewrite_refs("Data", &edit)?;
+        let formula_text =
+            |wb: &Workbook, a1: &str| -> Option<Formula> { wb.sheet(0)?.cell(gridcraft_core::CellRef::parse(a1)?)?.formula.as_deref().cloned() };
+        let moved = formula_text(&wb, "B6").ok_or("the moved formula")?;
+        assert!(moved.text.is_pending(), "the rewrite leaves the moved text to its tree");
+        assert_eq!(moved.text.as_str(), "A6*2", "and it prints the reference its data moved to");
+        assert_eq!(formula_text(&wb, "B2").map(|f| f.text.to_string()).as_deref(), Some("A2*2"), "a formula above the line keeps its text");
+        assert_eq!(formula_text(&wb, "B9").map(|f| f.text.to_string()).as_deref(), Some("$A$1"), "an absolute reference moves with its formula");
+        let json = serde_json::to_string(&wb)?;
+        assert!(json.contains(r#""text":"A6*2""#), "an image writes the text the tree prints");
+        Ok(())
+    }
+
     #[test]
     fn text_defaults_round_trip_in_json_and_are_skipped_when_empty() -> Result<(), Box<dyn std::error::Error>> {
         let mut wb = Workbook::new();

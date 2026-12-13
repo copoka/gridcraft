@@ -1778,6 +1778,33 @@ fn grid(replica: &Replica) -> Vec<Option<Value>> {
     out
 }
 
+/// Every formula on a replica's sheets, as `(sheet, cell, text)`, with the text checked against
+/// the tree it came from: a structural set leaves a moved formula's text pending, so reading it
+/// here is where the deferred print is compared with the tree, the peer and the commit.
+fn formulas(replica: &Replica) -> Vec<(usize, CellRef, String)> {
+    let mut out = Vec::new();
+    for (index, sheet) in replica.workbook().sheets.iter().enumerate() {
+        for (at, cell) in sheet.cells.iter() {
+            let Some(formula) = &cell.formula else { continue };
+            let text = formula.with_expr(gridcraft_formula::print).unwrap_or_else(|| formula.text.to_string());
+            assert_eq!(formula.text.as_str(), text, "sheet {index} {at:?}: the text matches the tree it came from");
+            out.push((index, at, text));
+        }
+    }
+    out
+}
+
+/// The `.xlsx` commit — which recalculates on the way in — opened afresh: it must hold the same
+/// document as both replicas, formulas included, so a deferred print and the peer agree with a
+/// whole recalculation and with the file.
+fn assert_commit_agrees(ann: &Replica, bob: &Replica, what: &str) {
+    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
+    assert_eq!(grid(ann), grid(&opened), "{what}: matches a whole recalculation");
+    assert_eq!(grid(bob), grid(&opened), "{what}: and the peer too");
+    assert_eq!(formulas(ann), formulas(bob), "{what}: both replicas hold the same formula text");
+    assert_eq!(formulas(ann), formulas(&opened), "{what}: and the commit agrees");
+}
+
 /// A structural set follows the graph instead of rebuilding it, and what it leaves agrees with a
 /// whole recalculation.
 ///
@@ -1840,10 +1867,8 @@ fn a_structural_set_follows_the_graph_and_the_commit_agrees() {
     assert_eq!(bob.value(key(0), "D1"), Some(Value::Number(0.0)));
     assert_eq!(total(&ann), total(&bob));
 
-    // The commit recalculates from scratch: it must hold the same document.
-    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
-    assert_eq!(grid(&ann), grid(&opened), "the insert matches a whole recalculation");
-    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+    // The commit recalculates from scratch: it must hold the same document, formulas included.
+    assert_commit_agrees(&ann, &bob, "the insert");
 
     // Two rows deleted from the block: the reference inside it is `#REF!`, the total shrinks, and
     // the array formula in the block goes with its row.
@@ -1851,15 +1876,12 @@ fn a_structural_set_follows_the_graph_and_the_commit_agrees() {
     assert_eq!(ann.value(key(0), "F1"), Some(Value::Error(CellError::Ref)), "=A4 lost its cell");
     assert_eq!(bob.value(key(0), "F1"), Some(Value::Error(CellError::Ref)));
     assert_eq!(ann.value(key(0), "B2"), Some(Value::Number(11.0)), "the range lost the deleted rows");
-    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
-    assert_eq!(grid(&ann), grid(&opened), "the delete matches a whole recalculation");
-    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+    assert_commit_agrees(&ann, &bob, "the delete");
 
     // A column inserted shifts the formulas sideways; their values stay where they were.
     commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
     assert_eq!(ann.value(key(0), "C2"), Some(Value::Number(11.0)), "=ROWS moved to C2");
-    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
-    assert_eq!(grid(&ann), grid(&opened), "the column insert matches a whole recalculation");
+    assert_commit_agrees(&ann, &bob, "the column insert");
 
     // A sheet that did not exist resolves now: `=Extra!A1` was `#REF!` and is 7 once `Extra` is
     // there with a value in it.
@@ -1886,8 +1908,6 @@ fn a_structural_set_follows_the_graph_and_the_commit_agrees() {
     assert_eq!(ann.value(key(0), "J4"), Some(Value::Error(CellError::Ref)), "the deleted sheet's reader lost it");
     assert_eq!(bob.value(key(0), "J4"), Some(Value::Error(CellError::Ref)));
 
-    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
-    assert_eq!(grid(&ann), grid(&opened), "every set so far matches a whole recalculation");
-    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+    assert_commit_agrees(&ann, &bob, "every set so far");
     assert_eq!(ann.value(key(0), "A1"), bob.value(key(0), "A1"));
 }

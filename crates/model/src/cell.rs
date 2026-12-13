@@ -1,6 +1,6 @@
 //! Cells.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gridcraft_core::{RangeRef, Value};
 use gridcraft_formula::Expr;
@@ -9,11 +9,123 @@ use serde::{Deserialize, Serialize};
 use crate::python::PyCode;
 use crate::style::StyleId;
 
+/// A formula's canonical text, without the leading `=`.
+///
+/// The text is a pure function of the tree, and printing it is the expensive half of a reference
+/// rewrite (about 0.85 µs a formula on the §96 measurement). A formula built from a tree therefore
+/// keeps the tree and prints the text when something first asks for it; a reader (a file write, a
+/// JSON image, the formula bar) still sees exactly what the tree prints, because [`Deref`] renders
+/// and caches it. A formula read from a file or typed by a user carries its text already.
+///
+/// [`Deref`]: std::ops::Deref
+#[derive(Debug)]
+pub struct FormulaText {
+    text: OnceLock<String>,
+    /// The tree to print from while the text is pending; `None` when the text came from a file or
+    /// a user and there is nothing to print.
+    tree: Option<Arc<Expr>>,
+}
+
+impl FormulaText {
+    /// Text that is already written (a file, a user's entry, a saved image).
+    pub fn from_text(text: impl Into<String>) -> FormulaText {
+        FormulaText { text: OnceLock::from(text.into()), tree: None }
+    }
+
+    /// A formula whose tree is the source of truth: the text is printed on first read.
+    pub fn pending(tree: Arc<Expr>) -> FormulaText {
+        FormulaText { text: OnceLock::new(), tree: Some(tree) }
+    }
+
+    /// The canonical text, printing it from the tree the first time it is asked for.
+    pub fn as_str(&self) -> &str {
+        self.text.get_or_init(|| match &self.tree {
+            Some(e) => gridcraft_formula::print(e),
+            None => String::new(),
+        })
+    }
+
+    /// Whether the text is still to be printed from the tree. A rewrite leaves a moved formula's
+    /// text pending (the tree is what changed); a file or a user's entry carries the text.
+    pub fn is_pending(&self) -> bool {
+        self.text.get().is_none() && self.tree.is_some()
+    }
+}
+
+impl Clone for FormulaText {
+    fn clone(&self) -> FormulaText {
+        FormulaText { text: self.text.clone(), tree: self.tree.clone() }
+    }
+}
+
+impl std::ops::Deref for FormulaText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for FormulaText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for FormulaText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for FormulaText {
+    fn eq(&self, other: &FormulaText) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FormulaText {}
+
+impl PartialEq<str> for FormulaText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for FormulaText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for FormulaText {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl From<String> for FormulaText {
+    fn from(text: String) -> FormulaText {
+        FormulaText { text: OnceLock::from(text), tree: None }
+    }
+}
+
+impl From<&str> for FormulaText {
+    fn from(text: &str) -> FormulaText {
+        FormulaText::from(text.to_string())
+    }
+}
+
+impl Serialize for FormulaText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// A parsed formula. `text` is the canonical formula text without the leading `=`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SavedFormula")]
 pub struct Formula {
-    pub text: String,
+    pub text: FormulaText,
     #[serde(skip)]
     pub expr: Option<Arc<Expr>>,
     /// Legacy array formula (Ctrl+Shift+Enter) covering this range; the formula lives in the
@@ -33,12 +145,14 @@ impl Formula {
     pub fn new(text: &str) -> Formula {
         let body = text.strip_prefix('=').unwrap_or(text);
         match gridcraft_formula::parse(body) {
-            Ok(e) => Formula { text: gridcraft_formula::print(&e), expr: Some(Arc::new(e)), array: None, dynamic: false },
-            Err(_) => Formula { text: body.to_string(), expr: None, array: None, dynamic: false },
+            Ok(e) => Formula { text: FormulaText::from_text(gridcraft_formula::print(&e)), expr: Some(Arc::new(e)), array: None, dynamic: false },
+            Err(_) => Formula { text: FormulaText::from_text(body), expr: None, array: None, dynamic: false },
         }
     }
+    /// A formula from its tree: the text is printed when it is first read, not now.
     pub fn from_expr(e: Expr) -> Formula {
-        Formula { text: gridcraft_formula::print(&e), expr: Some(Arc::new(e)), array: None, dynamic: false }
+        let e = Arc::new(e);
+        Formula { text: FormulaText::pending(Arc::clone(&e)), expr: Some(e), array: None, dynamic: false }
     }
     /// The parsed expression, re-parsing when no tree is cached.
     pub fn expr(&self) -> Option<Expr> {
@@ -75,7 +189,7 @@ struct SavedFormula {
 impl From<SavedFormula> for Formula {
     fn from(f: SavedFormula) -> Formula {
         let expr = gridcraft_formula::parse(&f.text).ok().map(Arc::new);
-        Formula { text: f.text, expr, array: f.array, dynamic: f.dynamic }
+        Formula { text: FormulaText::from(f.text), expr, array: f.array, dynamic: f.dynamic }
     }
 }
 
@@ -179,6 +293,22 @@ mod tests {
         let back: Formula = serde_json::from_str(&serde_json::to_string(&bad)?)?;
         assert_eq!(back, bad);
         assert!(back.expr.is_none());
+        Ok(())
+    }
+
+    /// A formula built from its tree prints the text on first read, so a rewrite that adjusts a
+    /// tree does not print it, and a reader (a JSON image here) still gets the canonical text.
+    #[test]
+    fn a_formula_from_a_tree_prints_its_text_on_first_read() -> Result<(), serde_json::Error> {
+        let f = Formula::from_expr(gridcraft_formula::parse("A1+ 1").expect("a formula"));
+        assert!(f.text.is_pending(), "the text is the tree's to print");
+        assert_eq!(f.text.as_str(), "A1+1", "reading it prints the canonical text");
+        assert!(!f.text.is_pending(), "and the print is kept");
+        let json = serde_json::to_string(&Formula::from_expr(gridcraft_formula::parse("SUM(A1:A2)").expect("a formula")))?;
+        assert!(json.contains("\"text\":\"SUM(A1:A2)\""), "an image carries the printed text: {json}");
+        // Text a file saved is kept as written, whether or not it parses.
+        let read: Formula = serde_json::from_str(r#"{"text": "sum( a1 , 2 )", "array": null}"#)?;
+        assert_eq!(read.text.as_str(), "sum( a1 , 2 )");
         Ok(())
     }
 

@@ -853,20 +853,21 @@ impl Document {
         // follows the cells instead of being rebuilt from every formula.
         let mut moves = Vec::new();
         // A line set rewrites references through the graph's answer: only the formulas the edit
-        // can reach are parsed and adjusted, not every formula in the workbook. A set that is not
-        // a single line edit (or a document without a graph) keeps the wholesale rewrite.
+        // can reach are adjusted, not every formula in the workbook, and the adjusted formulas
+        // keep their text pending (see `FormulaText`). A set that is not a single line edit (or a
+        // document without a graph) keeps the wholesale rewrite.
         let rewrite_plan = match (ops, self.calc.as_ref()) {
             ([op], Some(calc)) => match op {
                 Op::InsertLines { sheet, axis, at, count } => {
                     let index = sheet_index(&keys, *sheet)?;
-                    line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, *count, true)
+                    Some(line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, *count, true))
                 }
                 Op::DeleteLines { sheet, axis, at, count } => {
                     let index = sheet_index(&keys, *sheet)?;
                     // Deleting past the last line removes up to the end of the sheet, as the
                     // rewrite and the graph below both see it.
                     let count = (*count).min(axis.limit().saturating_sub(*at));
-                    line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, count, false)
+                    Some(line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, count, false))
                 }
                 _ => None,
             },
@@ -1818,7 +1819,7 @@ fn rename_sheet(wb: &mut Workbook, key: SheetKey, index: usize, name: &str) -> R
         for (at, formula) in formulas {
             let Some(expr) = formula.expr() else { continue };
             let renamed = adjust::rename_sheet(expr, &old, name);
-            if gridcraft_formula::print(&renamed) == formula.text {
+            if gridcraft_formula::print(&renamed) == formula.text.as_str() {
                 continue;
             }
             let mut next = Formula::from_expr(renamed);
@@ -1965,7 +1966,7 @@ fn delete_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey) -> R
         for (at, formula) in formulas {
             let Some(expr) = formula.expr() else { continue };
             let adjusted = adjust::delete_sheet(expr, &name, &order);
-            if gridcraft_formula::print(&adjusted) == formula.text {
+            if gridcraft_formula::print(&adjusted) == formula.text.as_str() {
                 continue;
             }
             let mut next = Formula::from_expr(adjusted);
@@ -2112,25 +2113,12 @@ fn rewrite_attached(wb: &mut Workbook, target: &str, edit: &adjust::Edit, within
 /// it reads does — so it is not in the list, and [`Workbook::rewrite_refs_visiting`] does not read
 /// it. Same edit, same result, without parsing every formula in the document.
 ///
-/// `None` when the edit moves most of the workbook's formulas anyway: every formula below the line
-/// is reprinted at its new address whether or not the graph names it, so the wholesale rewrite is
-/// no more work and the graph walk would only add to it.
-fn line_rewrite_plan(calc: &Calc, wb: &Workbook, index: usize, axis: adjust::Axis, at: u32, count: u32, insert: bool) -> Option<Vec<Vec<CellRef>>> {
-    // The formulas the edit moves: a cheap count over the edited sheet's cells from `at` down, so
-    // a line inserted over most of the data never pays the graph walk for nothing.
-    let moved = wb
-        .sheet(index)
-        .map(|sheet| {
-            let range = match axis {
-                adjust::Axis::Rows => RangeRef::rows(at, MAX_ROWS - 1),
-                adjust::Axis::Cols => RangeRef::cols(at, MAX_COLS - 1),
-            };
-            sheet.cells.iter_range(range).filter(|(_, cell)| cell.formula.is_some() || cell.py.is_some()).count()
-        })
-        .unwrap_or(0);
-    if moved * 2 >= calc.graph.len() {
-        return None;
-    }
+/// The list is the whole answer even when the line moves most of the formulas: a moved formula's
+/// text is a function of its tree, and the tree only changes when a reference it holds crosses the
+/// line, which is exactly what the graph names. The rewrite therefore does not fall back to the
+/// wholesale walk for a line over most of the sheet; it adjusts the reached formulas and prints
+/// none of them (the model renders the text on first read).
+fn line_rewrite_plan(calc: &Calc, wb: &Workbook, index: usize, axis: adjust::Axis, at: u32, count: u32, insert: bool) -> Vec<Vec<CellRef>> {
     let mut plan = vec![Vec::new(); wb.sheets.len()];
     for (si, cell) in calc.formulas_reading_from(index, axis, at) {
         let moved = if si == index {
@@ -2152,7 +2140,7 @@ fn line_rewrite_plan(calc: &Calc, wb: &Workbook, index: usize, axis: adjust::Axi
         list.sort_unstable();
         list.dedup();
     }
-    Some(plan)
+    plan
 }
 
 /// Retargets a PivotChart's `Sheet!PivotTable` link when it names `old`. A link that names another
@@ -2205,11 +2193,10 @@ mod tests {
         assert_eq!(back.kept, image.kept, "the anchors and the drawing bytes survive JSON");
     }
 
-    /// A line edit's rewrite list is the graph's answer unless the line moves most of the
-    /// formulas: every formula below it is reprinted at its new address either way, so the
-    /// wholesale rewrite is kept there and the graph walk is not paid for nothing.
+    /// A line edit's rewrite list is the graph's answer: a formula is named when it reads the
+    /// edited sheet at or past the line, whatever half of the sheet it sits in.
     #[test]
-    fn a_line_edit_keeps_the_wholesale_rewrite_when_it_moves_most_formulas() {
+    fn a_line_edit_rewrites_the_formulas_the_graph_names() {
         let mut workbook = Workbook::new();
         {
             let sheet = workbook.sheet_mut(0).expect("a sheet");
@@ -2221,17 +2208,17 @@ mod tests {
         let mut calc = Calc::default();
         calc.recalc_all(&mut workbook.clone());
 
-        // A line before row 2 moves seven of the eight formulas: wholesale.
-        assert!(
-            line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 1, 1, true).is_none(),
-            "a line over most of the formulas keeps the wholesale rewrite"
-        );
+        // A line before row 2 makes every one of the eight formulas read past the line, and each
+        // moves down with the data it reads.
+        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 1, 1, true);
+        assert_eq!(plan[0].len(), 8, "every formula reads past the line");
+        assert!(plan[0].iter().all(|c| c.row >= 2), "and is carried to the row it lands on");
         // A line below everything moves no formula and nothing reads past it: the list is empty.
-        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 9, 1, true).expect("a line below the data narrows");
+        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 9, 1, true);
         assert!(plan.iter().all(Vec::is_empty), "nothing is reached below the data");
-        // A line before row 7 moves three formulas (of eight) and names the ones that read past
-        // it, carried to the rows they land on.
-        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 6, 1, true).expect("a line over the tail narrows");
+        // A line before row 7 names the three formulas that read past it, carried to their rows,
+        // and not the five above whose references end before the line.
+        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 6, 1, true);
         let named: Vec<CellRef> = plan[0].clone();
         assert_eq!(named.len(), 3, "the three formulas below the line are named");
         assert!(named.iter().all(|c| c.row >= 6), "and carried past the line");

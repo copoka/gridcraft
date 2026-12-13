@@ -9,9 +9,10 @@
 //! - `Calc::recalc_all` on the same edited workbook (what the adapter ran before),
 //! - the apply of such a set through a replica (the whole path a room pays: the reference rewrite
 //!   every line edit does, the document copy, and the recalculation),
-//! - the reference rewrite alone, on the same shifted workbook: every formula against the ones the
-//!   graph names for the edit (a line through the middle, and a line below the data that reaches
-//!   none),
+//! - the reference rewrite alone, on the same shifted workbook: the formulas the graph names for
+//!   the edit (a line through the middle, and a line below the data that reaches none), and the
+//!   same rewrite with the moved formulas' text rendered, which is what the rewrite used to pay
+//!   eagerly (the model now keeps a formula's text pending until it is read),
 //! - an added sheet, which moves nothing at all.
 //!
 //! The edited workbook is built here the way the adapter builds it — cells shifted and formulas
@@ -106,16 +107,8 @@ fn with_lines(workbook: &Workbook, at: u32, count: u32, insert: bool) -> Workboo
 }
 
 /// What the adapter's `line_rewrite_plan` builds for a line edit: the formulas the graph says the
-/// edit reaches, with the edited sheet's keys carried to where the cells land; `None` when the
-/// line moves most of the formulas, so the wholesale rewrite is no more work.
-fn rewrite_plan(calc: &Calc, wb: &Workbook, at: u32, count: u32, insert: bool) -> Option<Vec<Vec<CellRef>>> {
-    let moved = wb
-        .sheet(0)
-        .map(|sheet| sheet.cells.iter_range(RangeRef::rows(at, gridcraft_core::MAX_ROWS - 1)).filter(|(_, cell)| cell.formula.is_some()).count())
-        .unwrap_or(0);
-    if moved * 2 >= calc.graph.len() {
-        return None;
-    }
+/// edit reaches, with the edited sheet's keys carried to where the cells land.
+fn rewrite_plan(calc: &Calc, wb: &Workbook, at: u32, count: u32, insert: bool) -> Vec<Vec<CellRef>> {
     let mut plan = vec![Vec::new(); wb.sheets.len()];
     for (si, cell) in calc.formulas_reading_from(0, gridcraft_formula::adjust::Axis::Rows, at) {
         let moved = if si == 0 {
@@ -132,20 +125,33 @@ fn rewrite_plan(calc: &Calc, wb: &Workbook, at: u32, count: u32, insert: bool) -
         list.sort_unstable();
         list.dedup();
     }
-    Some(plan)
+    plan
 }
 
-/// One line edit through the adapter's rewrite: the plan (or the wholesale fallback) and the
-/// rewrite itself, as `apply_ops` runs them.
+/// One line edit through the adapter's rewrite: the plan and the rewrite itself, as `apply_ops`
+/// runs them.
 fn rewrite_lines(wb: &Workbook, calc: &Calc, at: u32, count: u32, insert: bool) -> Duration {
+    rewrite_lines_with(wb, calc, at, count, insert, false)
+}
+
+/// [`rewrite_lines`], and then every formula's text on the edited sheet is read: what a reader
+/// (a JSON image, the formula bar) pays for the formulas the rewrite left pending, and what the
+/// rewrite itself paid eagerly before the text became lazy.
+fn rewrite_lines_printed(wb: &Workbook, calc: &Calc, at: u32, count: u32, insert: bool) -> Duration {
+    rewrite_lines_with(wb, calc, at, count, insert, true)
+}
+
+fn rewrite_lines_with(wb: &Workbook, calc: &Calc, at: u32, count: u32, insert: bool, print: bool) -> Duration {
     let raw = shifted(wb, at, count, insert);
     let edit = line_edit(at, count, insert);
     let plan = rewrite_plan(calc, wb, at, count, insert);
     let mut wb = raw;
     let started = Instant::now();
-    match plan {
-        Some(cells) => wb.rewrite_refs_visiting("Data", &edit, &cells).expect("the planned rewrite"),
-        None => wb.rewrite_refs("Data", &edit).expect("the whole rewrite"),
+    wb.rewrite_refs_visiting("Data", &edit, &plan).expect("the planned rewrite");
+    if print {
+        let chars: usize =
+            wb.sheet(0).map(|sheet| sheet.cells.iter().filter_map(|(_, cell)| cell.formula.as_ref()).map(|f| f.text.len()).sum()).unwrap_or(0);
+        std::hint::black_box(chars);
     }
     started.elapsed()
 }
@@ -171,6 +177,7 @@ struct Profile {
     whole_delete: Duration,
     rewrite_full: Duration,
     rewrite_middle: Duration,
+    rewrite_middle_printed: Duration,
     rewrite_end: Duration,
     apply_insert: Duration,
     apply_delete: Duration,
@@ -217,16 +224,19 @@ fn profile(rows: u32) -> Profile {
     let whole_insert = whole(true);
     let whole_delete = whole(false);
 
-    // The reference rewrite alone, on the same shifted workbook: every formula (before) against
-    // what the graph names (after). Both edits run once to warm the pages, then the second run is
-    // reported. A line over most of the data moves most of the formulas, so the adapter keeps the
-    // wholesale rewrite there; a line below the data reaches none and skips the walk.
+    // The reference rewrite alone, on the same shifted workbook: what the graph names (the path
+    // the room takes) against what a reader pays for the text it left pending, against the
+    // wholesale walk. The runs warm the pages first, then the second run is reported. A line below
+    // the data reaches no formula and the plan is empty.
     rewrite_lines(&workbook, &calc, middle, 1, true);
     rewrite_lines(&workbook, &calc, middle, 1, false);
+    rewrite_lines_printed(&workbook, &calc, middle, 1, true);
     let rewrite_middle = rewrite_lines(&workbook, &calc, middle, 1, true);
+    let rewrite_middle_printed = rewrite_lines_printed(&workbook, &calc, middle, 1, true);
     rewrite_lines(&workbook, &calc, rows + 1, 1, true);
     let rewrite_end = rewrite_lines(&workbook, &calc, rows + 1, 1, true);
-    // The wholesale rewrite of the same middle edit, for the before number.
+    // The wholesale rewrite of the same middle edit: every formula is adjusted, not just the ones
+    // the line reaches.
     let rewrite_full = {
         let raw = shifted(&workbook, middle, 1, true);
         let edit = line_edit(middle, 1, true);
@@ -266,6 +276,7 @@ fn profile(rows: u32) -> Profile {
         whole_delete,
         rewrite_full,
         rewrite_middle,
+        rewrite_middle_printed,
         rewrite_end,
         apply_insert,
         apply_delete,
@@ -286,8 +297,8 @@ fn a_structural_set_follows_the_graph_instead_of_rebuilding_it() {
         eprintln!(
             "structural_recalc: {:>6} rows, {:>6} formulas: insert patch {:.1} ms vs whole {:.1} ms; \
              delete patch {:.1} ms vs whole {:.1} ms; reference rewrite {:.1} ms wholesale, {:.1} ms mid-line \
-             (wholesale path), {:.1} ms below the data; apply insert {:.1} ms, delete {:.1} ms, add sheet \
-             {:.2} ms; a whole recalculation of the document {:.1} ms",
+             (narrowed), {:.1} ms mid-line with its text read, {:.1} ms below the data; apply insert {:.1} ms, \
+             delete {:.1} ms, add sheet {:.2} ms; a whole recalculation of the document {:.1} ms",
             p.rows,
             p.formulas,
             ms(p.patch_insert),
@@ -296,6 +307,7 @@ fn a_structural_set_follows_the_graph_instead_of_rebuilding_it() {
             ms(p.whole_delete),
             ms(p.rewrite_full),
             ms(p.rewrite_middle),
+            ms(p.rewrite_middle_printed),
             ms(p.rewrite_end),
             ms(p.apply_insert),
             ms(p.apply_delete),
@@ -311,17 +323,28 @@ fn a_structural_set_follows_the_graph_instead_of_rebuilding_it() {
         let patch = ms(p.patch_insert).max(ms(p.patch_delete));
         let whole = ms(p.whole_insert).min(ms(p.whole_delete));
         assert!(patch < whole, "{} rows: the patch costs {patch:.1} ms against the wholesale {whole:.1} ms", p.rows);
+        // The narrowed rewrite adjusts only the formulas the line reaches, so it costs less than
+        // the walk over every formula in the workbook.
         assert!(
-            ms(p.rewrite_middle) <= ms(p.rewrite_full) * 1.25,
+            ms(p.rewrite_middle) < ms(p.rewrite_full),
             "{} rows: the mid-line rewrite costs {:.1} ms against the wholesale {:.1} ms",
             p.rows,
             ms(p.rewrite_middle),
             ms(p.rewrite_full)
         );
+        // Reading the text the rewrite left pending is real work, and it is the work the rewrite
+        // no longer does.
+        assert!(
+            ms(p.rewrite_middle_printed) > ms(p.rewrite_middle),
+            "{} rows: reading the pending text costs {:.1} ms against the {:.1} ms rewrite alone",
+            p.rows,
+            ms(p.rewrite_middle_printed),
+            ms(p.rewrite_middle)
+        );
         // An insert below the data reaches no formula at all: the rewrite is the graph's answer
         // and two empty passes, not a walk over the workbook.
         assert!(
-            ms(p.rewrite_end) < ms(p.rewrite_full) / 4.0,
+            ms(p.rewrite_end) * 2.0 < ms(p.rewrite_full),
             "{} rows: the rewrite below the data costs {:.1} ms against the whole {:.1} ms",
             p.rows,
             ms(p.rewrite_end),

@@ -418,7 +418,7 @@ fn each_cell_left_of_the_rightmost_one_read_in_its_row_element_is_out_of_column_
 }
 
 fn formula(wb: &gridcraft_model::Workbook, at: &str) -> Option<String> {
-    wb.sheet(0).unwrap().cell(CellRef::parse(at).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone())
+    wb.sheet(0).unwrap().cell(CellRef::parse(at).unwrap()).and_then(|c| c.formula.as_ref()).map(|f| f.text.to_string())
 }
 
 #[test]

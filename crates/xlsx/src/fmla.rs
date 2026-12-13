@@ -18,7 +18,7 @@ pub fn to_file(f: &Formula) -> String {
         // Most formulas have nothing the file spells differently: print them without copying.
         Some(e) if !needs_file_spelling(&e) => gridcraft_formula::printer::print_with(&e, &Xlsx),
         Some(e) => expr_to_file(Expr::clone(&e)),
-        None => f.text.clone(),
+        None => f.text.to_string(),
     }
 }
 
@@ -419,7 +419,7 @@ mod tests {
         // `Table1[#REF!]` was found by the command-sequence fuzzer (seed 40).
         for text in ["SUM(Table1[Done!])", "Table1[#REF!]", "Table1[@[x!]]", "Sheet2!A1+Table1[[#All],[a!b]]"] {
             let f = Formula::new(text);
-            assert_eq!(from_file(&to_file(&f)), f.text);
+            assert_eq!(from_file(&to_file(&f)), f.text.as_str());
         }
     }
 

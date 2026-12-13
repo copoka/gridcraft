@@ -2980,7 +2980,7 @@ fn autosum_over_whole_rows_is_one_undo_step_within_the_data() {
 }
 
 fn formula_at(s: &Session, a: &str) -> Option<String> {
-    s.doc().unwrap().wb.active().unwrap().cell(CellRef::parse(a).unwrap()).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()))
+    s.doc().unwrap().wb.active().unwrap().cell(CellRef::parse(a).unwrap()).and_then(|c| c.formula.as_ref().map(|f| f.text.to_string()))
 }
 
 #[test]

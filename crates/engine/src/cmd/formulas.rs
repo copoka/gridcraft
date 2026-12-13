@@ -1071,7 +1071,7 @@ fn evaluate_formula(s: &mut Session, p: &Json) -> Result<Json> {
             d.wb.sheet(sheet)
                 .and_then(|sh| sh.cell(at))
                 .and_then(|c| c.formula.as_ref())
-                .map(|f| f.text.clone())
+                .map(|f| f.text.to_string())
                 .ok_or_else(|| EngineError::Other("The cell has no formula.".into()))?
         }
     };

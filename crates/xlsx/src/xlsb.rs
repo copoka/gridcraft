@@ -271,7 +271,7 @@ fn remap_workbook_external_ordinals(wb: &mut Workbook, remap: &[Option<usize>], 
             match remap_external_formula(&fm.text, remap) {
                 Ok(Some(rewritten)) => {
                     let mut updated = (**fm).clone();
-                    updated.text = rewritten;
+                    updated.text = rewritten.into();
                     cell.formula = Some(Arc::new(updated));
                 }
                 Ok(None) => {}
