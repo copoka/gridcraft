@@ -1735,3 +1735,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): fmt, clippy and 
 the fail-fast test step stopped on a timing test under host load 181, so `nextest --no-fail-fast`
 ran the workspace: **5810 tests run, 5809 passed, 5 skipped**, the one failure
 (`gridcraft-math::gate`, 15 s) passed alone in isolation; adapter 80, calc 166; pushed to `fork:collab/integration`, contract, pin, relay and `.github` untouched.
+
+## 96. A line edit rewrites the formulas it reaches, not the sheet (2026-12-13)
+
+`origin/main` is still `4e8fe95d` (0 behind / 150 ahead); `#5230` (`c67cb589`) and `#5216` are
+`mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost.** A line set ran `Workbook::rewrite_refs`, which parses and adjusts **every formula in
+  the workbook**: 14.3 / 36.2 / 58.5 / 121.0 ms at 10 000 / 20 000 / 40 000 / 80 000 formulas
+  (`structural_recalc.rs`) — the largest term left.
+- **The fix.** `Calc::formulas_reading_from(sheet, axis, at)` answers the half-plane from the graph's
+  reverse index: the formulas that read the edited sheet at or past the line, plus every dynamic one.
+  The adapter carries the edited sheet's keys through `adjust::map_index` into
+  `Workbook::rewrite_refs_visiting`, which transforms only those cells; names, rules, charts,
+  sparklines, pivots, controls, arrays and Python literals are visited as before. A line that moves
+  most of the formulas keeps the wholesale rewrite — a moved formula is reprinted either way.
+- **Measured after** (`structural_recalc.rs`, same workbook and edit): a line below the data, which
+  reaches no formula, costs **1.7 / 8.3 / 9.7 / 21.2 ms** against 14.3 / 36.2 / 58.5 / 121.0 — the
+  reference rewrite is gone; what remains is the graph answer and two model passes over non-formula
+  cells. A mid-line edit stays on the wholesale path (14.6 / 29.0 / 58.6 / 121.4 ms): the moved half
+  must be printed again, and that reprint (~0.85 µs a formula) is the term now, not the traversal.
+- **Tests.** A `calc` case names exactly the formulas an edit reaches (a range spanning the line, an
+  `INDIRECT`, a cross-sheet reader); an adapter case pins the wholesale fallback, the carried keys
+  and the empty list below the data; the §94 conformance case (absolute, spanning, `#REF!`, an array
+  in the deleted block, `INDIRECT`, add/move/rename/remove, the `.xlsx` commit as a third opinion)
+  runs through the narrowed path and agrees cell for cell.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`; the app's own
+  line commands keep the wholesale rewrite and pay the same reprint.
+
+Gate: `cargo xtask ci` on `agents`: 10/10 steps, **5812 tests run, 5812 passed, 0 failed, 5 skipped**,
+parity 282/296; a re-run on the final head hit the known load flake (`gridcraft-math::gate`, load
+155–169), which passed alone in 24.3 s. Pushed to `fork:collab/integration`.

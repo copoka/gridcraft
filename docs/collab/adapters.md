@@ -702,3 +702,46 @@ unknown key/id refusal.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
 - **Next.** The reference rewrite of a line edit (~130 ms at 80 000) is the term left, and it is
   paid by the app too; then the rest of `TASK.md`'s acceptance gaps.
+
+## 2026-12-13 — the reference rewrite follows the edit instead of walking the sheet
+
+- **The cost §Next 20 named.** Every structural set ran `Workbook::rewrite_refs`, and that walks
+  the workbook: each cell's formula is cloned, adjusted and compared, and a changed one is printed
+  again. On the §94/§95 workbook that walk cost **14.3 / 36.2 / 58.5 / 121.0 ms** at
+  10 000 / 20 000 / 40 000 / 80 000 formulas, the largest term left of a structural set. A moved
+  formula must be printed again whatever the caller knows (its text holds its new address), but the
+  walk also visits the formulas the edit cannot change.
+- **The fix.** `Calc::formulas_reading_from(sheet, axis, at)` answers the half-plane from the
+  graph's reverse index: every formula that reads the edited sheet at or past the line, plus every
+  dynamic formula (its references are only known while evaluating). The adapter turns that into one
+  sorted list per sheet, carries the edited sheet's keys to where the edit moves the cells through
+  the same `adjust::map_index`, and calls `Workbook::rewrite_refs_visiting`: the model collects only
+  the named cells, walking the store in cell order and taking each hint as it meets it. Names,
+  rules, charts, sparklines, PivotTable sources, control links, legacy array ranges and Python
+  `xl()` literals are visited as before, and the same `adjust` decides `#REF!` and the array
+  ranges.
+- **When it does not narrow.** A line inserted over most of the data moves most of the formulas,
+  and each moved formula is reprinted at its new address whether or not the graph names it. The
+  adapter counts the formulas the line moves with one cheap walk of the edited sheet's tail; when
+  that is half of the graph's formulas or more, it skips the graph answer and keeps the wholesale
+  rewrite, so the graph walk is never paid for nothing.
+- **Measured after** (`structural_recalc.rs`, same workbook and edit as §95; the adapter's own
+  plan and rewrite): a line below the data, which reaches no formula, costs
+  **1.7 / 8.3 / 9.7 / 21.2 ms** against 14.3 / 36.2 / 58.5 / 121.0 — the reference rewrite is gone
+  for an edit that reaches nothing, and what remains is the graph answer and the two model passes
+  over cells that hold neither a formula nor Python code. A line through the middle costs
+  14.6 / 29.0 / 58.6 / 121.4 ms, on the same wholesale path and unchanged by design: the moved half is the floor, and its reprint
+  (printing an expression is ~0.85 µs in this measurement, most of a changed formula's cost) is
+  the next term, not the traversal.
+- **Correctness.** A `calc` case names exactly the formulas an edit reaches — a range spanning the
+  line, an `INDIRECT`, a cross-sheet reader, and none whose references all end above the line — and
+  finds the list empty below the data but for the dynamic formula. An adapter case pins the
+  wholesale fallback (a line over most of the formulas), the carried keys and the empty list below
+  the data. The §94 conformance case (absolute, spanning, `#REF!`, an array in the deleted block,
+  `INDIRECT`, a sheet add/move/rename/remove, the `.xlsx` commit as a third opinion) runs through
+  the narrowed path and still agrees cell for cell.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. The app's own
+  line commands still use the wholesale rewrite; they pay the same reprint of the moved formulas.
+- **Next.** The reprint itself (~0.85 µs a moved formula here): printing only the references the
+  edit changes, or keeping a moved formula's text pending until it is read, is the term left; then
+  the rest of `TASK.md`'s acceptance gaps.
