@@ -1092,3 +1092,29 @@ font/i18n pins and `umask 022`: all 10 steps passed (5 744 tests, 0 failed, 5 sk
 Pushed to `fork:collab/integration`; `#5230` and `#5216` untouched.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) chunked change-set frames.
+
+## 75. TASK §8: the room's commit opens in a third-party application (2026-12-13)
+
+TASK §8's last unmeasured point — a room's commit read by an application other than GridCraft —
+is checked headlessly; truth line `collab/integration`.
+
+- **Room.** `ann` inserts two rows on `Data`, `bob` changes the precedent `B2`, `ann` adds a
+  `Summary` sheet and `bob` fills it with cross-sheet formulas; the relay applies both sets and
+  commits at version 4 — 6 085 bytes, keys `[Data, Calc, Summary]`.
+- **Third party.** LibreOffice Calc 24.2.7.2 headless converts the commit to CSV twice (values as
+  shown, and the cell formulas, every sheet through the `-1` token) and to PDF. Excel is not
+  installed on `agents`; that is recorded as the environment, not as a skipped point.
+- **Comparison.** 145 non-empty cells over the three sheets: the numbers and texts LibreOffice
+  reads equal the replica's, 44 formula texts equal after `$` and `Data.`→`Data!` normalisation,
+  and the sheet names and order equal the commit's keys; the PDF text layer carries the `Summary`
+  sheet's `summary-ok` and a data row. Each conversion is ~1.4 s, the check 4.25 s.
+- **Test.** `crates/collab-adapter/tests/xlsx_open.rs`, env-gated by `CRAFT_XLSX_OPEN=1`: a plain
+  `cargo test` returns at once and says it skipped. Artifact:
+  `.craft/artifacts/20261213/gridcraft-xlsx-open-20261213.md`.
+- **Gate and push.** `cargo xtask ci` on `agents` with `CRAFT_FONTS_DIR`/`CRAFT_I18N_DIR` and
+  `umask 022`: all 10 steps passed (5746 tests run / 5746 passed, 0 failed, 5 skipped; parity
+  282/296). Pushed to `fork:collab/integration`; `#5230` (`c67cb589`) and `#5216` untouched,
+  `.github` and pin `269f4327` untouched.
+
+Queue: (a) re-pin `craft-live`/`craft-crdt` when `craft-libs#8139`/`#8201` merge; (b) `#5230`
+manual merge; (c) chunked change-set frames.
