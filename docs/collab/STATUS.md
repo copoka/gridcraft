@@ -1600,8 +1600,10 @@ Drift re-measured: `origin/main` is still `607466fa` (0 behind / 134 ahead), `#5
   the adapter's `TextStore` nor the relay's `BTreeMap<TextId, TextState>` took an edit.
 - **Checks** (host `agents`, `umask 022`, `-j 4`): `cargo check --workspace --all-targets` clean
   (37 s); `cargo test -p gridcraft-collab-adapter` 74 passed, 0 failed; `cargo xtask ci` 10/10
-  steps, **5798 tests, 0 failed, 5 skipped**, parity 282/296. Deckcraft measured the pin's own
-  `craft-live`/`craft-crdt` suite at 51 passed on the same rev.
+  steps, **5798 tests, 0 failed, 5 skipped**, parity 282/296. Behind the `collab` feature the UI
+  runs **1905 passed** and `gridcraft-collab-server` **82 passed**, so the new `TextState` keeps the
+  text surface green. Deckcraft measured the pin's own `craft-live`/`craft-crdt` suite at 51 passed
+  on the same rev.
 - `adapters.md` gains the dated re-pin section and a new pin record; `#5230`, `#5216`, the relay
   and `.github` are untouched.
 

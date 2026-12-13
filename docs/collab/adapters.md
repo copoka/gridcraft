@@ -551,7 +551,8 @@ unknown key/id refusal.
 - **Checks** (host `agents`, synced tree, `umask 022`, `-j 4`): `cargo metadata --locked` ok;
   `cargo check --workspace --all-targets` clean (36 s); `cargo test -p gridcraft-collab-adapter`
   74 passed, 0 failed; `cargo xtask ci` **10/10 steps**, **5798 tests run, 5798 passed, 0 failed,
-  5 skipped**, parity 282/296. Log `/tmp/gc-repin-gate.log` on the host (17:13Z, load 14).
+  5 skipped**, parity 282/296. Behind `--features collab` the UI runs 1905 and the server crate 82.
+  Log `/tmp/gc-repin-gate.log` on the host (17:13Z, load 14).
 - **The pinned rev's own checks** are deckcraft's on the same rev (same fork branch, ADR-0016 §3):
   `fmt`, `clippy -D warnings` and `cargo test` for `craft-live`/`craft-crdt`/`craft-live-relay` —
   51 passed. GridCraft does not take `craft-live-relay`.
