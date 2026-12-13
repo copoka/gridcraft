@@ -356,11 +356,11 @@ increment 15 `GRIDCRAFT_LIVE_URL`/`_TOKEN` the relay).
 | piece | what it does |
 |---|---|
 | `apps/gridcraft/src/live.rs` | `LiveRoom`: one `Replica` per room, connected over the `craft-live` contract. A 250 ms tick pumps the relay tail on the admitted session (`Relay::tail_after`), then diffs the engine workbook against the replica and submits one ordered set through `Replica::submit`. No difference — no publish; a `Connecting`/`Down` link refuses the tick, and a relay error marks the link down and rejoins with `Join::Session`. Since increment 24 a formula-bar commit queued in `SheetApp::text_entries` is entered through `Texts` first, and the tick drops that address's `Cell`/`SetStyle`/`SetPython`, so a text entry moves no version and takes no lock. |
-| `crates/collab-server` | `LiveRelay`: the authoritative replica, the ordered journal (`Body::Frame`), locks and presence behind `Session`/`Presence`; `Server`: RFC 6455 + HS256 JWT host side; `RemoteSession`: the client half over the same traits. The app dials `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN`. The journal compacts from the front: an evicted set advances a base replica, and a client that resumes below the compaction point receives a `Snapshot` frame (`Replica::apply_snapshot`) before the remaining tail. Compaction keeps every set's version; only the journal's oldest retained set moves. |
+| `crates/collab-server` | `LiveRelay`: the authoritative replica, the ordered journal (`Body::Frame`), locks and presence behind `Session`/`Presence`; `Server`: RFC 6455 + HS256 JWT host side; `RemoteSession`: the client half over the same traits. The app dials `GRIDCRAFT_LIVE_URL` with `GRIDCRAFT_LIVE_TOKEN`. The journal compacts from the front: an evicted set advances a base replica, and a client that resumes below the compaction point receives a `Snapshot` frame (`Replica::apply_snapshot`) before the remaining tail. Compaction keeps every set's version; only the journal's oldest retained set moves. Since increment 27 `LiveRelay::open` keeps the journal and the version counter in a framed log (`crates/collab-server/src/store.rs`): a sequenced set is flushed before its reply, compaction writes the snapshot with the version it was taken at, and a restart restores the document, the retained tail and the join sequence; the in-memory constructors stay for tests and hosts that persist elsewhere. |
 | feed scope | cells (value text, formulas, blanks), merges, styles, pictures, Python cells and sheet add/rename/delete/move. Text the formula bar would parse as a number is still skipped rather than retyped. A remote apply replaces the active workbook, rebuilds the calc index and clears local undo/redo. |
 | `crates/ui-egui/src/collab.rs` | the participant window from the shell's `View` (name, role, place, version), the view-only gate: a `View`/`Comment` client is refused every `undoable` command and `edit.undo`/`edit.redo` in `SheetApp::run`, and the `TextEntry` a formula-bar commit queues for the shell. |
 | presence | the adapter's `PresenceValue`, published per kind only when it changes; the panel reads the relay's snapshot. |
-| tests | 18 room cases over one `MockHub`, 25 transport/integration cases in `crates/collab-server/tests/it`, 66 adapter conformance cases and 3 UI cases behind `collab`. |
+| tests | 18 room cases over one `MockHub`, 36 transport/integration cases in `crates/collab-server/tests/it` (5 of them a restart on the stored log), 11 crate unit cases, 67 adapter conformance cases and 3 UI cases behind `collab`. |
 
 The app's non-test path uses the WebSocket/JWT relay; `MockHub` stays only in tests. A viewer
 joining a room with history adopts the room's document rather than its own file.
@@ -462,3 +462,13 @@ unknown key/id refusal.
     document command is refused before the commit returns. The text surface carries the string, so
     a number format the local parse derives for an entry is not replayed as an ordered style set in
     that tick; the peer parses the same string when it adopts it.
+12. ~~Make a sequenced set durable and the version counter outlive the process (RFC-0020 guarantees
+    2 and 3).~~ Done in increment 27: `LiveRelay::open` keeps the room on a framed log
+    (`crates/collab-server/src/store.rs`) — a snapshot record pairs a document image with the
+    version it was compacted at, and each change-set record keeps its own version, so a restart
+    restores the workbook, the retained tail and the join sequence. A set is flushed before its
+    reply; a torn last record is never an acknowledged version and is dropped on open; a log that
+    names another room or has a hole in its versions is refused instead of served. The lock-free
+    text state and the invites/grants registries stay process-local, and a client's unacknowledged
+    submission is not de-duplicated by name across a restart (the transport's table is in memory):
+    both are named limits, and persisting text needs the contract to expose its state.

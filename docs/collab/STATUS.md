@@ -1149,3 +1149,34 @@ Gate: `cargo xtask ci` on `agents` with the font/i18n pins and `umask 022`: all 
 (5 754 tests, 0 failed, 5 skipped; parity 282/296). Pushed to `fork:collab/integration`; `#5230`,
 `#5216`, `.github` and the pin untouched. No new `origin/main` commit since `607466fa`.
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
+
+## 77. The room outlives its process: a stored journal and the persistent counter (2026-12-13)
+
+RFC-0020's guarantees 2 and 3 are now behaviour, not intent; truth `collab/integration`, pin
+`269f4327` untouched.
+
+- **Log.** `crates/collab-server/src/store.rs`: `GCRL`, the format, the room id and framed records
+  (tag, version, length, SHA-256) — a snapshot carrying its compaction version, then each set at
+  its own.
+- **Write order.** `submit` authors the set, flushes its record, then acknowledges the version. A
+  failed append poisons the room (named refusal; a restart recovers the last stored version), so
+  nothing acknowledged is lost; a failed compaction rewrite keeps the old log, which still replays.
+- **Restore.** `LiveRelay::open` installs the snapshot and the base replica, replays the retained
+  sets one version at a time, restores journal/base/head and continues the counter; a version
+  hole, a snapshot/record version mismatch and a foreign room are refused, not served.
+- **Crashes.** A record counts only when it frames and verifies; the reader stops at the first torn
+  record and rewrites the log without it — a torn record was never acknowledged.
+- **Tests.** Server integration 36 (31 before; five restart cases: counter and tail, compaction,
+  torn tail, one room, the big log); crate unit 11 (7 before).
+- **Measured** (`CRAFT_BIG_WORKBOOK=1`): 30 000 cells, log 20 101 062 bytes, five snapshot parts,
+  restart 183.5 ms, commit bytes equal.
+- **Limits.** Texts and invites/grants stay process-local; an unacknowledged submit is not
+  de-duplicated by name across a restart. `adapters.md` §Next 12 names both.
+
+Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`, runner capped at 8
+threads — host at load 124: the two wall-clock tests are environment-red uncapped, as the chair
+measured): 10/10 steps, 5 763 tests, 0 failed, 5 skipped, parity 282/296. Pushed to fork
+`collab/integration`; `#5230` (`c67cb589`), `#5216`, `.github`, pin untouched; main still `607466fa`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) healthcheck and metrics on
+the relay; (d) text-state durability and the submission name table across a restart.
