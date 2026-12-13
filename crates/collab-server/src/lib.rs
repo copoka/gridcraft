@@ -21,12 +21,14 @@ mod protocol;
 mod relay;
 mod server;
 mod snapshot;
+mod store;
 mod wire;
 
 pub use auth::{APP, AuthError, Claims, sign, verify};
 pub use client::{ClientError, RemoteSession};
 pub use relay::LiveRelay;
 pub use server::Server;
+pub use store::StoreError;
 
 use craft_live::{Body, Entry, Frame, Scope};
 

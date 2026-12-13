@@ -2,6 +2,7 @@
 //! presence and one-time-key invites. The relay owns the order; the adapter owns the document.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use craft_live::{
@@ -12,6 +13,7 @@ use craft_live::{
 use gridcraft_collab_adapter::{ApplyError, ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
 use crate::frame_of;
+use crate::store::{Restored, Store, StoreError};
 
 #[derive(Clone)]
 struct Admitted {
@@ -24,6 +26,15 @@ struct Admitted {
 struct Held {
     session: SessionId,
     expires_at_ms: u64,
+}
+
+/// The room's log on disk, plus the first write that failed. A room whose journal cannot take a
+/// set refuses every later write instead of acknowledging a version that a restart would not find:
+/// recovering to the last stored version and letting the host restart is the only outcome that
+/// keeps the contract's "nothing acknowledged is lost" promise.
+struct Durable {
+    store: Store,
+    broken: Option<String>,
 }
 
 /// One invite as the relay holds it: the public [`Invite`], its one-time secret and the
@@ -87,9 +98,75 @@ struct State {
     engine: RgaEngine,
     texts: BTreeMap<TextId, TextState>,
     journal: VecDeque<JournalEntry>,
+    /// The log behind the journal, when the room was opened on a path. Without it the room lives
+    /// in memory only, as a test relay and an embedder that persists elsewhere choose.
+    store: Option<Durable>,
 }
 
 impl State {
+    fn blank(document: DocumentId, max_journal: usize, max_snapshot_part: usize, max_change_part: usize) -> State {
+        let relay = RelayId::new(format!("relay:{document}"));
+        State {
+            document,
+            relay,
+            replica: Replica::blank("relay", Role::Edit),
+            base_replica: Replica::blank("relay", Role::Edit),
+            head: 0,
+            base: 0,
+            max_journal: max_journal.max(1),
+            max_snapshot_part: max_snapshot_part.max(1),
+            max_change_part: max_change_part.max(1),
+            now_ms: 0,
+            next_session: 0,
+            next_replica: 0,
+            sessions: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            presence: BTreeMap::new(),
+            next_invite: 0,
+            next_grant: 0,
+            invites: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            conversations: BTreeMap::new(),
+            engine: RgaEngine,
+            texts: BTreeMap::new(),
+            journal: VecDeque::new(),
+            store: None,
+        }
+    }
+
+    /// Rebuild the document and the journal from what the log held. The stored snapshot is the
+    /// compacted state at its own version, and the retained sets follow it one version at a time;
+    /// a hole is refused rather than served, because a room that cannot prove its sequence would
+    /// hand a joiner a tail with a gap.
+    fn restore(&mut self, restored: Restored) -> Result<(), String> {
+        if let Some((base, bytes)) = restored.snapshot {
+            let snapshot = Snapshot::decode(&bytes).ok_or_else(|| "the stored snapshot does not decode".to_owned())?;
+            if snapshot.image.version != base {
+                return Err(format!("the stored snapshot is at version {} but its record says {base}", snapshot.image.version));
+            }
+            self.replica.apply_snapshot(snapshot.clone()).map_err(|error| format!("the stored snapshot does not install: {error}"))?;
+            self.base_replica.apply_snapshot(snapshot).map_err(|error| format!("the stored snapshot does not install: {error}"))?;
+            self.base = base;
+            self.head = base;
+        }
+        let mut expected = self.base.saturating_add(1);
+        for (version, bytes) in restored.entries {
+            if version != expected {
+                return Err(format!("the log holds version {version} where {expected} would follow"));
+            }
+            let change: ChangeSet =
+                serde_json::from_slice(&bytes).map_err(|error| format!("the stored set at version {version} does not decode: {error}"))?;
+            if change.version != version {
+                return Err(format!("the stored set at version {version} names version {}", change.version));
+            }
+            self.replica.apply_remote(&change).map_err(|error| format!("the stored set at version {version} does not apply: {error}"))?;
+            self.journal.push_back(JournalEntry { version, change });
+            self.head = version;
+            expected = expected.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn purge_locks(&mut self) {
         let now = self.now_ms;
         self.locks.retain(|_, held| held.expires_at_ms > now);
@@ -192,34 +269,31 @@ impl LiveRelay {
     /// A relay whose snapshots and change sets split at their own part sizes. A small part in a
     /// test exercises the split-and-assemble paths without a multi-megabyte workbook.
     pub fn with_part_sizes(document: DocumentId, max_journal: usize, max_snapshot_part: usize, max_change_part: usize) -> Self {
-        let relay = RelayId::new(format!("relay:{document}"));
-        LiveRelay {
-            state: Mutex::new(State {
-                document,
-                relay,
-                replica: Replica::blank("relay", Role::Edit),
-                base_replica: Replica::blank("relay", Role::Edit),
-                head: 0,
-                base: 0,
-                max_journal: max_journal.max(1),
-                max_snapshot_part: max_snapshot_part.max(1),
-                max_change_part: max_change_part.max(1),
-                now_ms: 0,
-                next_session: 0,
-                next_replica: 0,
-                sessions: BTreeMap::new(),
-                locks: BTreeMap::new(),
-                presence: BTreeMap::new(),
-                next_invite: 0,
-                next_grant: 0,
-                invites: BTreeMap::new(),
-                grants: BTreeMap::new(),
-                conversations: BTreeMap::new(),
-                engine: RgaEngine,
-                texts: BTreeMap::new(),
-                journal: VecDeque::new(),
-            }),
-        }
+        LiveRelay { state: Mutex::new(State::blank(document, max_journal, max_snapshot_part, max_change_part)) }
+    }
+
+    /// A room whose journal and counter live in the log at `path`, restored from what the last host
+    /// stored (RFC-0020 guarantee 2: a sequenced operation is durable and the counter outlives the
+    /// process). A missing or empty file is a fresh room; the file is created.
+    pub fn open(path: impl AsRef<Path>, document: DocumentId, max_journal: usize) -> Result<LiveRelay, StoreError> {
+        LiveRelay::open_with_part_sizes(path, document, max_journal, crate::snapshot::MAX_PART_BYTES, crate::changes::MAX_PART_BYTES)
+    }
+
+    /// [`LiveRelay::open`] with the transport's split sizes, so a test can carry a snapshot or a
+    /// set in more than one frame and restart across it.
+    pub fn open_with_part_sizes(
+        path: impl AsRef<Path>,
+        document: DocumentId,
+        max_journal: usize,
+        max_snapshot_part: usize,
+        max_change_part: usize,
+    ) -> Result<LiveRelay, StoreError> {
+        let path = path.as_ref();
+        let (store, restored) = Store::open(path, document.as_str())?;
+        let mut state = State::blank(document, max_journal, max_snapshot_part, max_change_part);
+        state.restore(restored).map_err(|why| StoreError::format(path, why))?;
+        state.store = Some(Durable { store, broken: None });
+        Ok(LiveRelay { state: Mutex::new(state) })
     }
 
     /// The ordered tail after `after`, served on an already-admitted session. This is the tail
@@ -392,10 +466,25 @@ impl Session for LiveRelay {
             }
             other => SessionError::Invalid(other.to_string()),
         })?;
+        // A sequenced set is durable before the caller hears its version: the record is flushed
+        // first, so a restart replays exactly what was acknowledged and never a set it missed.
+        let encoded = serde_json::to_vec(&change).map_err(|error| SessionError::Invalid(format!("version {version} does not encode: {error}")))?;
+        if let Some(durable) = &mut state.store {
+            if let Some(message) = &durable.broken {
+                return Err(SessionError::Invalid(format!(
+                    "the journal is not writable ({message}); restart the room to recover the last stored version"
+                )));
+            }
+            if let Err(error) = durable.store.append(version, &encoded) {
+                durable.broken = Some(error.to_string());
+                return Err(SessionError::Invalid(format!("version {version} was not stored: {error}")));
+            }
+        }
         state.journal.push_back(JournalEntry { version, change });
         // Compact from the front: apply each evicted set to the base replica so the relay keeps a
         // snapshot of the compacted state, and advance the base to that set's version. The base
         // replica moves one set at a time, so a snapshot's document and its version agree.
+        let mut compacted = false;
         while state.journal.len() > state.max_journal {
             let Some(evicted) = state.journal.pop_front() else {
                 break;
@@ -405,8 +494,27 @@ impl Session for LiveRelay {
                 .apply_remote(&evicted.change)
                 .map_err(|error| SessionError::Invalid(format!("the relay could not compact version {}: {error}", evicted.version)))?;
             state.base = evicted.version;
+            compacted = true;
         }
         state.head = version;
+        if compacted {
+            // The stored snapshot stays paired with its version and the retained journal follows
+            // it. A rewrite that fails leaves the previous log in place: every set after it was
+            // appended and still replays, so the compaction is an optimisation, not a promise, and
+            // the next compaction tries again.
+            let snapshot = Snapshot::new(state.base_replica.document().image())
+                .encode()
+                .map_err(|error| SessionError::Invalid(format!("the compaction snapshot does not encode: {error}")))?;
+            let entries = state
+                .journal
+                .iter()
+                .map(|entry| Ok((entry.version, serde_json::to_vec(&entry.change).map_err(|error| SessionError::Invalid(error.to_string()))?)))
+                .collect::<Result<Vec<_>, SessionError>>()?;
+            let base = state.base;
+            if let Some(durable) = &mut state.store {
+                let _ = durable.store.rewrite(Some((base, snapshot.as_slice())), &entries);
+            }
+        }
         Ok(Sequence(version))
     }
 
