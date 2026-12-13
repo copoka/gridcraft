@@ -1061,3 +1061,34 @@ a local `RgaEngine` list (storytold/craft-libs#8201, rev `269f4327`; truth line
 
 Queue: (a) re-pin `craft-live`/`craft-crdt` when `craft-libs#8139`/`#8201` merge; (b) `#5230`
 manual merge or a workflow-scoped rebase; (c) the next RFC-0020 slice.
+
+## 74. TASK §8: the ten-thousand-row workbook measured (2026-12-13)
+
+TASK §8's big workbook is measured in a room; truth line `collab/integration`, code `ccd349fb`,
+drift `d412ba74`.
+
+- **Workbook.** Three sheets of 10 000 rows — `Data`, `Calc` (three formulas a row and two dynamic
+  arrays, 2 998 spilled cells) and `Log` — 260 012 cells, 70 002 formulas;
+  `crates/collab-adapter/tests/big_workbook.rs` is env-gated by `CRAFT_BIG_WORKBOOK=1`.
+- **Joins.** A peer joins the compacted snapshot (18.9 MiB); another opens the 2.04 MB `.xlsx` commit
+  and the two-set tail. Both hold the same values and spills: join 413 ms, commit open 1 416 ms.
+- **Active edits.** A 200-cell block, a 100-row insert in `Data` and its delete (references move to
+  `A152` and back), a sheet added, written and deleted, and a structural undo of a 50-row insert
+  converge on both replicas.
+- **History and reconnect.** 120 one-cell sets, then 80 undos: the 80 go on both replicas and the
+  earlier 40 stay (authoring 105.3 s, undo 65.4 s — each set recalculates the workbook). Five missed
+  sets replay by version (1.9 s), a replay is a duplicate, a late peer joins a snapshot and tail.
+- **Frame limit.** The snapshot needs five 4 MiB parts, 5.59 MB on the wire at worst, the assembled
+  bytes identical and decodable; a server case proves the production split on a 20.1 MB snapshot.
+- **Open limit.** A structural undo carries the whole `DocumentImage`: 19 863 419 bytes, over the
+  16 MiB frame. Snapshots split, change sets do not; queue: chunk large change-set frames at the
+  `craft-live` contract or refuse an over-limit image.
+- **Numbers.** `.craft/artifacts/20261212/gridcraft-big-workbook-20261212.md`; peak RSS 379 MiB;
+  conformance 67, server integration 27.
+
+Drift: `origin/main` `607466fa` (25 commits, no workflow file) content-merged as `d412ba74`;
+`.github` on the branch base, pin `269f4327` untouched. Gate: `cargo xtask ci` on `agents` with the
+font/i18n pins and `umask 022`: all 10 steps passed (5 744 tests, 0 failed, 5 skipped; 282/296).
+Pushed to `fork:collab/integration`; `#5230` and `#5216` untouched.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) chunked change-set frames.
