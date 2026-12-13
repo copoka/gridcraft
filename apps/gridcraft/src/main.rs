@@ -202,7 +202,12 @@ impl App {
         let participants = room
             .participants()
             .into_iter()
-            .map(|person| gridcraft_ui_egui::collab::Participant { name: person.name, access: ui_access(person.role), at: person.at })
+            .map(|person| gridcraft_ui_egui::collab::Participant {
+                name: person.name,
+                access: ui_access(person.role),
+                at: person.at,
+                sheet: person.sheet,
+            })
             .collect();
         let conversation = room.conversation_id().map(|id| gridcraft_ui_egui::collab::Conversation {
             id: id.as_str().to_owned(),

@@ -35,6 +35,8 @@ mod geo;
 mod interact;
 mod keyboard;
 mod menus;
+#[cfg(feature = "collab")]
+mod peers;
 mod quadrant;
 pub(crate) use quadrant::paint_checkbox;
 mod selection;

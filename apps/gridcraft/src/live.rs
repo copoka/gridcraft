@@ -83,6 +83,8 @@ pub(crate) struct Participant {
     pub name: String,
     pub role: Role,
     pub at: Option<String>,
+    /// The sheet the peer announced, when it has announced one; a place alone names no sheet.
+    pub sheet: Option<String>,
 }
 
 /// What one tick did.
@@ -579,36 +581,51 @@ impl LiveRoom {
         let Ok(snapshot) = PresenceContract::snapshot(&*self.relay, &self.document) else {
             return Vec::new();
         };
-        // One row per peer, with the most telling place (cursor over selection over sheet).
+        // One row per peer: the sheet they announced plus the most telling place (cursor over
+        // selection over viewport, so a sheet never becomes a place).
         let mut rows: BTreeMap<String, (Participant, u8)> = BTreeMap::new();
         for presence in snapshot {
-            let (at, rank) = match PresenceValue::from_payload(&presence.kind, &presence.payload) {
-                Some(value) => {
-                    let rank = presence_rank(value.kind());
-                    (Some(describe(value, &self.replica)), rank)
-                }
-                None => (None, 0),
-            };
+            let value = PresenceValue::from_payload(&presence.kind, &presence.payload);
             let row = rows
                 .entry(presence.peer.display.clone())
-                .or_insert_with(|| (Participant { name: presence.peer.display.clone(), role: presence.peer.role, at: None }, 0));
-            if at.is_some() && rank >= row.1 {
-                row.0.at = at;
+                .or_insert_with(|| (Participant { name: presence.peer.display.clone(), role: presence.peer.role, at: None, sheet: None }, 0));
+            let Some(value) = value else { continue };
+            if let PresenceValue::Sheet(key) = value {
+                row.0.sheet = Some(self.sheet_label(key));
+                continue;
+            }
+            let rank = presence_rank(value.kind());
+            if rank >= row.1 {
+                row.0.at = Some(describe(value, &self.replica));
                 row.1 = rank;
             }
         }
         if !rows.contains_key(&self.actor) {
-            let (at, rank) = self
-                .announced
-                .values()
-                .map(|value| (Some(describe(value.clone(), &self.replica)), presence_rank(value.kind())))
-                .max_by_key(|(_, rank)| *rank)
-                .unwrap_or((None, 0));
-            rows.insert(self.actor.clone(), (Participant { name: self.actor.clone(), role: self.role, at }, rank));
+            let mut at = None;
+            let mut sheet = None;
+            let mut rank = 0;
+            for value in self.announced.values() {
+                if let PresenceValue::Sheet(key) = value {
+                    sheet = Some(self.sheet_label(*key));
+                    continue;
+                }
+                let value_rank = presence_rank(value.kind());
+                if value_rank >= rank {
+                    at = Some(describe(value.clone(), &self.replica));
+                    rank = value_rank;
+                }
+            }
+            rows.insert(self.actor.clone(), (Participant { name: self.actor.clone(), role: self.role, at, sheet }, rank));
         }
         let mut out: Vec<Participant> = rows.into_values().map(|(participant, _)| participant).collect();
         out.sort_by(|left, right| left.name.cmp(&right.name));
         out
+    }
+
+    /// A sheet key as this replica names it; a key the replica does not hold keeps its number, so
+    /// it matches no sheet name and draws nothing.
+    fn sheet_label(&self, key: SheetKey) -> String {
+        self.replica.sheet_name(key).map(str::to_owned).unwrap_or_else(|| format!("sheet {}", key.0))
     }
 }
 
@@ -1017,15 +1034,17 @@ mod tests {
         let hub = Arc::new(craft_live::MockHub::new());
         let mut ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
         let mut bob = room(&hub, "bob", Role::Edit, &Workbook::new());
-        bob.tick(&Workbook::new()).expect("pump");
+        bob.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
 
         let key = ann.replica.sheet_key("Sheet1").expect("the first sheet key");
         ann.announce(PresenceValue::Cursor(CellRef::parse("B2").expect("cell address"))).expect("presence");
         // The same value again is not a second frame.
         ann.announce(PresenceValue::Cursor(CellRef::parse("B2").expect("cell address"))).expect("presence");
+        ann.announce_sheet("Sheet1").expect("sheet presence");
         let people = bob.participants();
         let ann_row = people.iter().find(|person| person.name == "ann").expect("ann is listed");
         assert_eq!(ann_row.at.as_deref(), Some("B2"));
+        assert_eq!(ann_row.sheet.as_deref(), Some("Sheet1"), "the sheet a peer is looking at is read back");
         assert_eq!(ann_row.role, Role::Edit);
         assert_eq!(ann.replica.sheet_name(key), Some("Sheet1"));
     }

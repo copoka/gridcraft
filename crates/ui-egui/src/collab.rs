@@ -6,7 +6,7 @@
 //! may watch but not write. Without the feature the app has no room, no panel and no gate, so the
 //! single-user behaviour is unchanged.
 
-use super::{SheetApp, i18n};
+use super::{SheetApp, i18n, theme};
 
 /// What this client may do in the room, as the relay granted it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,43 @@ impl Access {
 pub struct Participant {
     pub name: String,
     pub access: Access,
+    /// The cell or range they are at, when the shell reported one.
     pub at: Option<String>,
+    /// The sheet they say they are looking at, when they have announced one. A place alone does
+    /// not name its sheet, so a peer with no sheet is not drawn on any sheet.
+    pub sheet: Option<String>,
+}
+
+impl Participant {
+    /// The place this participant is at, as a range the grid can draw; `None` when they reported
+    /// no cell (an unknown name, or a viewport top).
+    pub fn place(&self) -> Option<gridcraft_engine::core::RangeRef> {
+        gridcraft_engine::core::RangeRef::parse(self.at.as_deref()?)
+    }
+
+    /// This participant's colour, as the panel's swatch and their frame on the sheet.
+    pub fn color(&self) -> egui::Color32 {
+        peer_color(&self.name)
+    }
+}
+
+/// The colour one participant's frame is drawn in on the sheet and beside their name in the
+/// panel: a fixed palette keyed by the name, so every client gives the same peer the same colour.
+/// The hues stay clear of the selection's blue and read on the white sheet.
+pub fn peer_color(name: &str) -> egui::Color32 {
+    let palette = [
+        egui::Color32::from_rgb(0xC2, 0x53, 0x0C),
+        egui::Color32::from_rgb(0x0E, 0x7A, 0x57),
+        egui::Color32::from_rgb(0x6D, 0x28, 0xD9),
+        egui::Color32::from_rgb(0xB9, 0x1C, 0x1C),
+        egui::Color32::from_rgb(0x0F, 0x76, 0x6E),
+        egui::Color32::from_rgb(0xA2, 0x1C, 0xAF),
+        egui::Color32::from_rgb(0x4D, 0x7C, 0x0F),
+        egui::Color32::from_rgb(0x1E, 0x40, 0xAF),
+    ];
+    // FNV-1a: a name keeps its colour between runs and clients, unlike the default hasher.
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    palette[(hash % palette.len() as u64) as usize]
 }
 
 /// A minted invite the host can copy. The app composes the string (relay, room and one-time key);
@@ -142,6 +178,9 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
             }
             for participant in &participants {
                 ui.horizontal(|ui| {
+                    // The swatch is the colour of this peer's frame on the sheet.
+                    let (swatch, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(swatch, 2.0, participant.color());
                     ui.label(&participant.name);
                     if participant.name == me {
                         ui.weak(format!("({})", language.tr("you")));
@@ -244,6 +283,22 @@ pub fn conversation_panel(view: &mut View, ctx: &egui::Context) {
     conversation.open = open;
 }
 
+/// The live link in the status bar: the document and the version it is holding while the room is
+/// live, and a warning in the danger colour while the link is down and the shell is reconnecting.
+/// A single-user app has no room and draws nothing.
+pub fn status(app: &SheetApp, ui: &mut egui::Ui) {
+    let Some(view) = app.collab.as_ref() else { return };
+    let tokens = theme::Tokens::get(ui.ctx());
+    let language = i18n::current(ui.ctx());
+    let (text, color) = if view.connected {
+        (format!("{} · v{}", language.tr("Live"), view.version), tokens.text_dim)
+    } else {
+        (language.tr("Reconnecting…").to_owned(), tokens.danger)
+    };
+    ui.add_space(12.0);
+    ui.add(egui::Label::new(egui::RichText::new(text).font(theme::ui_font(12.5)).color(color)).selectable(false));
+}
+
 /// The refusal a view-only client gets for a command that would change the document, if any.
 ///
 /// The gate reads the engine's own registry: a command marked `undoable` is one that changes the
@@ -332,5 +387,24 @@ mod tests {
         viewer.begin_edit(Some("nope".into()), true);
         assert!(!viewer.commit_edit(0, 0, false, false), "the room refuses a viewer's entry");
         assert!(viewer.text_entries.is_empty(), "a refused entry queues nothing");
+    }
+
+    fn participant(name: &str, at: Option<&str>, sheet: Option<&str>) -> Participant {
+        Participant { name: name.into(), access: Access::Edit, at: at.map(str::to_owned), sheet: sheet.map(str::to_owned) }
+    }
+
+    #[test]
+    fn a_peer_keeps_its_colour_between_clients_and_runs() {
+        assert_eq!(peer_color("bob"), peer_color("bob"), "the same name, the same colour");
+        assert_ne!(peer_color("bob"), peer_color("ann"), "neighbouring peers differ");
+        assert_eq!(participant("bob", None, None).color(), peer_color("bob"));
+    }
+
+    #[test]
+    fn a_place_is_a_cell_or_a_range_and_a_sheet_name_is_not_one() {
+        assert_eq!(participant("bob", Some("C4:D6"), Some("Sheet1")).place().map(|place| place.a1()).as_deref(), Some("C4:D6"));
+        assert_eq!(participant("bob", Some("B2"), Some("Sheet1")).place().map(|place| place.a1()).as_deref(), Some("B2"));
+        assert!(participant("bob", Some("Sheet1"), Some("Sheet1")).place().is_none(), "a sheet name is not a place");
+        assert!(participant("bob", None, Some("Sheet1")).place().is_none());
     }
 }

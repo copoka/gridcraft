@@ -470,6 +470,11 @@ fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
             active_row,
         });
         paint_selection(SelectionPaintInput { painter: &p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows: *rows, cols: *cols });
+        // Other participants' places go over the selection, in their own colours.
+        #[cfg(feature = "collab")]
+        if let Some(view) = app.collab.as_ref() {
+            super::peers::paint_peers(&p, geo, sh, view, *rows, *cols);
+        }
     }
     // Freeze lines.
     if geo.fr > 0 {
