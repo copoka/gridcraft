@@ -476,15 +476,33 @@ impl Workbook {
         self.rewrite_refs_many(target, std::slice::from_ref(edit))
     }
 
+    /// [`Workbook::rewrite_refs`] with the cell formulas it visits narrowed to `cells` (one list
+    /// per sheet, the cells whose formula the edit can change). The caller's list is trusted: it
+    /// is the answer of an index that followed the same edit (a recalculation graph names the
+    /// formulas that read the edited sheet past the edit), so a cell left out keeps its text. Every
+    /// other holder, the legacy array ranges and the Python literals are visited as usual.
+    ///
+    /// This is how a line edit avoids parsing every formula in a large workbook: only the formulas
+    /// the edit can reach are transformed, and the rest are not even read.
+    pub fn rewrite_refs_visiting(&mut self, target: &str, edit: &Edit, cells: &[Vec<CellRef>]) -> Result<(), RewriteError> {
+        self.rewrite_refs_many_within(target, std::slice::from_ref(edit), Some(cells))
+    }
+
     /// [`Workbook::rewrite_refs`] for several edits applied in order, visiting each reference
     /// once: a line command that removes many separate areas stays linear in the workbook.
     pub fn rewrite_refs_many(&mut self, target: &str, edits: &[Edit]) -> Result<(), RewriteError> {
+        self.rewrite_refs_many_within(target, edits, None)
+    }
+
+    /// [`Workbook::rewrite_refs_many`], with `within` narrowing the cell formulas it transforms
+    /// (see [`Workbook::rewrite_refs_visiting`]).
+    fn rewrite_refs_many_within(&mut self, target: &str, edits: &[Edit], within: Option<&[Vec<CellRef>]>) -> Result<(), RewriteError> {
         // The single walker over every place a workbook holds a reference (cell formulas, defined
         // names, conditional formats and validations, chart series and sources, sparklines,
         // PivotTable sources and control links) is [`Workbook::rewrite_references`]; the structural
         // rule adds the legacy array ranges and the Python literals that walker leaves out.
         let adjust_all = |host: &str, expr: Expr| edits.iter().fold(expr, |expr, edit| adjust::adjust(expr, host, target, edit));
-        self.rewrite_references(&|host, expr| adjust_all(host.name, expr));
+        self.rewrite_references_within(&|host, expr| adjust_all(host.name, expr), within);
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself).
         if edits.iter().any(moves_arrays)

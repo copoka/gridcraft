@@ -9,6 +9,9 @@
 //! - `Calc::recalc_all` on the same edited workbook (what the adapter ran before),
 //! - the apply of such a set through a replica (the whole path a room pays: the reference rewrite
 //!   every line edit does, the document copy, and the recalculation),
+//! - the reference rewrite alone, on the same shifted workbook: every formula against the ones the
+//!   graph names for the edit (a line through the middle, and a line below the data that reaches
+//!   none),
 //! - an added sheet, which moves nothing at all.
 //!
 //! The edited workbook is built here the way the adapter builds it — cells shifted and formulas
@@ -68,39 +71,83 @@ fn sheet_workbook(rows: u32) -> Workbook {
     workbook
 }
 
-/// The workbook a row insert or delete leaves behind, built the way `Document::apply_ops` builds
-/// it: the cells move, the features follow, and every formula is rewritten with `adjust`.
-fn with_lines(workbook: &Workbook, at: u32, count: u32, insert: bool) -> Workbook {
+/// The workbook a row insert or delete leaves behind, before the reference rewrite: the cells
+/// move and the features follow.
+fn shifted(workbook: &Workbook, at: u32, count: u32, insert: bool) -> Workbook {
     let mut wb = workbook.clone();
-    let name = wb.sheet(0).expect("Data").name.clone();
-    let rewrite = if insert {
+    let sheet = wb.sheet_mut(0).expect("Data");
+    if insert {
+        sheet.cells.shift_rows(at, i64::from(count));
+        sheet.insert_lines(gridcraft_formula::adjust::Axis::Rows, at, count);
+    } else {
+        sheet.take_cells(RangeRef::rows(at, at.saturating_add(count).saturating_sub(1)));
+        sheet.cells.shift_rows(at.saturating_add(count), -i64::from(count));
+        sheet.shift_features(gridcraft_formula::adjust::Axis::Rows, at, count, false);
+    }
+    wb
+}
+
+/// The edit as the reference rewrite takes it.
+fn line_edit(at: u32, count: u32, insert: bool) -> Rewrite {
+    if insert {
         Rewrite::Insert { axis: gridcraft_formula::adjust::Axis::Rows, at, count }
     } else {
         Rewrite::Delete { axis: gridcraft_formula::adjust::Axis::Rows, at, count }
-    };
-    {
-        let sheet = wb.sheet_mut(0).expect("Data");
-        if insert {
-            sheet.cells.shift_rows(at, i64::from(count));
-            sheet.insert_lines(gridcraft_formula::adjust::Axis::Rows, at, count);
+    }
+}
+
+/// The workbook a row insert or delete leaves behind, built the way `Document::apply_ops` builds
+/// it: the cells move, the features follow, and every formula is rewritten.
+fn with_lines(workbook: &Workbook, at: u32, count: u32, insert: bool) -> Workbook {
+    let mut wb = shifted(workbook, at, count, insert);
+    let name = wb.sheet(0).expect("Data").name.clone();
+    wb.rewrite_refs(&name, &line_edit(at, count, insert)).expect("the rewrite");
+    wb
+}
+
+/// What the adapter's `line_rewrite_plan` builds for a line edit: the formulas the graph says the
+/// edit reaches, with the edited sheet's keys carried to where the cells land; `None` when the
+/// line moves most of the formulas, so the wholesale rewrite is no more work.
+fn rewrite_plan(calc: &Calc, wb: &Workbook, at: u32, count: u32, insert: bool) -> Option<Vec<Vec<CellRef>>> {
+    let moved = wb
+        .sheet(0)
+        .map(|sheet| sheet.cells.iter_range(RangeRef::rows(at, gridcraft_core::MAX_ROWS - 1)).filter(|(_, cell)| cell.formula.is_some()).count())
+        .unwrap_or(0);
+    if moved * 2 >= calc.graph.len() {
+        return None;
+    }
+    let mut plan = vec![Vec::new(); wb.sheets.len()];
+    for (si, cell) in calc.formulas_reading_from(0, gridcraft_formula::adjust::Axis::Rows, at) {
+        let moved = if si == 0 {
+            let Some(row) = gridcraft_formula::adjust::map_index(cell.row, at, count, insert, gridcraft_core::MAX_ROWS) else { continue };
+            CellRef { row, ..cell }
         } else {
-            sheet.take_cells(RangeRef::rows(at, at.saturating_add(count).saturating_sub(1)));
-            sheet.cells.shift_rows(at.saturating_add(count), -i64::from(count));
-            sheet.shift_features(gridcraft_formula::adjust::Axis::Rows, at, count, false);
-        }
-        let formulas: Vec<(CellRef, Arc<Formula>)> = sheet.cells.iter().filter_map(|(c, cell)| cell.formula.clone().map(|f| (c, f))).collect();
-        for (c, formula) in formulas {
-            let Some(expr) = formula.expr() else { continue };
-            let Some(next) = gridcraft_formula::adjust::adjust_if_changed(&expr, &name, &name, &rewrite) else { continue };
-            let mut next = Formula::from_expr(next);
-            next.array = formula.array;
-            next.dynamic = formula.dynamic;
-            if let Some(cell) = sheet.cells.get_mut(c) {
-                cell.formula = Some(Arc::new(next));
-            }
+            cell
+        };
+        if let Some(list) = plan.get_mut(si) {
+            list.push(moved);
         }
     }
-    wb
+    for list in &mut plan {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Some(plan)
+}
+
+/// One line edit through the adapter's rewrite: the plan (or the wholesale fallback) and the
+/// rewrite itself, as `apply_ops` runs them.
+fn rewrite_lines(wb: &Workbook, calc: &Calc, at: u32, count: u32, insert: bool) -> Duration {
+    let raw = shifted(wb, at, count, insert);
+    let edit = line_edit(at, count, insert);
+    let plan = rewrite_plan(calc, wb, at, count, insert);
+    let mut wb = raw;
+    let started = Instant::now();
+    match plan {
+        Some(cells) => wb.rewrite_refs_visiting("Data", &edit, &cells).expect("the planned rewrite"),
+        None => wb.rewrite_refs("Data", &edit).expect("the whole rewrite"),
+    }
+    started.elapsed()
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -122,6 +169,9 @@ struct Profile {
     whole_insert: Duration,
     patch_delete: Duration,
     whole_delete: Duration,
+    rewrite_full: Duration,
+    rewrite_middle: Duration,
+    rewrite_end: Duration,
     apply_insert: Duration,
     apply_delete: Duration,
     apply_sheet: Duration,
@@ -167,6 +217,25 @@ fn profile(rows: u32) -> Profile {
     let whole_insert = whole(true);
     let whole_delete = whole(false);
 
+    // The reference rewrite alone, on the same shifted workbook: every formula (before) against
+    // what the graph names (after). Both edits run once to warm the pages, then the second run is
+    // reported. A line over most of the data moves most of the formulas, so the adapter keeps the
+    // wholesale rewrite there; a line below the data reaches none and skips the walk.
+    rewrite_lines(&workbook, &calc, middle, 1, true);
+    rewrite_lines(&workbook, &calc, middle, 1, false);
+    let rewrite_middle = rewrite_lines(&workbook, &calc, middle, 1, true);
+    rewrite_lines(&workbook, &calc, rows + 1, 1, true);
+    let rewrite_end = rewrite_lines(&workbook, &calc, rows + 1, 1, true);
+    // The wholesale rewrite of the same middle edit, for the before number.
+    let rewrite_full = {
+        let raw = shifted(&workbook, middle, 1, true);
+        let edit = line_edit(middle, 1, true);
+        let mut wb = raw;
+        let started = Instant::now();
+        wb.rewrite_refs("Data", &edit).expect("the whole rewrite");
+        started.elapsed()
+    };
+
     // The whole path a room pays. The relay's graph is warmed by one text set first, so the
     // structural set it measures is the patch; a fresh replica would take the wholesale path.
     let mut relay = Replica::new("relay", Role::Edit, workbook.clone());
@@ -188,7 +257,21 @@ fn profile(rows: u32) -> Profile {
     open();
     let recalc_all = open();
 
-    Profile { rows, formulas, patch_insert, whole_insert, patch_delete, whole_delete, apply_insert, apply_delete, apply_sheet, recalc_all }
+    Profile {
+        rows,
+        formulas,
+        patch_insert,
+        whole_insert,
+        patch_delete,
+        whole_delete,
+        rewrite_full,
+        rewrite_middle,
+        rewrite_end,
+        apply_insert,
+        apply_delete,
+        apply_sheet,
+        recalc_all,
+    }
 }
 
 #[test]
@@ -202,14 +285,18 @@ fn a_structural_set_follows_the_graph_instead_of_rebuilding_it() {
         let p = profile(rows);
         eprintln!(
             "structural_recalc: {:>6} rows, {:>6} formulas: insert patch {:.1} ms vs whole {:.1} ms; \
-             delete patch {:.1} ms vs whole {:.1} ms; apply insert {:.1} ms, delete {:.1} ms, \
-             add sheet {:.2} ms; a whole recalculation of the document {:.1} ms",
+             delete patch {:.1} ms vs whole {:.1} ms; reference rewrite {:.1} ms wholesale, {:.1} ms mid-line \
+             (wholesale path), {:.1} ms below the data; apply insert {:.1} ms, delete {:.1} ms, add sheet \
+             {:.2} ms; a whole recalculation of the document {:.1} ms",
             p.rows,
             p.formulas,
             ms(p.patch_insert),
             ms(p.whole_insert),
             ms(p.patch_delete),
             ms(p.whole_delete),
+            ms(p.rewrite_full),
+            ms(p.rewrite_middle),
+            ms(p.rewrite_end),
             ms(p.apply_insert),
             ms(p.apply_delete),
             ms(p.apply_sheet),
@@ -218,11 +305,28 @@ fn a_structural_set_follows_the_graph_instead_of_rebuilding_it() {
         profiles.push(p);
     }
     // Every size pays less to follow its graph than to rebuild it, and an added sheet — which
-    // moves no cell — costs the edit and not the document at all.
+    // moves no cell — costs the edit and not the document at all. The reference rewrite visits
+    // only what the edit reaches, so it costs a fraction of the walk over every formula.
     for p in &profiles {
         let patch = ms(p.patch_insert).max(ms(p.patch_delete));
         let whole = ms(p.whole_insert).min(ms(p.whole_delete));
         assert!(patch < whole, "{} rows: the patch costs {patch:.1} ms against the wholesale {whole:.1} ms", p.rows);
+        assert!(
+            ms(p.rewrite_middle) <= ms(p.rewrite_full) * 1.25,
+            "{} rows: the mid-line rewrite costs {:.1} ms against the wholesale {:.1} ms",
+            p.rows,
+            ms(p.rewrite_middle),
+            ms(p.rewrite_full)
+        );
+        // An insert below the data reaches no formula at all: the rewrite is the graph's answer
+        // and two empty passes, not a walk over the workbook.
+        assert!(
+            ms(p.rewrite_end) < ms(p.rewrite_full) / 4.0,
+            "{} rows: the rewrite below the data costs {:.1} ms against the whole {:.1} ms",
+            p.rows,
+            ms(p.rewrite_end),
+            ms(p.rewrite_full)
+        );
         assert!(
             ms(p.apply_sheet) < ms(p.recalc_all) / 4.0,
             "{} rows: adding a sheet costs {:.2} ms against a {:.1} ms recalculation",

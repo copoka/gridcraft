@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gridcraft_core::{DateSystem, RangeRef};
+use gridcraft_core::{CellRef, DateSystem, RangeRef};
 use gridcraft_formula::{BinOp, Expr, SheetSel};
 use serde::{Deserialize, Serialize};
 
@@ -504,6 +504,18 @@ impl Workbook {
     /// hyperlinks keep the place they name as typed, as Excel's do. A sheet nothing changes on
     /// stays shared.
     pub fn rewrite_references(&mut self, f: &dyn Fn(RefHost<'_>, Expr) -> Expr) {
+        self.rewrite_references_within(f, None);
+    }
+
+    /// [`Workbook::rewrite_references`] with the cell formulas it visits narrowed to `within`: one
+    /// list per sheet, **sorted by cell**, of the cells whose formula the edit can change. Every
+    /// other holder (defined names, rules, charts, sparklines, PivotTable sources and control
+    /// links) is always visited. A caller that already knows which formulas the edit reaches — a
+    /// dependency graph that followed it — does not parse the rest of the workbook; the list is
+    /// the caller's answer, so one that leaves a reachable formula out leaves that formula's text
+    /// for the edit to strand (see [`Workbook::rewrite_refs_visiting`]). The store is walked once
+    /// in cell order and the next hint is taken as it is met.
+    pub fn rewrite_references_within(&mut self, f: &dyn Fn(RefHost<'_>, Expr) -> Expr, within: Option<&[Vec<CellRef>]>) {
         let sheet_names: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
         for n in &mut self.names {
             let name = n.scope.and_then(|i| sheet_names.get(i)).map_or(NAME_HOST, String::as_str);
@@ -535,17 +547,44 @@ impl Workbook {
             let host = RefHost { sheet: Some(si), name: &sh.name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
-            let cells: Vec<(gridcraft_core::CellRef, Formula)> = sh
-                .cells
-                .iter()
-                .filter_map(|(c, cell)| {
-                    // Trees are compared, not printed text: a formula the edit leaves alone keeps
-                    // its stored text, even text that isn't canonical, and isn't printed.
-                    let old = cell.formula.as_ref()?;
-                    let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
-                    Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
-                })
-                .collect();
+            let cells: Vec<(gridcraft_core::CellRef, Formula)> = match within {
+                None => sh
+                    .cells
+                    .iter()
+                    .filter_map(|(c, cell)| {
+                        // Trees are compared, not printed text: a formula the edit leaves alone keeps
+                        // its stored text, even text that isn't canonical, and isn't printed.
+                        let old = cell.formula.as_ref()?;
+                        let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
+                        Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
+                    })
+                    .collect(),
+                // Only the formulas the caller's index names: walk the store in cell order and
+                // take the hinted cells it meets (the list is sorted per sheet, so the walk
+                // compares against the next hint instead of looking each one up). A hinted cell
+                // that does not hold a formula is skipped.
+                Some(per_sheet) => {
+                    let list = per_sheet.get(si);
+                    if list.is_none_or(|l| l.is_empty()) {
+                        Vec::new()
+                    } else {
+                        let mut wanted = list.into_iter().flatten().peekable();
+                        let mut cells = Vec::new();
+                        for (c, cell) in sh.cells.iter() {
+                            while wanted.peek().is_some_and(|w| **w < c) {
+                                wanted.next();
+                            }
+                            if wanted.peek() != Some(&&c) {
+                                continue;
+                            }
+                            let Some(old) = cell.formula.as_ref() else { continue };
+                            let Some(new) = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e)).flatten() else { continue };
+                            cells.push((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }));
+                        }
+                        cells
+                    }
+                }
+            };
             let cond_formats = sh.cond_formats.iter().any(|cf| cf.rule.formulas().into_iter().any(|t| changes(t))).then(|| {
                 let mut v = sh.cond_formats.clone();
                 v.iter_mut().flat_map(|cf| cf.rule.formulas_mut()).for_each(|t| {

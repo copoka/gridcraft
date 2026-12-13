@@ -852,6 +852,26 @@ impl Document {
         // The structural edit as recalculation sees it, when the set is one: the graph then
         // follows the cells instead of being rebuilt from every formula.
         let mut moves = Vec::new();
+        // A line set rewrites references through the graph's answer: only the formulas the edit
+        // can reach are parsed and adjusted, not every formula in the workbook. A set that is not
+        // a single line edit (or a document without a graph) keeps the wholesale rewrite.
+        let rewrite_plan = match (ops, self.calc.as_ref()) {
+            ([op], Some(calc)) => match op {
+                Op::InsertLines { sheet, axis, at, count } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, *count, true)
+                }
+                Op::DeleteLines { sheet, axis, at, count } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    // Deleting past the last line removes up to the end of the sheet, as the
+                    // rewrite and the graph below both see it.
+                    let count = (*count).min(axis.limit().saturating_sub(*at));
+                    line_rewrite_plan(calc, &wb, index, axis.adjust(), *at, count, false)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         for op in ops {
             match op {
                 Op::Cell { sheet, at, input } => {
@@ -931,13 +951,13 @@ impl Document {
                 }
                 Op::InsertLines { sheet, axis, at, count } => {
                     let index = sheet_index(&keys, *sheet)?;
-                    insert_lines(&mut wb, &keys, *sheet, *axis, *at, *count)?;
+                    insert_lines(&mut wb, &keys, *sheet, *axis, *at, *count, rewrite_plan.as_deref())?;
                     structural = true;
                     moves.push(Edit::Lines { sheet: index, axis: axis.adjust(), at: *at, count: *count, insert: true });
                 }
                 Op::DeleteLines { sheet, axis, at, count } => {
                     let index = sheet_index(&keys, *sheet)?;
-                    delete_lines(&mut wb, &keys, *sheet, *axis, *at, *count)?;
+                    delete_lines(&mut wb, &keys, *sheet, *axis, *at, *count, rewrite_plan.as_deref())?;
                     structural = true;
                     // Deleting past the last line removes up to the end of the sheet, as the sheet
                     // does; the graph follows the same clamped count.
@@ -1847,7 +1867,15 @@ fn add_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey, name: &
     Ok(())
 }
 
-fn insert_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis, at: u32, count: u32) -> Result<(), ApplyError> {
+fn insert_lines(
+    wb: &mut Workbook,
+    keys: &[SheetKey],
+    key: SheetKey,
+    axis: Axis,
+    at: u32,
+    count: u32,
+    within: Option<&[Vec<CellRef>]>,
+) -> Result<(), ApplyError> {
     if wb.protected_structure {
         return Err(ApplyError::ProtectedStructure);
     }
@@ -1872,10 +1900,18 @@ fn insert_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
     }
     sheet.insert_lines(axis.adjust(), at, count);
     gridcraft_xlsx::shift_kept_drawings(sheet, kept, axis.adjust(), at, count, true).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
-    rewrite_attached(wb, &name, &adjust::Edit::Insert { axis: axis.adjust(), at, count })
+    rewrite_attached(wb, &name, &adjust::Edit::Insert { axis: axis.adjust(), at, count }, within)
 }
 
-fn delete_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis, at: u32, count: u32) -> Result<(), ApplyError> {
+fn delete_lines(
+    wb: &mut Workbook,
+    keys: &[SheetKey],
+    key: SheetKey,
+    axis: Axis,
+    at: u32,
+    count: u32,
+    within: Option<&[Vec<CellRef>]>,
+) -> Result<(), ApplyError> {
     if wb.protected_structure {
         return Err(ApplyError::ProtectedStructure);
     }
@@ -1904,7 +1940,7 @@ fn delete_lines(wb: &mut Workbook, keys: &[SheetKey], key: SheetKey, axis: Axis,
     }
     sheet.shift_features(axis.adjust(), at, count, false);
     gridcraft_xlsx::shift_kept_drawings(sheet, kept, axis.adjust(), at, count, false).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
-    rewrite_attached(wb, &name, &adjust::Edit::Delete { axis: axis.adjust(), at, count })
+    rewrite_attached(wb, &name, &adjust::Edit::Delete { axis: axis.adjust(), at, count }, within)
 }
 
 fn delete_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey) -> Result<(), ApplyError> {
@@ -2057,8 +2093,66 @@ fn restore_kept_anchors(restored: &mut Workbook, keys: &[SheetKey], kept: &[Shee
 /// sparkline and PivotTable source and Python `xl("…")` literal through [`Workbook::rewrite_refs`].
 /// A Python rewrite that would not fit one cell refuses the whole set with
 /// [`ApplyError::Unsupported`]; `apply_ops` works on a copy, so the document is left as it was.
-fn rewrite_attached(wb: &mut Workbook, target: &str, edit: &adjust::Edit) -> Result<(), ApplyError> {
-    wb.rewrite_refs(target, edit).map_err(|error| ApplyError::Unsupported(error.to_string()))
+///
+/// With `within` (a line set under a calculated document) only the cell formulas the graph names
+/// are transformed ([`Workbook::rewrite_refs_visiting`]); the other holders are always visited.
+fn rewrite_attached(wb: &mut Workbook, target: &str, edit: &adjust::Edit, within: Option<&[Vec<CellRef>]>) -> Result<(), ApplyError> {
+    match within {
+        Some(cells) => wb.rewrite_refs_visiting(target, edit, cells),
+        None => wb.rewrite_refs(target, edit),
+    }
+    .map_err(|error| ApplyError::Unsupported(error.to_string()))
+}
+
+/// The formulas a line edit on sheet `index` can change, one list per sheet: the graph's answer
+/// (what reads that sheet at or past `at`, plus every dynamic formula), with the keys on the
+/// edited sheet carried to where the edit moves the cells. Deleted lines drop their formulas.
+///
+/// A formula whose references all resolve before `at` keeps its text — its own cell moves, nothing
+/// it reads does — so it is not in the list, and [`Workbook::rewrite_refs_visiting`] does not read
+/// it. Same edit, same result, without parsing every formula in the document.
+///
+/// `None` when the edit moves most of the workbook's formulas anyway: every formula below the line
+/// is reprinted at its new address whether or not the graph names it, so the wholesale rewrite is
+/// no more work and the graph walk would only add to it.
+fn line_rewrite_plan(calc: &Calc, wb: &Workbook, index: usize, axis: adjust::Axis, at: u32, count: u32, insert: bool) -> Option<Vec<Vec<CellRef>>> {
+    // The formulas the edit moves: a cheap count over the edited sheet's cells from `at` down, so
+    // a line inserted over most of the data never pays the graph walk for nothing.
+    let moved = wb
+        .sheet(index)
+        .map(|sheet| {
+            let range = match axis {
+                adjust::Axis::Rows => RangeRef::rows(at, MAX_ROWS - 1),
+                adjust::Axis::Cols => RangeRef::cols(at, MAX_COLS - 1),
+            };
+            sheet.cells.iter_range(range).filter(|(_, cell)| cell.formula.is_some() || cell.py.is_some()).count()
+        })
+        .unwrap_or(0);
+    if moved * 2 >= calc.graph.len() {
+        return None;
+    }
+    let mut plan = vec![Vec::new(); wb.sheets.len()];
+    for (si, cell) in calc.formulas_reading_from(index, axis, at) {
+        let moved = if si == index {
+            let mapped = match axis {
+                adjust::Axis::Rows => adjust::map_index(cell.row, at, count, insert, MAX_ROWS).map(|row| CellRef { row, ..cell }),
+                adjust::Axis::Cols => adjust::map_index(cell.col, at, count, insert, MAX_COLS).map(|col| CellRef { col, ..cell }),
+            };
+            let Some(moved) = mapped else { continue };
+            moved
+        } else {
+            cell
+        };
+        if let Some(list) = plan.get_mut(si) {
+            list.push(moved);
+        }
+    }
+    // The model walks the store in cell order and takes each hint as it meets it.
+    for list in &mut plan {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Some(plan)
 }
 
 /// Retargets a PivotChart's `Sheet!PivotTable` link when it names `old`. A link that names another
@@ -2109,5 +2203,37 @@ mod tests {
         let json = serde_json::to_string(&image).expect("an image serialises");
         let back: DocumentImage = serde_json::from_str(&json).expect("and parses back");
         assert_eq!(back.kept, image.kept, "the anchors and the drawing bytes survive JSON");
+    }
+
+    /// A line edit's rewrite list is the graph's answer unless the line moves most of the
+    /// formulas: every formula below it is reprinted at its new address either way, so the
+    /// wholesale rewrite is kept there and the graph walk is not paid for nothing.
+    #[test]
+    fn a_line_edit_keeps_the_wholesale_rewrite_when_it_moves_most_formulas() {
+        let mut workbook = Workbook::new();
+        {
+            let sheet = workbook.sheet_mut(0).expect("a sheet");
+            for row in 1..=8u32 {
+                sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(f64::from(row))));
+                sheet.cells.set(CellRef::new(row, 1), Cell::formula(Formula::new(&format!("=A{}", row + 1))));
+            }
+        }
+        let mut calc = Calc::default();
+        calc.recalc_all(&mut workbook.clone());
+
+        // A line before row 2 moves seven of the eight formulas: wholesale.
+        assert!(
+            line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 1, 1, true).is_none(),
+            "a line over most of the formulas keeps the wholesale rewrite"
+        );
+        // A line below everything moves no formula and nothing reads past it: the list is empty.
+        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 9, 1, true).expect("a line below the data narrows");
+        assert!(plan.iter().all(Vec::is_empty), "nothing is reached below the data");
+        // A line before row 7 moves three formulas (of eight) and names the ones that read past
+        // it, carried to the rows they land on.
+        let plan = line_rewrite_plan(&calc, &workbook, 0, adjust::Axis::Rows, 6, 1, true).expect("a line over the tail narrows");
+        let named: Vec<CellRef> = plan[0].clone();
+        assert_eq!(named.len(), 3, "the three formulas below the line are named");
+        assert!(named.iter().all(|c| c.row >= 6), "and carried past the line");
     }
 }

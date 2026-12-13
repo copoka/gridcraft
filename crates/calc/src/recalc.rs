@@ -541,6 +541,30 @@ impl Calc {
         }
     }
 
+    /// The formula cells a line edit on `sheet` can change the text of: those whose precedents
+    /// reach that sheet at or past `at` on `axis`, and every dynamic formula, whose references are
+    /// only known while evaluating (the conservative list keeps one whose reference the edit moves
+    /// from being left behind). A formula whose references all resolve before `at` keeps its text:
+    /// its own cell moves with the edit, nothing it reads does.
+    ///
+    /// This is what lets [`gridcraft_model::Workbook::rewrite_refs_visiting`] transform only the
+    /// formulas an edit reaches instead of parsing every formula in the workbook. The keys are the
+    /// graph's, so the caller carries the ones on the edited sheet to where the cells land.
+    pub fn formulas_reading_from(&self, sheet: usize, axis: Axis, at: u32) -> Vec<Key> {
+        // The graph's reverse index answers the half-plane directly: every formula with a
+        // precedent there, single cells and ranges both, plus every dynamic formula.
+        let range = match axis {
+            Axis::Rows => RangeRef::rows(at, gridcraft_core::MAX_ROWS - 1),
+            Axis::Cols => RangeRef::cols(at, gridcraft_core::MAX_COLS - 1),
+        };
+        let mut out = Vec::new();
+        self.graph.dependents_of_range(sheet, range, &mut out);
+        out.extend(self.graph.dynamic.iter().copied());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Follows a structural edit the workbook has already taken instead of rebuilding the graph
     /// from every formula: the graph's keys and precedent areas move with the cells and the
     /// rewritten references, and only what the move can change is recalculated.
@@ -1104,6 +1128,42 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    /// A line edit's rewrite list is the formulas the edit can change: those reading the edited
+    /// sheet at or past the line, plus every dynamic formula (whose references are only known
+    /// while evaluating). A formula whose references all end above the line, a formula with no
+    /// references and a reader of another sheet's unchanged lines are not named.
+    #[test]
+    fn a_line_edit_names_the_formulas_it_reaches() {
+        use gridcraft_formula::adjust::Axis;
+        use gridcraft_model::Sheet;
+        let mut wb = Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new(Sheet::new("Data"));
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.set(at("A2"), Cell::value(Value::Number(1.0)));
+            sheet.cells.set(at("A7"), Cell::value(Value::Number(2.0)));
+            sheet.cells.set(at("B1"), Cell::formula(Formula::new("=A2")));
+            sheet.cells.set(at("C1"), Cell::formula(Formula::new("=A7")));
+            sheet.cells.set(at("D1"), Cell::formula(Formula::new("=SUM(A2:A7)")));
+            sheet.cells.set(at("E1"), Cell::formula(Formula::new("=1+2")));
+            sheet.cells.set(at("F1"), Cell::formula(Formula::new("=INDIRECT(\"A7\")")));
+        }
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Totals")));
+        if let Some(sheet) = wb.sheet_mut(1) {
+            sheet.cells.set(at("A1"), Cell::formula(Formula::new("=Data!A2")));
+            sheet.cells.set(at("A2"), Cell::formula(Formula::new("=Data!A7")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+        // A line inserted before row 5 (index 4): what reads rows 5 and below can move.
+        let named = calc.formulas_reading_from(0, Axis::Rows, 4);
+        let expected = [(0, at("C1")), (0, at("D1")), (0, at("F1")), (1, at("A2"))];
+        assert_eq!(named, expected, "the edit names exactly the formulas it reaches");
+        // Below every reference, only the dynamic formula stays (its references are only known
+        // while evaluating).
+        assert_eq!(calc.formulas_reading_from(0, Axis::Rows, 7), vec![(0, at("F1"))]);
     }
 
     /// A structural edit moves the graph with the cells instead of rebuilding it, and it leaves the
