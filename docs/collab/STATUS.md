@@ -1431,3 +1431,33 @@ with the pins; `clippy -D warnings` is clean for both. Pushed to fork `collab/in
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the cabinet surface of the
 link — hand the guest link to the shell and end the guest's stay on a revoked grant.
+
+## 86. The cabinet's link surface and the end of a guest's stay (2026-12-13)
+
+Drift re-measured: `origin/main` is still `607466fa`, the line stood at `0b6b79fd` (fork ref
+`e20de46b`, same tree), and `git diff origin/main HEAD` stays inside the collab perimeter and
+`.github`. `#8139`/`#8201` are still open (API), so the re-pin stays external; `#5230`, `#5216`,
+`.github` and the pin `269f4327` are untouched.
+
+The slice §85 named: the cabinet hands the app the link itself, and a guest whose grant is revoked
+mid-session loses the room without losing the document.
+
+- **Address.** `--live-link <url>` or the bare `gridcraft://live/…` positional (a deep link arrives
+  the same way); after `--` every word is still a file and a link never reaches the opener.
+  `GRIDCRAFT_LIVE_LINK` stays, the argument wins.
+- **Revocation.** The transport names the grant before it looks for the session: a held socket's
+  subscribe, a lock, a submit, presence and a resume answer `revoked`, not `unknown_session`;
+  `Leave` stays open. `live::relay_error` maps that to `LiveError::Revoked`; `end_room` closes the
+  room for the run and keeps the adopted document as the user's copy (Save As). `Join::ended`
+  draws the closed room with the relay's reason and offers only Close.
+- **Sharing without a token.** The shell keeps `live_relay` of the room it dialled, so a guest
+  editor's mint names that relay; the mint rides the guest's admitted session.
+- **Tests.** Server transport 53 (the held socket refused with `revoked`); app bin 102 (98 at §85);
+  UI `collab_join` 6.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5797 tests, 0 failed,
+5 skipped, parity 282/296; with `collab` the UI runs 1899 and the app bin 102, all green. Pushed to
+fork `collab/integration`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) a menu item that opens the
+join surface without a link, then a guest's network reconnect that keeps local edits.
