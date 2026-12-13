@@ -49,7 +49,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
@@ -173,6 +173,12 @@ pub const CHANGE_SCOPE: &str = "gridcraft:changeset";
 /// How long a submit asks the relay to hold [`CHANGE_SCOPE`]. A session holds it for one round
 /// trip only, so a dropped client cannot keep the ordered stream locked.
 pub const CHANGE_LOCK_MS: u64 = 30_000;
+
+/// The changed cells a remote set carries before [`History::mark_touched`] indexes it instead of
+/// scanning it, per recorded cell. Below it a set is a few edits and the scan is cheaper; at or
+/// above it a set can be a mass paste, and the scan is the quadratic cost `adapters.md` §Next 17
+/// names.
+const TOUCH_INDEX_MIN: usize = 32;
 
 /// Ephemeral presence for every peer in a room, one latest value per peer and kind.
 ///
@@ -1014,10 +1020,25 @@ impl History {
     }
 
     /// Mark every recorded cell step a remote set wrote, for every user.
+    ///
+    /// The cells a user's steps recorded and the cells one set changed can each run to a hundred
+    /// thousand on the big workbook, so a set at or above [`TOUCH_INDEX_MIN`] is indexed once and
+    /// the recorded steps are walked once. Scanning the set per recorded cell made a peer's mass
+    /// paste cost `recorded × changed` comparisons (`adapters.md` §Next 17; measured by
+    /// `tests/history_touch.rs`). A handful of edits stays a scan: the common set is one cell, and
+    /// a table for one key costs more than the comparisons.
     fn mark_touched(&mut self, changed: &[(SheetKey, CellRef)]) {
+        if changed.is_empty() || self.users.is_empty() {
+            return;
+        }
+        let touched: Option<HashSet<(SheetKey, CellRef)>> = (changed.len() >= TOUCH_INDEX_MIN).then(|| changed.iter().copied().collect());
         for user in self.users.values_mut() {
             for state in user.undo.iter_mut().flat_map(Step::cell_states).flatten() {
-                if changed.iter().any(|(sheet, at)| state.sheet == *sheet && state.at == *at) {
+                let hit = match &touched {
+                    Some(index) => index.contains(&(state.sheet, state.at)),
+                    None => changed.iter().any(|(sheet, at)| state.sheet == *sheet && state.at == *at),
+                };
+                if hit {
                     state.peer_touched = true;
                 }
             }

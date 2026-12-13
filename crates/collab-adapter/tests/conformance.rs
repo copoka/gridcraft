@@ -249,6 +249,36 @@ fn undo_refuses_a_cell_a_peer_changed_since() {
     assert_eq!(bob.value(key(0), "A1"), Some(Value::Number(6.0)));
 }
 
+/// A peer's set is marked against the history the same way whether it carries one cell or a mass
+/// paste: a recorded cell the set wrote is touched, and a step the set did not write still undoes.
+/// The paste is above the size at which the check indexes the set instead of scanning it per
+/// recorded cell (`adapters.md` §Next 17), so this pins the two paths together.
+#[test]
+fn a_peer_paste_marks_the_recorded_cells_it_wrote_and_no_others() {
+    let column = |col: u32, tag: &str| -> Vec<Op> {
+        (0..64).map(|row| Op::Cell { sheet: key(0), at: CellRef::new(row, col), input: CellInput::Auto(format!("{tag}-{row}")) }).collect()
+    };
+
+    // A paste over one recorded column touches that step and leaves the other undoable.
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
+    commit(&mut ann, &mut bob, column(0, "a"));
+    commit(&mut ann, &mut bob, column(1, "b"));
+    commit(&mut bob, &mut ann, column(0, "peer"));
+    undo(&mut ann, &mut bob);
+    assert_eq!(ann.value(key(0), "B1"), Some(Value::Empty), "the step the peer did not write undoes");
+    assert_eq!(ann.undo(), Err(EditError::CellChanged { sheet: key(0), at: CellRef::new(0, 0) }));
+
+    // A paste over part of a recorded step touches the whole step: undo is refused rather than
+    // silently dropping the peer's cells.
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
+    commit(&mut ann, &mut bob, column(0, "a"));
+    commit(&mut bob, &mut ann, column(0, "peer")[..40].to_vec());
+    assert_eq!(ann.undo(), Err(EditError::CellChanged { sheet: key(0), at: CellRef::new(0, 0) }));
+    assert_eq!(ann.value(key(0), "A1"), Some(Value::Text("peer-0".into())));
+}
+
 #[test]
 fn a_change_set_survives_the_wire() {
     let mut ann = Replica::blank("ann", Role::Edit);
