@@ -43,8 +43,11 @@
 //!
 //! Every change set is applied to a copy of the workbook and committed only if all of its
 //! operations succeed, so a rejected set leaves the document untouched. Formula results are
-//! recalculated after each commit with [`gridcraft_calc::Calc`]; whole-workbook recalculation is
-//! deliberate until the ordered session owns incremental recalculation.
+//! recalculated after each commit with [`gridcraft_calc::Calc`]: the dependency graph is kept
+//! beside the document, so a content set recalculates the cells it wrote and what reads them, and
+//! only a structural set (which moves the formulas themselves) rebuilds and evaluates the whole
+//! workbook. A workbook that arrives without a calculation ([`Document::new`]) pays that full pass
+//! on its first set, as before.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -53,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
-use gridcraft_calc::Calc;
+use gridcraft_calc::{Calc, Key};
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust;
@@ -727,17 +730,23 @@ pub enum EditError {
 }
 
 /// A workbook plus the session map from [`SheetKey`] to sheet index and the version it holds.
+///
+/// The calculation state lives here too: the dependency graph [`Calc`] built for `wb` is kept
+/// between sets, so a content set recalculates its own cells and their dependents instead of the
+/// whole workbook. It is `None` while the workbook has never been calculated here — a document
+/// built straight from a [`Workbook`] — and the first set then builds it with a full pass.
 #[derive(Clone, Debug)]
 pub struct Document {
     wb: Workbook,
     keys: Vec<SheetKey>,
     version: u64,
+    calc: Option<Calc>,
 }
 
 impl Document {
     pub fn new(wb: Workbook) -> Document {
         let keys = (0..wb.sheets.len()).map(|i| SheetKey(i as u64)).collect();
-        Document { wb, keys, version: 0 }
+        Document { wb, keys, version: 0, calc: None }
     }
 
     pub fn workbook(&self) -> &Workbook {
@@ -959,8 +968,15 @@ impl Document {
                 }
             }
         }
-        let mut calc = Calc::default();
-        calc.recalc_all(&mut wb);
+        if structural || self.calc.is_none() {
+            recalc_all(&mut self.calc, &mut wb);
+        } else {
+            // A content set writes cells; the graph already holds every formula, so the changed
+            // cells and what reads them are what the calculation owes. A structural set moved the
+            // formulas themselves, so it rebuilds the graph as it always has.
+            let keys_changed: Vec<Key> = changed.iter().filter_map(|(sheet, at)| sheet_index(&keys, *sheet).ok().map(|index| (index, *at))).collect();
+            recalc_changed(&mut self.calc, &mut wb, &keys_changed);
+        }
         self.wb = wb;
         self.keys = keys;
         self.version = version;
@@ -1101,13 +1117,12 @@ impl Replica {
     /// history; a client that reconnects while holding its own replica uses [`Replica::reconnect`]
     /// instead and keeps the history it has.
     pub fn from_commit(actor: impl Into<String>, role: Role, commit: Commit) -> Result<Replica, CommitError> {
-        let (mut wb, _) = gridcraft_xlsx::read_xlsx(&commit.bytes).map_err(|error| CommitError::Read(error.to_string()))?;
+        let (wb, _) = gridcraft_xlsx::read_xlsx(&commit.bytes).map_err(|error| CommitError::Read(error.to_string()))?;
         if commit.keys.len() != wb.sheets.len() {
             return Err(CommitError::KeyCount { sheets: wb.sheets.len(), keys: commit.keys.len() });
         }
-        let mut calc = Calc::default();
-        calc.recalc_all(&mut wb);
         let mut doc = Document::new(wb);
+        recalc_all(&mut doc.calc, &mut doc.wb);
         doc.keys = commit.keys;
         doc.version = commit.version;
         Ok(Replica { actor: actor.into(), role, doc, history: History::default() })
@@ -1154,8 +1169,10 @@ impl Replica {
         let at = CellRef::parse(at).ok_or(ApplyError::InvalidCell(CellRef::default()))?;
         let index = self.doc.index(sheet).ok_or(ApplyError::UnknownSheet(sheet))?;
         write_cell(&mut self.doc.wb, sheet, index, at, &CellInput::Auto(text.to_owned()))?;
-        let mut calc = Calc::default();
-        calc.recalc_all(&mut self.doc.wb);
+        // A single cell is a content write like any other: the text surface no longer pays the
+        // whole workbook for each resolved text.
+        let changed = [(index, at)];
+        recalc_changed(&mut self.doc.calc, &mut self.doc.wb, &changed);
         Ok(())
     }
 
@@ -1177,8 +1194,7 @@ impl Replica {
                 write_cell(&mut wb, sheet, index, at, &CellInput::Auto(input.to_owned()))?;
             }
         }
-        let mut calc = Calc::default();
-        calc.recalc_all(&mut wb);
+        recalc_all(&mut self.doc.calc, &mut wb);
         self.doc.wb = wb;
         Ok(())
     }
@@ -1380,8 +1396,7 @@ impl Replica {
         keep_local_provenance(&mut restored, &image.keys, &self.doc.wb, &self.doc.keys);
         restore_kept_parts(&mut restored, &image.keys, &image.kept);
         restore_kept_anchors(&mut restored, &image.keys, &image.kept)?;
-        let mut calc = Calc::default();
-        calc.recalc_all(&mut restored);
+        recalc_all(&mut self.doc.calc, &mut restored);
         self.doc.wb = restored;
         self.doc.keys = image.keys;
         self.doc.version = image.version;
@@ -1600,6 +1615,34 @@ fn comparable(cell: &Cell) -> Cell {
 
 fn sheet_index(keys: &[SheetKey], key: SheetKey) -> Result<usize, ApplyError> {
     keys.iter().position(|known| *known == key).ok_or(ApplyError::UnknownSheet(key))
+}
+
+/// Recalculates the whole workbook and keeps the graph it built for the next set.
+///
+/// A structural set moved the formulas themselves (a row insert shifts every reference, a sheet
+/// add changes the indices), so the graph is rebuilt from the workbook; so does a snapshot, a
+/// block of text, and the first set of a document that arrived without a calculation.
+fn recalc_all(calc: &mut Option<Calc>, wb: &mut Workbook) {
+    let mut fresh = Calc::default();
+    fresh.recalc_all(wb);
+    *calc = Some(fresh);
+}
+
+/// Recalculates what a content set wrote: its cells and everything that reads them, through the
+/// graph kept beside the document.
+///
+/// `changed` is in sheet-index space, the graph's keys. With no graph yet the workbook was never
+/// calculated here, so this is the one full pass (`recalc_all`); every later content set is
+/// proportional to the set and its dependents, not to the workbook.
+fn recalc_changed(calc: &mut Option<Calc>, wb: &mut Workbook, changed: &[Key]) {
+    if changed.is_empty() {
+        return;
+    }
+    if calc.is_none() {
+        recalc_all(calc, wb);
+    } else if let Some(built) = calc.as_mut() {
+        built.cells_changed(wb, changed);
+    }
 }
 
 fn validate_range(range: RangeRef) -> Result<(), ApplyError> {

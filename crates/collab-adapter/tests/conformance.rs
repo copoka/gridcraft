@@ -1705,3 +1705,60 @@ fn concurrent_inserts_inside_a_deleted_run_and_a_range_block_survive_the_shared_
     replica.apply_range_text(key(0), "B1:C2", &left.text(&document, &range).expect("the range reads")).expect("the block mirrors");
     assert_eq!(replica.version(), 0, "both text entries stay outside the ordered journal");
 }
+
+/// A document that arrived without a calculation is calculated once, and every later content set
+/// recalculates its own group through the graph kept beside the document.
+///
+/// The chain `A1 → B1 → C1` and an array anchored at `E1` reading `B1` cover both edges of that
+/// path: the dependents of a written cell and the spill of a formula the write unblocks. The value
+/// every replica must agree on is the one a whole-workbook recalculation gives, and the `.xlsx`
+/// commit — which recalculates on the way in — is the third opinion on it.
+#[test]
+fn a_warm_content_set_recalculates_its_own_group_and_the_commit_agrees() {
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        sheet.cells.set(at("A1"), Cell::value(Value::Number(1.0)));
+        sheet.set_cell(at("B1"), Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new("=A1*2"))), ..Default::default() });
+        sheet.set_cell(at("C1"), Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new("=B1+1"))), ..Default::default() });
+        sheet.set_cell(at("E1"), Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new("=SEQUENCE(3,1,B1,1)"))), ..Default::default() });
+    }
+    // Neither replica was calculated before the first set: that set owes the whole workbook.
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
+
+    let check = |replica: &Replica, label: &str| {
+        let a1 = match replica.value(key(0), "A1") {
+            Some(Value::Number(n)) => n,
+            other => panic!("{label}: A1 read as {other:?}"),
+        };
+        assert_eq!(replica.value(key(0), "B1"), Some(Value::Number(a1 * 2.0)), "{label}: the dependent follows");
+        assert_eq!(replica.value(key(0), "C1"), Some(Value::Number(a1 * 2.0 + 1.0)), "{label}: the second link follows");
+        for (step, at) in ["E1", "E2", "E3"].iter().enumerate() {
+            let want = Value::Number(a1 * 2.0 + step as f64);
+            assert_eq!(replica.value(key(0), at), Some(want), "{label}: the array spills {at}");
+        }
+    };
+
+    // The first set builds the graph and evaluates the workbook; the rest ride it.
+    for step in 0..20u32 {
+        commit(&mut ann, &mut bob, vec![cell(0, "A1", &(10 + step).to_string())]);
+        check(&ann, "the author");
+        check(&bob, "the peer");
+    }
+
+    // A structural set still moves everything and stays correct on both replicas.
+    commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 0, count: 1 }]);
+    commit(&mut ann, &mut bob, vec![cell(0, "A2", "7")]);
+    assert_eq!(ann.value(key(0), "B2"), Some(Value::Number(14.0)), "the shifted formula reads the new input");
+    assert_eq!(bob.value(key(0), "B2"), Some(Value::Number(14.0)));
+    assert_eq!(ann.value(key(0), "E4"), Some(Value::Number(16.0)), "the shifted anchor spills from its new row");
+
+    // The commit recalculates from scratch on the way in; it must hold the same document.
+    let commit = ann.commit().expect("the room commits");
+    let cat = Replica::from_commit("cat", Role::Edit, commit).expect("the commit opens");
+    for a1 in ["A1", "A2", "B2", "C2", "E2", "E3", "E4"] {
+        assert_eq!(cat.value(key(0), a1), ann.value(key(0), a1), "{a1} survives the commit");
+        assert_eq!(cat.value(key(0), a1), bob.value(key(0), a1), "{a1} is the same on the peer");
+    }
+}
