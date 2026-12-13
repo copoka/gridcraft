@@ -1,11 +1,12 @@
 # Adapter plan — pinned on the `craft-live` contract
 
 The RFC-0020 live-session contracts are a crate, `craft-live` (`crates/live` in `craft-libs`), not
-a plan any more. The upstream PR is open (`storytold/craft-libs#8139`, head `bd573ed6`) and the
-merge is not on the critical path (ADR-0027), so the adapter pins the head by ADR-0016 §3 — the
-documented house-rule-10 exception — and moves onto the shared contract now. The same fork branch
-revision carries the shared text backend, `craft-crdt` (`#8201`, head `269f4327`); re-pinning both
-to the merge commits is its own change once #8139/#8201 land.
+a plan any more. The upstream PR is open (`storytold/craft-libs#8139`, head `a2dacd5e`) and the
+merge is not on the critical path (ADR-0027), so the adapter pins by ADR-0016 §3 — the documented
+house-rule-10 exception — and moves onto the shared contract now. The shared text backend
+`craft-crdt` is its own open PR (`#8201`, head `410d71b4`); both are pinned at the fork's union
+head `83724dbd`, one revision, because `craft-crdt` takes `craft-live` by `path`. Re-pinning to the
+`storytold` merge commits stays its own change once #8139/#8201 land.
 
 This page records the app-side increments and how the closed `#3613` branch maps onto the contract
 surfaces, so the adapter PR starts from an inventory instead of a rewrite.
@@ -14,15 +15,16 @@ surfaces, so the adapter PR starts from an inventory instead of a rewrite.
 
 | crate | source | revision |
 |---|---|---|
-| `craft-live` | `https://github.com/copoka/craft-libs` branch `feat/live-relay-crdt` | `269f43275b90f9b3f713d79355c3af14e1c663f9` |
-| `craft-crdt` | `https://github.com/copoka/craft-libs` branch `feat/live-relay-crdt` | `269f43275b90f9b3f713d79355c3af14e1c663f9` |
+| `craft-live` | `https://github.com/copoka/craft-libs` branch `repin/live-8139-8201` | `83724dbd82aaa851b807a96b477b43b33e072052` |
+| `craft-crdt` | `https://github.com/copoka/craft-libs` branch `repin/live-8139-8201` | `83724dbd82aaa851b807a96b477b43b33e072052` |
 
 These are the only `craft-libs` crates outside the single merged `storytold` revision
-(`842aedc3b7fdd1500d095ba4fd62a7b60e8b04da`). The `crates/live` tree at `269f4327` is
-byte-identical to `bd573ed6`; the newer revision adds `crates/crdt` beside it, and `craft-crdt`
-depends on `craft-live` by path inside the same checkout, so no second copy of a contract type is
-pulled. Condition to lift the pin: `#8139`/`#8201` merged on `storytold/craft-libs` `main`; then
-move both crates onto the merged revision in its own PR.
+(`842aedc3b7fdd1500d095ba4fd62a7b60e8b04da`). `83724dbd` is one merge commit whose first parent is
+#8201's head `410d71b4` and whose second is #8139's `a2dacd5e`; the two heads diverged after the
+shared base `bd573ed6`, and `craft-crdt` depends on `craft-live` by path inside the same checkout,
+so one revision keeps one copy of every contract type in the graph. Condition to lift the pin:
+`#8139`/`#8201` merged on `storytold/craft-libs` `main`; then move both crates onto the merged
+revision in its own PR.
 
 Base: fork `main` `640fbf22` (the reachable base this branch is built and pushed on).
 Branch: `collab/integration` (the truth line).
@@ -398,7 +400,7 @@ The trait carries no session, so the relay cannot enforce "only an editor mints"
 stays on the transport (a mint request must arrive on an `Edit` session) and the host owns the
 mint/arrive/open UI. Wiring the calls over the WebSocket (with the guest path for `arrive`/`open`
 that needs no account) and the app's sharing surface are the next slice; the contract traits are
-unchanged and `craft-live` stays pinned at `269f4327`.
+unchanged and `craft-live` stays at the pinned revision.
 
 Scale in increment 18: four relay cases over one `LiveRelay` — preview-then-redeem with a single
 winner and an idempotent retry, revoke of a key versus a grant, expiry after `advance_ms`, and an
@@ -412,7 +414,9 @@ unknown key/id refusal.
 2. ~~Per-user history moves into the session; the room's version assignment and replay dedupe join it.~~
    Per-user history is in `Replica` (increment 12); version assignment and replay dedupe moved onto
    the relay behind `craft_live::Session` in increment 13 (`Replica::submit`, `apply_entry`).
-3. Keep the truth line green on each `main` drift and re-pin `craft-live` after `#8139` merges.
+3. Keep the truth line green on each `main` drift; re-pin to the `storytold` merge commit (and drop
+   the ADR-0016 §3 exception) after `#8139`/`#8201` land — done once in the 2026-12-13 re-pin to the
+   fork's union head `83724dbd`, which is what the next re-pin supersedes.
 4. ~~Move the app room's relay from `MockHub` onto the transport (WebSocket, JWT, journal).~~
    Done in increment 15; `MockHub` stays in tests.
 5. ~~Widen the feed beyond cells and sheet structure and compact a journal that rolled past its
@@ -528,3 +532,28 @@ unknown key/id refusal.
     snapshot, and that jump clears its local history — the "reasonable limits" TASK §4 allows; and
     `History::mark_touched` is quadratic in a set's changed cells against a user's recorded ones,
     so a peer's hundred-thousand-cell paste is the next cost to watch.
+
+## 2026-12-13 — the re-pin to the craft-libs #8139/#8201 union head
+
+- **The pin.** `craft-live` and `craft-crdt` move from `copoka/craft-libs 269f4327` to `83724dbd`,
+  on the fork branch `repin/live-8139-8201` (ADR-0016 §3). `Cargo.lock` moves both sources to that
+  rev and nothing else; `cargo metadata --locked` passes. Neither crate's manifest changed between
+  the revs, so the lock gains no package entry.
+- **Ancestry.** `83724dbd` is a merge whose first parent is `410d71b4` (#8201's head, the older
+  pin's descendant: `269f4327..83724dbd` is eight commits) and whose second is `a2dacd5e` (#8139's
+  head). #8201's branch was folded fast-forward onto it, so `storytold/craft-libs#8201` reads head
+  `83724dbd`; #8139 stays `a2dacd5e`. Nothing was merged into `storytold/*`.
+- **What the rev adds** over the old pin (`crates/live` + `crates/crdt`, 555+/73−): `TextState`
+  becomes a chunked state (`Option<Arc<Chunk>>`) with `from_ops`/`ops` and an iterative chunk
+  release; `craft-crdt`'s engine gains the review-round fixes, and the conformance suite grows by
+  nine cases. The `Texts` trait itself is unchanged in `lib.rs`, which is why the adapter's
+  `TextStore` needed no edit.
+- **Checks** (host `agents`, synced tree, `umask 022`, `-j 4`): `cargo metadata --locked` ok;
+  `cargo check --workspace --all-targets` clean (36 s); `cargo test -p gridcraft-collab-adapter`
+  74 passed, 0 failed; `cargo xtask ci` **10/10 steps**, **5798 tests run, 5798 passed, 0 failed,
+  5 skipped**, parity 282/296. Log `/tmp/gc-repin-gate.log` on the host (17:13Z, load 14).
+- **The pinned rev's own checks** are deckcraft's on the same rev (same fork branch, ADR-0016 §3):
+  `fmt`, `clippy -D warnings` and `cargo test` for `craft-live`/`craft-crdt`/`craft-live-relay` —
+  51 passed. GridCraft does not take `craft-live-relay`.
+- **Next.** Fold this rev into #8201's branch again if the review round moves it; after
+  #8139/#8201 land, re-pin to `storytold`'s merge commit and drop the fork exception.

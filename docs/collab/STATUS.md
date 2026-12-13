@@ -1583,3 +1583,28 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): all 10 steps pas
 282/296), the new case skipped in a plain run as §74/§75 do; a test-only pass under load 36 failed
 `macro_editor`'s five-frame budget (10 172 ms) and passed in isolation (3.01 s). Pushed to
 `fork:collab/integration`; `#5230`, `#5216`, `.github`, pin untouched.
+
+## 91. The re-pin: the contract moves to the #8139/#8201 union head `83724dbd` (2026-12-13)
+
+Drift re-measured: `origin/main` is still `607466fa` (0 behind / 134 ahead), `#5230` (head
+`c67cb589`) and `#5216` are `mergeable=true` (API), `.github` untouched.
+
+- **The pin.** `craft-live`/`craft-crdt` `269f4327` → `83724dbd` on `copoka/craft-libs`
+  `repin/live-8139-8201` (ADR-0016 §3). `Cargo.lock` moves the two sources and nothing else;
+  `cargo metadata --locked` passes. One rev, not two, because `craft-crdt` takes `craft-live` by
+  `path` and #8201's `410d71b4` and #8139's `a2dacd5e` neither contains the other: `83724dbd` is
+  their merge, first parent #8201's folded head — the PR now reads `83724dbd`, `mergeable=true`.
+- **What moved behind the pin** (`crates/live` + `crates/crdt`, 555+/73−): `TextState` is chunked
+  (`Option<Arc<Chunk>>`, `from_ops`/`ops`, an iterative chunk release) and the conformance suite
+  grows nine cases. `Texts` in `lib.rs` is unchanged and the state still `Clone`/`Eq`, so neither
+  the adapter's `TextStore` nor the relay's `BTreeMap<TextId, TextState>` took an edit.
+- **Checks** (host `agents`, `umask 022`, `-j 4`): `cargo check --workspace --all-targets` clean
+  (37 s); `cargo test -p gridcraft-collab-adapter` 74 passed, 0 failed; `cargo xtask ci` 10/10
+  steps, **5798 tests, 0 failed, 5 skipped**, parity 282/296. Deckcraft measured the pin's own
+  `craft-live`/`craft-crdt` suite at 51 passed on the same rev.
+- `adapters.md` gains the dated re-pin section and a new pin record; `#5230`, `#5216`, the relay
+  and `.github` are untouched.
+
+Queue: (a) re-pin to `storytold`'s merge commit once #8139/#8201 land (external; the fork exception
+stands until then); (b) `#5230` manual merge; (c) `History::mark_touched` — the quadratic cost the
+§8 socket run named is the next measure; (d) `#5216`, sync-PR only.
