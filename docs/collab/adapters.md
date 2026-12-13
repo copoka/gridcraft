@@ -641,7 +641,7 @@ unknown key/id refusal.
 
   | formulas | insert patch | insert whole | delete patch | delete whole |
   |---|---|---|---|---|
-  | 10 000 | 15.2 ms | 34.1 ms | 7.9 ms | 30.3 ms |
+  | 10 000 | 15.2 ms | 34.1 ms | 7.7 ms | 30.3 ms |
   | 20 000 | 19.0 ms | 64.3 ms | 18.4 ms | 71.7 ms |
   | 40 000 | 42.0 ms | 139.5 ms | 40.3 ms | 145.7 ms |
   | 80 000 | 104.1 ms | 313.9 ms | 95.3 ms | 344.5 ms |

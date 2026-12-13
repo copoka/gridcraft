@@ -1672,3 +1672,35 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, **5
 5802 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI runs 1905 and the app bin
 107, all green. Adapter 78. Pushed to `fork:collab/integration`; contract, pin, relay and `.github`
 untouched.
+
+## 94. A structural set moves the graph: 314 ms of rebuild and evaluation becomes 104 ms (2026-12-13)
+
+`origin/main` moved to `b47485df` (two engine commits) and is merged; `#5230` (`c67cb589`) and
+`#5216` are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost.** A structural set ran `Calc::recalc_all`: resolve every formula into the graph, then
+  evaluate every formula — **34 / 64 / 140 / 314 ms** (insert) and **30 / 72 / 146 / 345 ms**
+  (delete) at 10 000 / 20 000 / 40 000 / 80 000 formulas; profiled, the walk is ~40 ms, the
+  reverse-index build ~40–56 ms and the evaluation with its write-back ~190 ms at 80 000.
+- **The fix.** `Calc::restructure(wb, Edit)` follows the edit the workbook already took: node keys
+  and precedent areas map through `adjust::map_index`/`map_span`, the functions that rewrote the
+  references, so a moved formula reads the cells its data moved to and keeps its value. Only what
+  the move can change is evaluated: a range an insertion spans, one a deletion overlaps, a formula
+  whose precedent lines went whole (resolved again, `#REF!`), every dynamic formula and what reads
+  them. `SheetAdded` re-resolves nodes with no precedent (`=Extra!A1`), `SheetRemoved`/`SheetMoved`
+  remap indices, a rename recalculates nothing, `Merge`/`Unmerge` ride the content path, and
+  `recalc_all` stays the safety net (snapshot, first set, a spilled sheet, a moving-and-writing set).
+- **Measured after** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`: patch and wholesale pass on
+  the same edited workbook): **15.2 / 19.0 / 42.0 / 104.1 ms** against 34.1 / 64.3 / 139.5 / 313.9
+  (insert) and **7.7 / 18.4 / 40.3 / 95.3 ms** against 30.3 / 71.7 / 145.7 / 344.5 (delete) — 2.2×
+  at the smallest workbook, 3.0–3.6× at the largest. An added sheet: **245 → 0.8 ms** at 80 000.
+  The whole insert through a replica at 80 000 is 236 ms, ~130 of it the reference rewrite.
+- **Tests.** A `calc` case moves a graph through an insertion, a deletion and an added sheet against
+  a whole recalculation; `conformance.rs` adds `a_structural_set_follows_the_graph_and_the_commit_agrees`
+  (below-the-edit, absolute, spanning, `ROWS`, `#REF!`, an array in the deleted block, `INDIRECT`,
+  `=Extra!A1` before and after the sheet, move, rename, removal), with both replicas and the
+  recalculated `.xlsx` commit agreeing on all 800 cells after every set.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, **5807 tests run, 5807
+passed, 0 failed, 5 skipped**, parity 282/296; adapter 80, calc 164. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
