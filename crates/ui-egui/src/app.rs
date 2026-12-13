@@ -288,6 +288,7 @@ impl SheetApp {
         #[cfg(feature = "collab")]
         if let Some(view) = self.collab.as_mut() {
             super::collab::panel(view, &ctx);
+            super::collab::notice(view, &ctx);
             super::collab::conversation_panel(view, &ctx);
             super::collab::join_panel(view, &ctx);
         }

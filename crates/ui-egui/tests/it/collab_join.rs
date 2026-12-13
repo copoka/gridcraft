@@ -29,6 +29,9 @@ fn link_view(link: String, pending: bool, error: Option<&str>) -> View {
         share: Share::default(),
         conversation: None,
         join: Some(Join { link, pending, error: error.map(str::to_owned), ended: false }),
+        stale: false,
+        notice: None,
+        dismiss_notice: false,
     }
 }
 

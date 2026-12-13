@@ -82,6 +82,11 @@ struct App {
     /// and no environment room is opened again this run. An explicit new link still joins.
     #[cfg(feature = "collab")]
     live_ended: bool,
+    /// The link-state notice the room raised (a drop, a reconnect) and the ticks it still shows
+    /// for. It is carried across ticks because a reconnect often happens inside the tick that saw
+    /// the drop, so a notice drawn only then would never be read.
+    #[cfg(feature = "collab")]
+    live_notice: live::LinkNotice,
 }
 
 #[cfg(feature = "collab")]
@@ -105,6 +110,12 @@ impl App {
                 return;
             }
         }
+        // A notice the panel's ✕ asked to close stays away until the link changes again; a raised
+        // one counts down on the app's own tick, not on a frame, so it is readable for seconds.
+        if self.app.collab.as_ref().is_some_and(|view| view.dismiss_notice) {
+            self.live_notice.dismiss();
+        }
+        self.live_notice.advance();
         self.enter_queued_text();
         let Some(doc) = self.app.session.active() else { return };
         let uid = doc.uid;
@@ -115,13 +126,15 @@ impl App {
         // not a broken link, so the room is closed with the relay's reason instead. Edits made
         // while the link was down ride the rejoin: the room merges them on top of the relay's
         // caught-up state and hands back the document to adopt.
+        let was_down = self.live.as_ref().is_some_and(|room| room.link() != live::Link::Live);
         let reconnect = {
             let Some(room) = self.live.as_mut() else { return };
-            if room.link() != live::Link::Live { room.reconnect(&workbook) } else { Ok(None) }
+            if was_down { room.reconnect(&workbook) } else { Ok(None) }
         };
         match reconnect {
-            Ok(Some(merged)) => {
-                if uid == self.live_doc
+            Ok(merged) => {
+                if let Some(merged) = merged
+                    && uid == self.live_doc
                     && let Some(doc) = self.app.session.active_mut()
                 {
                     doc.wb = Arc::new(merged);
@@ -131,13 +144,18 @@ impl App {
                     doc.redo.clear();
                     workbook = doc.wb.clone();
                 }
+                if was_down {
+                    self.live_notice.back();
+                }
             }
-            Ok(None) => {}
             Err(live::LiveError::Revoked(reason)) => {
                 self.end_room(reason);
                 return;
             }
-            Err(error) => log::debug!("collab: reconnect failed: {error}"),
+            Err(error) => {
+                log::debug!("collab: reconnect failed: {error}");
+                self.live_notice.lost();
+            }
         }
         if uid != self.live_doc {
             // Another workbook was opened: it is a different document, so the room is closed
@@ -184,6 +202,7 @@ impl App {
                         if let Some(room) = self.live.as_mut() {
                             room.set_link(live::Link::Down);
                         }
+                        self.live_notice.lost();
                     }
                     _ => {}
                 }
@@ -214,9 +233,13 @@ impl App {
                 }
             }
         }
+        // A window that had no room (a link surface, or nothing yet) opens the panel with its
+        // first room; a room the user already has keeps the panel the way they left it. A guest
+        // therefore sees the room's peers as soon as the link is joined.
+        let previous_participants = self.app.collab.as_ref().map(|view| view.participants.clone()).unwrap_or_default();
+        let open = gridcraft_ui_egui::collab::panel_starts_open(self.app.collab.as_ref());
         let Some(room) = self.live.as_ref() else { return };
         let access = ui_access(room.role());
-        let open = self.app.collab.as_ref().is_none_or(|view| view.open);
         // The share panel asks for a mint by setting `pending`; the shell performs it here so the
         // panel stays a pure view and the relay call rides the app's own tick.
         let previous_share = self.app.collab.as_ref().map(|view| view.share.clone()).unwrap_or_default();
@@ -255,16 +278,23 @@ impl App {
                 Err(error) => share.error = Some(error.to_string()),
             }
         }
-        let participants = room
-            .participants()
-            .into_iter()
-            .map(|person| gridcraft_ui_egui::collab::Participant {
-                name: person.name,
-                access: ui_access(person.role),
-                at: person.at,
-                sheet: person.sheet,
-            })
-            .collect();
+        // A down link asks the relay nothing: the panel keeps showing the room as it was when the
+        // link dropped, marked stale, instead of emptying the roster on the first failed tick.
+        let connected = room.link() == live::Link::Live;
+        let participants: Vec<gridcraft_ui_egui::collab::Participant> = if connected {
+            room.participants()
+                .into_iter()
+                .map(|person| gridcraft_ui_egui::collab::Participant {
+                    name: person.name,
+                    access: ui_access(person.role),
+                    at: person.at,
+                    sheet: person.sheet,
+                })
+                .collect()
+        } else {
+            previous_participants
+        };
+        let stale = !connected && !participants.is_empty();
         let conversation = room.conversation_id().map(|id| gridcraft_ui_egui::collab::Conversation {
             id: id.as_str().to_owned(),
             messages: room
@@ -285,13 +315,16 @@ impl App {
             document: room.document().as_str().to_owned(),
             me: room.actor().to_owned(),
             access,
-            connected: room.link() == live::Link::Live,
+            connected,
             version: room.version(),
             participants,
             open,
             share,
             conversation,
             join: None,
+            stale,
+            notice: self.live_notice.current(),
+            dismiss_notice: false,
         });
     }
 
@@ -329,6 +362,7 @@ impl App {
                     self.live_relay = relay;
                     self.live = Some(room);
                     self.live_doc = uid;
+                    self.live_notice = live::LinkNotice::new();
                 }
                 Err(error) => {
                     log::warn!("collab: the shared link did not open: {error}");
@@ -364,6 +398,7 @@ impl App {
             Ok(room) => {
                 self.live = Some(room);
                 self.live_doc = uid;
+                self.live_notice = live::LinkNotice::new();
             }
             Err(error) => log::warn!("collab: the live room did not open: {error}"),
         }
@@ -378,6 +413,7 @@ impl App {
         log::warn!("collab: the guest's stay ended: {reason}");
         self.live = None;
         self.live_ended = true;
+        self.live_notice = live::LinkNotice::new();
         let link = self.app.collab.as_ref().and_then(|view| view.join.as_ref().map(|join| join.link.clone())).unwrap_or_default();
         self.app.collab = Some(ended_view(link, reason));
     }
@@ -427,6 +463,9 @@ fn guest_view(link: String) -> gridcraft_ui_egui::collab::View {
         share: gridcraft_ui_egui::collab::Share::default(),
         conversation: None,
         join: Some(gridcraft_ui_egui::collab::Join { link, pending: true, error: None, ended: false }),
+        stale: false,
+        notice: None,
+        dismiss_notice: false,
     }
 }
 
@@ -446,6 +485,9 @@ fn ended_view(link: String, reason: String) -> gridcraft_ui_egui::collab::View {
         share: gridcraft_ui_egui::collab::Share::default(),
         conversation: None,
         join: Some(gridcraft_ui_egui::collab::Join { link, pending: false, error: Some(reason), ended: true }),
+        stale: false,
+        notice: None,
+        dismiss_notice: false,
     }
 }
 
@@ -1169,6 +1211,8 @@ fn main() -> eframe::Result<()> {
                     live_relay: String::new(),
                     #[cfg(feature = "collab")]
                     live_ended: false,
+                    #[cfg(feature = "collab")]
+                    live_notice: live::LinkNotice::new(),
                 }))
             }),
         )

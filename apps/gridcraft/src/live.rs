@@ -42,6 +42,7 @@ use gridcraft_collab_server::command_tail;
 use gridcraft_engine::core::parse::parse_input;
 use gridcraft_engine::core::{CellRef, RangeRef, Value};
 use gridcraft_engine::model::{Cell, Style, Workbook};
+use gridcraft_ui_egui::collab::{Notice, NoticeKind};
 
 /// Where the room's link stands. Only `Live` publishes; a `Connecting` or `Down` tick is refused,
 /// and the shell reconnects the session before the next feed.
@@ -50,6 +51,66 @@ pub(crate) enum Link {
     Connecting,
     Live,
     Down,
+}
+
+/// The link-state notice the window shows: raised on a drop and on the reconnect that ended it,
+/// and carried across ticks because the shell often repairs a drop inside the tick that saw it. A
+/// notice drawn from that tick alone would blink for one frame.
+pub(crate) struct LinkNotice {
+    shown: Option<(Notice, u16)>,
+    down: bool,
+    dismissed: bool,
+}
+
+impl LinkNotice {
+    /// How many app ticks a raised notice stays. The shell ticks four times a second, so a
+    /// reconnect notice is readable for four seconds instead of one frame.
+    const TICKS: u16 = 16;
+
+    pub fn new() -> Self {
+        Self { shown: None, down: false, dismissed: false }
+    }
+
+    /// The link failed: the room is down and edits made meanwhile wait in this window.
+    pub fn lost(&mut self) {
+        // A drop the user already dismissed is not raised again until the link changes state.
+        if self.down && self.dismissed {
+            return;
+        }
+        self.down = true;
+        self.dismissed = false;
+        self.shown = Some((
+            Notice { kind: NoticeKind::Lost, text: "The live link dropped. Your edits stay in this window and sync when it returns.".to_owned() },
+            Self::TICKS,
+        ));
+    }
+
+    /// The link came back; anything typed while it was down was sent on top of the relay's tail.
+    pub fn back(&mut self) {
+        self.down = false;
+        self.dismissed = false;
+        self.shown = Some((Notice { kind: NoticeKind::Back, text: "Reconnected. The room is live again.".to_owned() }, Self::TICKS));
+    }
+
+    /// The user closed the notice: hide this state until the link changes again.
+    pub fn dismiss(&mut self) {
+        self.shown = None;
+        self.dismissed = true;
+    }
+
+    /// One app tick: a raised notice counts down and ends at zero. A drop is refreshed by the next
+    /// failed attempt while the room is down, so it stays visible for as long as the outage lasts.
+    pub fn advance(&mut self) {
+        let Some((_, ticks)) = &mut self.shown else { return };
+        *ticks = ticks.saturating_sub(1);
+        if *ticks == 0 {
+            self.shown = None;
+        }
+    }
+
+    pub fn current(&self) -> Option<Notice> {
+        self.shown.as_ref().map(|(notice, _)| notice.clone())
+    }
 }
 
 /// Why a room step could not run.
@@ -1203,6 +1264,33 @@ mod tests {
             sheet.set_cell(CellRef::parse(at).expect("cell address"), cell(at, input));
         }
         workbook
+    }
+
+    #[test]
+    fn a_reconnect_notice_outlives_the_tick_that_saw_the_drop() {
+        let mut notice = LinkNotice::new();
+        assert!(notice.current().is_none(), "a live room raises no notice");
+        notice.lost();
+        assert_eq!(notice.current().map(|notice| notice.kind), Some(NoticeKind::Lost));
+        notice.advance();
+        assert!(notice.current().is_some(), "the drop notice is still there after a tick");
+        notice.back();
+        assert_eq!(notice.current().map(|notice| notice.kind), Some(NoticeKind::Back));
+        for _ in 0..LinkNotice::TICKS {
+            notice.advance();
+        }
+        assert!(notice.current().is_none(), "a recovery notice ends on its own");
+    }
+
+    #[test]
+    fn a_dismissed_notice_waits_for_the_next_link_change() {
+        let mut notice = LinkNotice::new();
+        notice.lost();
+        notice.dismiss();
+        notice.lost();
+        assert!(notice.current().is_none(), "a dismissed drop is not raised again while the link stays down");
+        notice.back();
+        assert!(notice.current().is_some(), "a recovery is a new state and is announced");
     }
 
     fn value(workbook: &Workbook, at: &str) -> Option<Value> {

@@ -133,6 +133,24 @@ pub struct Join {
     pub ended: bool,
 }
 
+/// How a room's link is doing, for the notice the shell raises when it changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// The link dropped: the room is reconnecting and local edits wait in this window.
+    Lost,
+    /// The link came back and the room caught up.
+    Back,
+}
+
+/// A link-state notice the shell carries across ticks. A drop is often repaired inside the tick
+/// that saw it, so a notice drawn only from that tick would blink; the shell owns how long it
+/// stays, the panel only draws it and asks to dismiss it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
 /// A formula-bar commit the shell should carry on the room's lock-free text surface instead of
 /// the ordered journal. The commit itself still runs its engine command locally; the shell drains
 /// this queue on its own tick and enters the same string through `Texts`, then skips the ordered
@@ -186,6 +204,13 @@ pub struct View {
     /// The guest entry surface, when this window was opened with a share link or the user is
     /// joining one. `None` in a window that is not joining, so the sheet stays editable.
     pub join: Option<Join>,
+    /// The participants are the last known roster: the link is down, so the list is what the room
+    /// held when it dropped rather than a fresh relay snapshot.
+    pub stale: bool,
+    /// The link-state notice the shell carries across ticks (a drop or a reconnect).
+    pub notice: Option<Notice>,
+    /// The user dismissed the notice; the shell keeps it away until the link changes again.
+    pub dismiss_notice: bool,
 }
 
 impl View {
@@ -215,8 +240,18 @@ impl View {
             share: Share::default(),
             conversation: None,
             join: Some(Join::default()),
+            stale: false,
+            notice: None,
+            dismiss_notice: false,
         }
     }
+}
+
+/// Whether a room opens its participant panel. A window with no room (a link surface, or nothing
+/// yet) opens the panel as soon as a room exists; a room the user already has keeps their choice,
+/// so closing the panel is not undone by the next tick.
+pub fn panel_starts_open(previous: Option<&View>) -> bool {
+    previous.is_none_or(|view| view.open || !view.in_room())
 }
 
 /// Draw the participant panel for this window's viewport.
@@ -231,6 +266,7 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
     let participants = view.participants.clone();
     let me = view.me.clone();
     let access = view.access;
+    let stale = view.stale;
     let mut open = true;
     egui::Window::new(language.tr("Participants"))
         .id(egui::Id::unique("gridcraft-collab-participants"))
@@ -241,10 +277,12 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
         .show(ctx, |ui| {
             if !connected {
                 ui.label(language.tr("Not connected to the live room."));
-                return;
             }
             ui.label(format!("{}: {document}", language.tr("Document")));
             ui.weak(format!("{} {version}", language.tr("version")));
+            if stale && !participants.is_empty() {
+                ui.weak(language.tr("Showing the room as it was when the link dropped."));
+            }
             ui.separator();
             if participants.is_empty() {
                 ui.label(language.tr("Only you are here."));
@@ -258,7 +296,7 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
                     if participant.name == me {
                         ui.weak(format!("({})", language.tr("you")));
                     }
-                    ui.weak(participant.access.label());
+                    ui.weak(language.tr(participant.access.label()));
                     if let Some(at) = participant.at.as_deref().filter(|at| !at.is_empty()) {
                         ui.weak(at);
                     }
@@ -292,7 +330,7 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
                 });
                 if let Some(link) = view.share.link.clone() {
                     ui.monospace(link.url.as_str());
-                    ui.weak(link.access.label());
+                    ui.weak(language.tr(link.access.label()));
                     ui.horizontal(|ui| {
                         if ui.button(language.tr("Copy invite link")).clicked() {
                             ui.ctx().copy_text(link.url.clone());
@@ -313,6 +351,41 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
             }
         });
     view.open = open;
+}
+
+/// Draw the link-state notice the shell raised for this room: a drop, or the reconnect that ended
+/// it. The shell carries it across ticks, so it is still readable after the tick that repaired the
+/// link; dismissing it only hides this state, and the status bar keeps saying the link is down.
+pub fn notice(view: &mut View, ctx: &egui::Context) {
+    let Some(notice) = view.notice.clone() else { return };
+    if !view.in_room() {
+        return;
+    }
+    let tokens = theme::Tokens::get(ctx);
+    let language = i18n::current(ctx);
+    let (bg, border) = match notice.kind {
+        NoticeKind::Lost => (tokens.notice_warn_bg, tokens.notice_warn_border),
+        NoticeKind::Back => (tokens.notice_info_bg, tokens.notice_info_border),
+    };
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::unique("gridcraft-collab-notice"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE.fill(bg).stroke(egui::Stroke::new(1.0, border)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label(egui::RichText::new(language.tr(&notice.text)).font(theme::ui_font(12.5)).color(tokens.text));
+                    ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    if ui.button(language.tr("Dismiss")).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+    if dismiss {
+        view.dismiss_notice = true;
+        view.notice = None;
+    }
 }
 
 /// Draw the guest entry for a shared link. A button only asks: the shell dials the relay, redeems
@@ -473,8 +546,24 @@ mod tests {
             share: Share::default(),
             conversation: None,
             join: None,
+            stale: false,
+            notice: None,
+            dismiss_notice: false,
         });
         app
+    }
+
+    #[test]
+    fn a_room_opens_its_panel_and_keeps_a_closed_one_closed() {
+        assert!(panel_starts_open(None), "a window with no view opens the panel with its first room");
+        let link = View::join_surface();
+        assert!(!link.open);
+        assert!(panel_starts_open(Some(&link)), "a guest leaving the link surface starts with the panel open");
+        let mut room = app(Some(Access::Edit)).collab.unwrap();
+        room.open = false;
+        assert!(!panel_starts_open(Some(&room)), "a room the user closed stays closed across ticks");
+        room.open = true;
+        assert!(panel_starts_open(Some(&room)));
     }
 
     #[test]

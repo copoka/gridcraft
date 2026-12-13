@@ -6,7 +6,7 @@ use egui::{Shape, vec2};
 use egui_kittest::kittest::Queryable;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::CellRef;
-use gridcraft_ui_egui::collab::{Access, Expiry, Participant, Share, ShareLink, View, peer_color};
+use gridcraft_ui_egui::collab::{Access, Expiry, Notice, NoticeKind, Participant, Share, ShareLink, View, peer_color};
 use gridcraft_ui_egui::{SheetApp, grid::Geo};
 use serde_json::json;
 
@@ -28,6 +28,9 @@ fn view(me: &str, access: Access, participants: Vec<Participant>) -> View {
         share: Share::default(),
         conversation: None,
         join: None,
+        stale: false,
+        notice: None,
+        dismiss_notice: false,
     }
 }
 
@@ -186,6 +189,76 @@ fn the_share_panel_asks_for_a_lifetime_and_can_end_the_link() {
     h.run_steps(2);
     assert!(h.query_by_label("The link is ended.").is_some());
     assert!(h.query_by_label("Copy invite link").is_none(), "an ended link is not offered again");
+}
+
+/// The 8×8 swatch beside a participant's name in the panel, in their colour.
+fn swatch(h: &Harness, color: egui::Color32) -> Option<egui::Rect> {
+    h.output().shapes.iter().find_map(|clipped| match &clipped.shape {
+        Shape::Rect(r) if r.fill == color && r.rect.width() == 8.0 && r.rect.height() == 8.0 => Some(r.rect),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_panel_lists_the_rooms_peers_with_their_roles_and_colours() {
+    let mut h = harness(
+        "ann",
+        Access::Edit,
+        vec![
+            participant("ann", "A1", "Sheet1"),
+            Participant { name: "bob".into(), access: Access::Edit, at: Some("C4".into()), sheet: Some("Sheet1".into()) },
+            Participant { name: "cy".into(), access: Access::View, at: None, sheet: Some("Sheet1".into()) },
+        ],
+    );
+    h.state_mut().collab.as_mut().unwrap().open = true;
+    h.run_steps(3);
+
+    // Every peer is named with the role the relay gave them, this client is marked, and the
+    // swatch beside each name is the colour of that peer's frame on the sheet.
+    assert!(h.query_by_label("ann").is_some());
+    assert!(h.query_by_label("bob").is_some());
+    assert!(h.query_by_label("cy").is_some());
+    assert!(h.query_by_label("(you)").is_some(), "the local row says which one is this window");
+    assert_eq!(h.query_all_by_label("Edit").count(), 2, "ann and bob are editors");
+    assert_eq!(h.query_all_by_label("View").count(), 1, "cy joined as a viewer");
+    assert!(swatch(&h, peer_color("bob")).is_some(), "bob's swatch keeps the colour of his frame");
+    assert!(swatch(&h, peer_color("ann")).is_some());
+}
+
+#[test]
+fn a_down_link_keeps_the_last_known_room_marked_stale() {
+    let mut h = harness("ann", Access::Edit, vec![participant("ann", "A1", "Sheet1"), participant("bob", "C4", "Sheet1")]);
+    h.state_mut().collab.as_mut().unwrap().open = true;
+    h.run_steps(2);
+    assert!(h.query_by_label("bob").is_some());
+
+    // The shell's tick failed: the link is down, the relay is not asked, and the roster it had
+    // is what the panel still shows, marked as last known instead of emptied.
+    {
+        let view = h.state_mut().collab.as_mut().unwrap();
+        view.connected = false;
+        view.stale = true;
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Not connected to the live room.").is_some());
+    assert!(h.query_by_label("bob").is_some(), "the peers stay listed while the link is down");
+    assert!(h.query_by_label("Showing the room as it was when the link dropped.").is_some());
+    assert!(swatch(&h, peer_color("bob")).is_some(), "the roster keeps each peer's colour");
+}
+
+#[test]
+fn a_link_notice_survives_ticks_and_the_user_can_dismiss_it() {
+    let mut h = harness("ann", Access::Edit, vec![participant("bob", "C4", "Sheet1")]);
+    let text = "The live link dropped. Your edits stay in this window and sync when it returns.";
+    h.state_mut().collab.as_mut().unwrap().notice = Some(Notice { kind: NoticeKind::Lost, text: text.into() });
+    h.run_steps(5);
+    assert!(h.query_by_label(text).is_some(), "the notice outlives the tick that raised it");
+
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    let view = h.state().collab.as_ref().unwrap();
+    assert!(view.dismiss_notice, "the panel asks the shell to drop the notice");
+    assert!(view.notice.is_none(), "the notice is gone from this window");
 }
 
 /// The link the shell would report back for a mint.
