@@ -516,3 +516,15 @@ unknown key/id refusal.
     durable room's log and counter stay, and reopening the path restores them. The journal
     threshold, the snapshot/version pairing and the "no payloads or tokens in logs" rule are
     unchanged.
+17. ~~Put TASK §8's workbook through the socket at scale and hand its commit to a third party.~~
+    Done in increment 39: `crates/collab-server/tests/it/big_workbook.rs` (env-gated by
+    `CRAFT_BIG_WORKBOOK=1`; its LibreOffice phase by `CRAFT_XLSX_OPEN=1`) seeds three sheets of ten
+    thousand rows as one 19.4 MB set, joins a peer through the assembled split snapshot, converges
+    two mass pastes and an editor's undo, resumes a dropped session on the retained tail, and
+    compares every cell and formula text of the room's commit with LibreOffice's own reading.
+    Authoring that set exposed `Replica::capture`'s quadratic de-duplication of a set's cells; it
+    now keeps the first-occurrence order through a `BTreeSet` and walks the set once. Two bounds
+    the measurement names: a client that misses more sets than the journal keeps is caught up by a
+    snapshot, and that jump clears its local history — the "reasonable limits" TASK §4 allows; and
+    `History::mark_touched` is quadratic in a set's changed cells against a user's recorded ones,
+    so a peer's hundred-thousand-cell paste is the next cost to watch.

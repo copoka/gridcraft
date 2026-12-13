@@ -1552,3 +1552,33 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 579
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next `TASK.md` acceptance
 gap in the room; (d) `#5216` untouched, sync-PR only.
+
+## 90. TASK §8 through the socket: the ten-thousand-row room and its commit in LibreOffice (2026-12-13)
+
+Drift re-measured: `origin/main` is still `607466fa` (behind 0 / ahead 130), `#8139`/`#8201` are
+open (API), `#5230` and `#5216` are `mergeable=true`, the pin `269f4327` is untouched.
+
+§74 and §75 measured the big workbook on replicas in one process; the slice here is the same
+workbook through the relay and the transport, and its commit read by a third party at that size.
+
+- **The seed was unpayable.** `Replica::capture` de-duplicated a set's cells by scanning the
+  snapshots it had already built, so the one set that seeds §8's room was quadratic. A `BTreeSet`
+  keeps first-occurrence order: 260 015 operations now cross as one 19.4 MB set in five parts,
+  sequenced in 2.7 s (a second set compacts it into the snapshot, 1.8 s).
+- **The room.** `crates/collab-server/tests/it/big_workbook.rs` (`CRAFT_BIG_WORKBOOK=1`): three
+  sheets of 10 000 rows, 260 016 cells, 70 002 formulas, two dynamic arrays. The second editor joins
+  below a journal of one and receives the assembled 19 MB snapshot in the join reply (1.1 s); each
+  editor pastes a block on the other's sheet (2 000 and 1 000 cells, 1.3 / 1.5 s; the peer applies
+  in 0.4 s). Bob publishes his undo as the app's history does — the previous inputs as an ordinary
+  set — and the peer reads the restored amounts with ann's block untouched.
+- **Reconnect.** Bob's link drops, one set lands meanwhile, and the resumed session serves the
+  retained tail (0.37 s) rather than a snapshot, so his own steps stay in his history; two more
+  sets arrive on the subscription (0.31 s each). A late viewer joins the compacted room (0.97 s)
+  and holds the same spills (`SEQUENCE(1000,2)` filling `I1001`, the array read on `J2`).
+- **The commit in a third party.** 2 039 546 bytes in 0.65 s, handed to LibreOffice with
+  `CRAFT_XLSX_OPEN=1`: all 260 016 cells and all 70 002 formula texts compared with the commit read
+  back by GridCraft's own reader (7.1 s). The two array anchors are compared by text only —
+  LibreOffice 24.2 predates `SEQUENCE` and exports it as `{=_xlfn.sequence(…)}`.
+- **Bounds recorded** (`adapters.md` §Next 17): a client that misses more sets than the journal
+  keeps is caught up by a snapshot, and that jump clears its local history — TASK §4's "reasonable
+  limits"; `History::mark_touched` is the next quadratic to watch.
