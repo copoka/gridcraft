@@ -1275,3 +1275,34 @@ the rerun is the green one. Pushed to fork `collab/integration`; `#5230` (`c67cb
 `.github` and the pin untouched; main still `607466fa`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
+
+## 81. TASK §7: an idle room is unloaded, and only an idle room (2026-12-13)
+
+TASK §7's last unwritten line was TTL; the snapshot/journal pair and the compaction threshold were
+already in place and are now pinned by assertions. A room is empty when no socket holds it, not
+when its session map is empty: a session outlives its socket, so a reconnect resumes it.
+
+- **Registry.** `Rooms` keys each room with its socket count and an idle clock
+  (`crates/collab-server/src/rooms.rs`): `attach` when a connection binds (a path at the handshake
+  or the first frame), `detach` when the socket ends, `active` for a probe. `reap(now_ms, ttl_ms)`
+  unloads only rooms with zero connections whose clock has run the TTL; a room seen empty for the
+  first time only starts its clock, and a held room is never touched.
+- **Listener.** `Rooms::with_idle_ttl` turns the sweep on; `Server::serve_rooms` runs it from the
+  accept loop every `ttl/4` (50 ms–5 s) on the host clock, so no extra thread sleeps. The sweep
+  drops the registry handle, not the data: a durable room keeps its log and counter, and opening
+  the path again restores them.
+- **Unchanged, now asserted.** Compaction still starts at the journal threshold and keeps every
+  version: the snapshot record pairs the image with its version and the retained sets keep their
+  own (`base 3 / entries 2 / head 5` before and after a restart). A restart drops ephemeral
+  presence, as the contract requires: a rejoined client republishes and moves no version. The sweep
+  logs nothing; payloads and tokens never reach a log.
+- **Tests.** Server integration 51 (48 at §80): an idle room is unloaded while a held neighbour
+  keeps writing, an idle room's log survives the reap and reopens at its head, and presence is
+  rebuilt after a restart without moving the restored version. Crate unit 26 (23 before): only an
+  empty room ages out, a disconnect starts the clock and a reconnect stops it, zero TTL sweeps.
+
+Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`): 10/10 steps, 5793 tests,
+0 failed, 5 skipped, parity 282/296. Pushed to fork `collab/integration`; `#5230` (`c67cb589`),
+`#5216`, `.github` and the pin `269f4327` untouched; main still `607466fa`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
