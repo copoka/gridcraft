@@ -5,6 +5,7 @@
 //! next call with the stored URL and token, which is what a `Join::Session` resume needs after a
 //! transport failure.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
@@ -171,7 +172,7 @@ impl RemoteSession {
                 let response: Response = serde_json::from_slice(&reply).map_err(|error| ClientError::Protocol(error.to_string()))?;
                 match response {
                     Response::Ok { id: answered, reply } if answered == id => {
-                        if let Reply::SnapshotPart { .. } = &reply {
+                        if let Reply::SnapshotPart { .. } | Reply::EntryPart { .. } = &reply {
                             parts.push(reply);
                             continue;
                         }
@@ -207,9 +208,9 @@ impl Contract for RemoteSession {
         match self.exchange(call).map_err(transport)? {
             (reply @ Reply::Joined { .. }, parts) => {
                 let mut joined = protocol::joined_in(&reply).map_err(SessionError::Invalid)?;
-                if let Some(snapshot) = assemble(parts)? {
-                    joined.tail.insert(0, snapshot);
-                }
+                let mut entries = assemble(parts)?;
+                entries.append(&mut joined.tail);
+                joined.tail = entries;
                 *self.session_slot() = Some(joined.session.clone());
                 Ok(joined)
             }
@@ -237,11 +238,9 @@ impl Contract for RemoteSession {
     }
 
     fn submit(&self, document: &DocumentId, session: &SessionId, body: craft_live::Body) -> Result<Sequence, SessionError> {
-        self.same_document(document)?;
-        let call = Call::Submit { document: document.as_str().to_owned(), session: session.as_str().to_owned(), body: protocol::body_out(&body) };
-        match self.call(call).map_err(transport)? {
-            Reply::Sequence { sequence } => Ok(Sequence(sequence)),
-            _ => Err(SessionError::Invalid("the relay did not answer a sequence".to_owned())),
+        match self.submit_in_parts(document, session, body, crate::changes::MAX_PART_BYTES, None)? {
+            Some(sequence) => Ok(sequence),
+            None => Err(SessionError::Invalid("the change set was not submitted whole".to_owned())),
         }
     }
 
@@ -434,6 +433,78 @@ impl Texts for RemoteSession {
 }
 
 impl RemoteSession {
+    /// Submit one change set. A command body whose payload is above `chunk` bytes is split into
+    /// [`Call::SubmitPart`] messages, so no request frame crosses the transport limit; the relay
+    /// joins the parts and applies the set once, at one version. `upto` stops before the last part
+    /// and answers `None`, and a later call with the same body resumes the same submission: the
+    /// name is derived from the bytes, so a repeated part is a no-op and a lost reply never
+    /// applies the set twice.
+    pub fn submit_in_parts(
+        &self,
+        document: &DocumentId,
+        session: &SessionId,
+        body: Body,
+        chunk: usize,
+        upto: Option<u32>,
+    ) -> Result<Option<Sequence>, SessionError> {
+        self.same_document(document)?;
+        let payload = match &body {
+            Body::Command { payload, .. } => payload.clone(),
+            _ => return self.submit_one(document, session, body).map(Some),
+        };
+        let chunk = chunk.clamp(1, crate::changes::MAX_PART_BYTES);
+        if payload.len() <= chunk {
+            return self.submit_one(document, session, body).map(Some);
+        }
+        if payload.len() > crate::changes::MAX_SUBMISSION_BYTES {
+            return Err(SessionError::Invalid(format!(
+                "the change set is {} bytes, above the {} byte chunked submission budget; it is refused here instead of being sent whole",
+                payload.len(),
+                crate::changes::MAX_SUBMISSION_BYTES
+            )));
+        }
+        let total =
+            u32::try_from(payload.len().div_ceil(chunk)).map_err(|_| SessionError::Invalid("the change set needs too many parts".to_owned()))?;
+        if total > crate::changes::MAX_PARTS {
+            return Err(SessionError::Invalid(format!("the change set needs {total} parts, above the {} part budget", crate::changes::MAX_PARTS)));
+        }
+        let change = submission_id(&payload, total);
+        let last = upto.map_or(total - 1, |bound| bound.min(total - 1));
+        let mut sequence = None;
+        for index in 0..=last {
+            let start = index as usize * chunk;
+            let end = (start + chunk).min(payload.len());
+            let call = Call::SubmitPart {
+                document: document.as_str().to_owned(),
+                session: session.as_str().to_owned(),
+                change: change.clone(),
+                index,
+                total,
+                payload: protocol::encode(&payload[start..end]),
+            };
+            match self.call(call).map_err(transport)? {
+                Reply::Part { change: echoed, index: at, total: seen, sequence: landed } => {
+                    if echoed != change || at != index || seen != total {
+                        return Err(SessionError::Invalid("the relay's part acknowledgement does not match the set".to_owned()));
+                    }
+                    if let Some(value) = landed {
+                        sequence = Some(Sequence(value));
+                    }
+                }
+                _ => return Err(SessionError::Invalid("the relay did not acknowledge the change-set part".to_owned())),
+            }
+        }
+        Ok(sequence)
+    }
+
+    fn submit_one(&self, document: &DocumentId, session: &SessionId, body: Body) -> Result<Sequence, SessionError> {
+        let call = Call::Submit { document: document.as_str().to_owned(), session: session.as_str().to_owned(), body: protocol::body_out(&body) };
+        match self.call(call).map_err(transport)? {
+            Reply::Sequence { sequence } => Ok(Sequence(sequence)),
+            _ => Err(SessionError::Invalid("the relay did not answer a sequence".to_owned())),
+        }
+    }
+
     fn text_document(&self, document: &DocumentId) -> Result<(), TextError> {
         if document == &self.document { Ok(()) } else { Err(TextError::Unknown) }
     }
@@ -455,10 +526,9 @@ impl RemoteSession {
             Reply::Tail { entries, .. } => entries.iter().map(protocol::entry_in).collect::<Result<Vec<_>, _>>().map_err(SessionError::Invalid)?,
             _ => return Err(SessionError::Invalid("the relay did not answer a tail".to_owned())),
         };
-        if let Some(snapshot) = assemble(parts)? {
-            entries.insert(0, snapshot);
-        }
-        Ok(entries)
+        let mut assembled = assemble(parts)?;
+        assembled.append(&mut entries);
+        Ok(assembled)
     }
 
     fn same_document(&self, document: &DocumentId) -> Result<(), SessionError> {
@@ -496,26 +566,49 @@ impl RemoteSession {
     }
 }
 
-/// Assemble the snapshot parts the relay streamed ahead of a join or tail reply into one inline
-/// snapshot entry. `None` means no parts (a snapshot within one frame stays inline); an incomplete
-/// or mismatched run is refused rather than installed truncated.
-fn assemble(parts: Vec<Reply>) -> Result<Option<Entry>, SessionError> {
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    let mut sequence = None;
-    let mut parsed = Vec::new();
+/// Assemble the framed parts the relay streamed ahead of a join or tail reply into the entries
+/// they name: a snapshot run becomes one inline snapshot at its compaction version, and each
+/// change-set run becomes one entry at the set's own version. An empty run means the frame was
+/// inline; an incomplete, repeated or mixed run is refused rather than applied truncated, so a
+/// lost part never installs half an image and never moves a version on its own.
+fn assemble(parts: Vec<Reply>) -> Result<Vec<Entry>, SessionError> {
+    let mut snapshot = Vec::new();
+    let mut snapshot_sequence = None;
+    let mut changes: BTreeMap<u64, Vec<crate::changes::Part>> = BTreeMap::new();
+    let mut order: Vec<u64> = Vec::new();
     for reply in parts {
-        let Reply::SnapshotPart { sequence: at, version, index, total, payload } = reply else {
-            continue;
-        };
-        let slice = protocol::decode(&payload).map_err(SessionError::Invalid)?;
-        sequence.get_or_insert(at);
-        parsed.push(crate::snapshot::Part { version, index, total, slice });
+        match reply {
+            Reply::SnapshotPart { sequence, version, index, total, payload } => {
+                let slice = protocol::decode(&payload).map_err(SessionError::Invalid)?;
+                snapshot_sequence.get_or_insert(sequence);
+                snapshot.push(crate::snapshot::Part { version, index, total, slice });
+            }
+            Reply::EntryPart { sequence, version, index, total, payload } => {
+                if sequence != version {
+                    return Err(SessionError::Invalid("a change-set part names another version".to_owned()));
+                }
+                let slice = protocol::decode(&payload).map_err(SessionError::Invalid)?;
+                if !changes.contains_key(&version) {
+                    order.push(version);
+                }
+                changes.entry(version).or_default().push(crate::changes::Part { version, index, total, slice });
+            }
+            _ => {}
+        }
     }
-    let at = sequence.ok_or_else(|| SessionError::Invalid("the snapshot parts carry no sequence".to_owned()))?;
-    let bytes = crate::snapshot::assemble(&parsed).ok_or_else(|| SessionError::Invalid("the snapshot parts are incomplete".to_owned()))?;
-    Ok(Some(Entry { sequence: Sequence(at), body: Body::Frame(Frame::new(bytes)) }))
+    let mut out = Vec::new();
+    if !snapshot.is_empty() {
+        let at = snapshot_sequence.ok_or_else(|| SessionError::Invalid("the snapshot parts carry no sequence".to_owned()))?;
+        let bytes = crate::snapshot::assemble(&snapshot).ok_or_else(|| SessionError::Invalid("the snapshot parts are incomplete".to_owned()))?;
+        out.push(Entry { sequence: Sequence(at), body: Body::Frame(Frame::new(bytes)) });
+    }
+    for version in order {
+        let group = changes.remove(&version).unwrap_or_default();
+        let bytes = crate::changes::assemble(&group)
+            .ok_or_else(|| SessionError::Invalid(format!("the change-set parts of version {version} are incomplete")))?;
+        out.push(Entry { sequence: Sequence(version), body: Body::Frame(Frame::new(bytes)) });
+    }
+    Ok(out)
 }
 
 fn transport(error: ClientError) -> SessionError {
@@ -562,6 +655,17 @@ fn invite_transport(error: ClientError) -> InviteError {
         ClientError::Protocol(message) if message.starts_with("unknown") => InviteError::Unknown,
         _ => InviteError::Absent,
     }
+}
+
+/// The name a chunked submission travels under. It is derived from the bytes and the part count,
+/// so a retry after a lost reply resumes the same set instead of authoring a second one.
+fn submission_id(payload: &[u8], total: u32) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in payload {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    format!("{total}-{hash:016x}")
 }
 
 fn read_message(stream: &mut TcpStream) -> Result<Vec<u8>, ClientError> {

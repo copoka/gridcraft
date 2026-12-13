@@ -8,7 +8,7 @@ use craft_live::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PROTOCOL: &str = "gridcraft-live/1";
+pub(crate) const PROTOCOL: &str = "gridcraft-live/2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -46,6 +46,17 @@ pub(crate) enum Call {
         document: String,
         session: String,
         body: BodyDto,
+    },
+    /// One part of a change set above one transport message. `change` names the submission, so
+    /// parts may arrive in any order and repeat; `total` is fixed by the first part. The reply
+    /// names the ordered version once the last part lands and the relay applies the whole set.
+    SubmitPart {
+        document: String,
+        session: String,
+        change: String,
+        index: u32,
+        total: u32,
+        payload: String,
     },
     Leave {
         document: String,
@@ -149,6 +160,7 @@ impl Call {
             | Call::Refresh { document, .. }
             | Call::Release { document, .. }
             | Call::Submit { document, .. }
+            | Call::SubmitPart { document, .. }
             | Call::Leave { document, .. }
             | Call::Publish { document, .. }
             | Call::Snapshot { document }
@@ -173,6 +185,7 @@ impl Call {
             | Call::Refresh { session, .. }
             | Call::Release { session, .. }
             | Call::Submit { session, .. }
+            | Call::SubmitPart { session, .. }
             | Call::Leave { session, .. }
             | Call::Publish { session, .. }
             | Call::PresenceLeave { session, .. }
@@ -363,6 +376,24 @@ pub(crate) enum Reply {
         index: u32,
         total: u32,
         payload: String,
+    },
+    /// One part of a change set above one message. The peer joins the slices by `sequence` and
+    /// index and refuses an incomplete run instead of applying a truncated image; every part of
+    /// one set keeps the set's own `version`, so joining them never moves a version.
+    EntryPart {
+        sequence: u64,
+        version: u64,
+        index: u32,
+        total: u32,
+        payload: String,
+    },
+    /// A change-set part the relay holds. `sequence` is filled on the part that completed the set
+    /// and carried it to the journal; every earlier part answers `None` and moves no version.
+    Part {
+        change: String,
+        index: u32,
+        total: u32,
+        sequence: Option<u64>,
     },
     /// A minted invite and its one-time key. The key is the only secret and it never appears in
     /// an error or a log.

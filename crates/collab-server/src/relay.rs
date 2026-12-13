@@ -71,6 +71,7 @@ struct State {
     /// The most snapshot bytes one part carries. A snapshot of more than this is handed out as
     /// several parts, each small enough for a single transport frame.
     max_snapshot_part: usize,
+    max_change_part: usize,
     now_ms: u64,
     next_session: u64,
     next_replica: u64,
@@ -143,7 +144,18 @@ impl State {
         for entry in self.journal.iter().filter(|entry| entry.version > from) {
             let frame = frame_of(&entry.change)
                 .ok_or_else(|| SessionError::Invalid(format!("the change set of version {} does not encode", entry.version)))?;
-            out.push(Entry { sequence: Sequence(entry.version), body: Body::Frame(frame) });
+            let bytes = frame.bytes();
+            if bytes.len() <= self.max_change_part {
+                out.push(Entry { sequence: Sequence(entry.version), body: Body::Frame(frame) });
+            } else {
+                // A set that carries a whole document image is larger than one message: it
+                // travels as parts that all keep its own version, so the peer assembles the same
+                // bytes at the same position and the journal is untouched. A structural undo of
+                // the ten-thousand-row workbook is 19 863 419 bytes against a 16 MiB frame.
+                for part in crate::changes::split(bytes, entry.version, self.max_change_part) {
+                    out.push(Entry { sequence: Sequence(entry.version), body: Body::Frame(Frame::new(part)) });
+                }
+            }
         }
         Ok(out)
     }
@@ -174,6 +186,12 @@ impl LiveRelay {
     /// [`MAX_PART_BYTES`](crate::snapshot::MAX_PART_BYTES); a small part in a test exercises the
     /// split-and-assemble path without a multi-megabyte workbook.
     pub fn with_snapshot_part(document: DocumentId, max_journal: usize, max_snapshot_part: usize) -> Self {
+        LiveRelay::with_part_sizes(document, max_journal, max_snapshot_part, crate::changes::MAX_PART_BYTES)
+    }
+
+    /// A relay whose snapshots and change sets split at their own part sizes. A small part in a
+    /// test exercises the split-and-assemble paths without a multi-megabyte workbook.
+    pub fn with_part_sizes(document: DocumentId, max_journal: usize, max_snapshot_part: usize, max_change_part: usize) -> Self {
         let relay = RelayId::new(format!("relay:{document}"));
         LiveRelay {
             state: Mutex::new(State {
@@ -185,6 +203,7 @@ impl LiveRelay {
                 base: 0,
                 max_journal: max_journal.max(1),
                 max_snapshot_part: max_snapshot_part.max(1),
+                max_change_part: max_change_part.max(1),
                 now_ms: 0,
                 next_session: 0,
                 next_replica: 0,

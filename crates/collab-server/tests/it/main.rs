@@ -1,8 +1,10 @@
 use craft_live::{
     Access, Body, ConversationError, Conversations, DocumentId, GrantId, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, OpenOutcome,
-    ReplicaId, Role, Sequence, Session, TextError, Texts,
+    ReplicaId, Role, Scope, Sequence, Session, SessionError, TextError, Texts,
 };
-use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, Snapshot, SubmitError, TextDraft, cell_text_id};
+use gridcraft_collab_adapter::{
+    Axis, CHANGE_SCOPE, CellInput, ChangeSet, Op, Origin, Proposal, Replica, SheetKey, Snapshot, SubmitError, TextDraft, cell_text_id,
+};
 use gridcraft_collab_server::{Claims, LiveRelay, RemoteSession, Server, auth, command_tail};
 use gridcraft_core::{CellRef, Value};
 
@@ -29,6 +31,15 @@ fn start_with_journal(document: &str, max_journal: usize) -> (Server, DocumentId
 fn start_with_part(document: &str, max_journal: usize, part: usize) -> (Server, DocumentId) {
     let document = DocumentId::new(document);
     let relay = LiveRelay::with_snapshot_part(document.clone(), max_journal, part);
+    let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+    (server, document)
+}
+
+/// A relay whose snapshots and change sets split at their own sizes: a small workbook then walks
+/// the same split-and-assemble paths a set carrying a whole document image takes.
+fn start_with_sizes(document: &str, max_journal: usize, snapshot_part: usize, change_part: usize) -> (Server, DocumentId) {
+    let document = DocumentId::new(document);
+    let relay = LiveRelay::with_part_sizes(document.clone(), max_journal, snapshot_part, change_part);
     let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
     (server, document)
 }
@@ -653,6 +664,105 @@ fn a_per_user_undo_after_a_chunked_snapshot_lands_on_the_next_version() {
     }
 }
 
+#[test]
+fn a_change_set_above_one_part_is_split_at_its_own_version() {
+    let document = DocumentId::new("book");
+    // A 24-byte part and a set of about two hundred bytes: several parts, one version.
+    let relay = LiveRelay::with_part_sizes(document.clone(), 100, 4 * 1024 * 1024, 24);
+    let joined = Session::join(&relay, &document, &JoinRequest { display: "ann".into(), role: Role::Edit, resume: Join::New })
+        .expect("the relay admits the session");
+    let mut replica = Replica::blank("ann", Role::Edit);
+    let at = CellRef::parse("A1").expect("a cell address");
+    let change = replica
+        .submit(&relay, &document, &joined.session, "ann", vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("x".repeat(80)) }])
+        .expect("the relay sequences the set");
+    let encoded = serde_json::to_vec(&change).expect("the set encodes");
+    assert!(encoded.len() > 24, "the set is above one part");
+
+    let (head, tail) = relay.subscribe(&document, &joined.session, 0).expect("the session subscribes");
+    assert_eq!(head, Sequence(1));
+    let mut slices = Vec::new();
+    let mut total = 0u32;
+    for entry in &tail {
+        let Body::Frame(frame) = &entry.body else { continue };
+        let bytes = frame.bytes();
+        if !bytes.starts_with(b"GCCS") {
+            continue;
+        }
+        assert!(bytes.len() <= 24 + 20, "a part stays within its payload plus the header");
+        assert_eq!(entry.sequence, Sequence(1), "every part keeps the set's own version");
+        let version = u64::from_be_bytes(bytes[4..12].try_into().expect("a version"));
+        let index = u32::from_be_bytes(bytes[12..16].try_into().expect("an index"));
+        total = u32::from_be_bytes(bytes[16..20].try_into().expect("a total"));
+        assert_eq!(version, 1, "the header names the set");
+        assert_eq!(index as usize, slices.len(), "the parts arrive in order");
+        slices.push(bytes[20..].to_vec());
+    }
+    assert!(total >= 2, "the set does not fit one part");
+    assert_eq!(slices.len(), total as usize, "every part arrived once");
+    // The relay authors the set, so its actor is the session, not the local argument; the ops
+    // and the version are what the parts must reproduce.
+    let assembled: ChangeSet = serde_json::from_slice(&slices.concat()).expect("the assembled parts are the set");
+    assert_eq!(assembled.version, 1, "the assembled set keeps its version");
+    assert_eq!(assembled.ops, change.ops, "the assembled parts are the set's operations");
+    assert_eq!(tail.len(), total as usize, "the set is split whole: the tail is the part run and nothing else");
+}
+
+#[test]
+fn a_change_set_submitted_in_parts_takes_one_version_and_a_lost_part_holds_it_back() {
+    let (server, document) = start_with_sizes("book", 100, 4 * 1024 * 1024, 12);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::New);
+    let at = CellRef::parse("A1").expect("a cell address");
+    let ops = vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("hello chunk".into()) }];
+    let proposal = Proposal { actor: "ann".into(), origin: Origin::Edit, ops };
+    let body = proposal.to_body().expect("the proposal encodes");
+    Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("the change scope is locked");
+    let payload = match &body {
+        Body::Command { payload, .. } => payload.len(),
+        _ => 0,
+    };
+    assert!(payload > 12, "the set needs more than one part");
+
+    // Only the first slice reaches the relay: the set stays incomplete, so no version moves and
+    // the peer is handed nothing.
+    let stopped = ann.submit_in_parts(&document, &ann_session, body.clone(), 12, Some(0)).expect("the first part is taken");
+    assert_eq!(stopped, None, "an unfinished set answers no version");
+    let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("bob subscribes");
+    assert!(tail.is_empty(), "a lost part moves no version and hands nothing out");
+
+    // The whole set: part 0 is sent again, so a repeated slice is ignored, and part 1 refuses a
+    // second set of bytes under the same name instead of applying it twice.
+    let sequence = ann.submit_in_parts(&document, &ann_session, body.clone(), 12, None).expect("the set completes");
+    assert_eq!(sequence, Some(Sequence(1)), "one set, one version");
+    let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("bob reads the tail");
+    assert_eq!(tail.len(), 1, "the parts assemble into one entry, not a part run");
+    assert_eq!(tail[0].sequence, Sequence(1));
+    assert!(matches!(tail[0].body, Body::Frame(_)), "the assembled entry is a change-set frame");
+    if let Body::Frame(frame) = &tail[0].body {
+        assert_ne!(&frame.bytes()[..4], b"GCCS", "the peer sees the set, not its frames");
+        let assembled: ChangeSet = serde_json::from_slice(frame.bytes()).expect("the assembled frame is the set");
+        assert_eq!(assembled.version, 1, "the assembled bytes are the set the relay applied");
+        assert_eq!(assembled.ops.len(), 1, "the set's one operation survived the parts");
+    }
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the assembled set applies");
+    assert_eq!(bob_replica.version(), 1, "the peer lands on the relay's version");
+    assert_eq!(bob_replica.value(SheetKey(0), "A1"), Some(Value::text("hello chunk")));
+
+    // A set above the part budget is refused by name and leaves the connection and the journal
+    // alone: the caller reads why instead of losing the socket.
+    let refused = ann.submit_in_parts(&document, &ann_session, body, 1, None);
+    assert!(refused.is_err(), "a set above the part budget is refused");
+    if let Err(SessionError::Invalid(message)) = refused {
+        assert!(message.contains("part budget"), "the refusal names the budget: {message}");
+    }
+    let tail = bob.subscribe(&document, &bob_session, Sequence(1)).expect("bob subscribes");
+    assert!(tail.is_empty(), "the refusal moved no version");
+}
+
 /// A workbook big enough that its snapshot does not fit one transport frame: the relay's own
 /// split and the assembler's inverse, measured instead of the 16-byte parts the other cases use.
 ///
@@ -741,5 +851,126 @@ fn the_relay_splits_a_real_oversized_workbook_snapshot_into_frames() {
         ROWS * COLS,
         assembled.len(),
         seed.as_secs_f64() * 1000.0,
+    );
+}
+
+/// A structural undo carries the whole document image, and the contract keeps that operation
+/// local: only the replica authors it, so a caller's set is refused by name. The refusal must come
+/// back as an error on a live link — after the set has crossed in parts — not as a dropped socket.
+#[test]
+fn an_image_set_the_contract_keeps_local_is_refused_in_parts_not_by_dropping_the_link() {
+    let (server, document) = start_with_sizes("book", 100, 4 * 1024 * 1024, 128);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "1");
+    ann_replica
+        .author(vec![Op::Cell { sheet: SheetKey(0), at: CellRef::new(0, 1), input: CellInput::Auto("2".into()) }])
+        .expect("the local set authors");
+    ann_replica.author(vec![Op::InsertLines { sheet: SheetKey(0), axis: Axis::Rows, at: 1, count: 1 }]).expect("the structural step authors");
+    let undo = ann_replica.undo().expect("the structural step reverts");
+    let body = undo.to_body().expect("the image set encodes");
+    let payload = serde_json::to_vec(&undo).expect("the image set encodes");
+    assert!(payload.len() > 128, "the image set needs more than one part");
+
+    Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 60_000).expect("the change scope is locked");
+    let refused = ann.submit_in_parts(&document, &ann_session, body, 128, None);
+    assert!(refused.is_err(), "a caller's image set is refused");
+    if let Err(SessionError::Invalid(message)) = &refused {
+        assert!(message.contains("undo and redo operations are built by the replica"), "the refusal names the rule: {message}");
+    }
+
+    // Nothing moved and the link is alive: the next ordered set lands exactly where the journal
+    // stood, and the peer reads the first set and that one, with no image between them.
+    let at = CellRef::parse("C1").expect("a cell address");
+    let next =
+        Proposal { actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("3".into()) }] };
+    let sequenced = Session::submit(&ann, &document, &ann_session, next.to_body().expect("the next set encodes")).expect("the next set is sequenced");
+    assert_eq!(sequenced, Sequence(2), "the refusal took no version");
+    let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("bob subscribes");
+    assert_eq!(tail.len(), 2, "the first set and the one after the refusal, no image");
+    assert_eq!(tail.last().map(|entry| entry.sequence), Some(Sequence(2)), "the journal keeps its order");
+}
+
+/// A bulk paste is the real set that reaches twenty megabytes: thirty-three thousand padded cells
+/// are about the same bytes as the structural image, and a client submits them and a peer
+/// assembles them in both directions. The structural image itself is submitted in parts and
+/// refused by the contract, as the case above proves; here the same volume travels and applies.
+///
+/// Env-gated like the adapter's big-workbook case: without `CRAFT_BIG_WORKBOOK=1` it returns at
+/// once and says it skipped.
+#[test]
+#[allow(clippy::disallowed_methods)] // a native-only measurement: the clock is read off wasm
+fn a_real_oversized_change_set_travels_both_ways_in_parts() {
+    if std::env::var("CRAFT_BIG_WORKBOOK").as_deref() != Ok("1") {
+        eprintln!("skipped the oversized change set; set CRAFT_BIG_WORKBOOK=1 to measure it");
+        return;
+    }
+    const ROWS: u32 = 11_000;
+    const COLS: u32 = 3;
+    const PAD: usize = 600;
+    const PART: usize = 4 * 1024 * 1024;
+    const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+
+    let (server, document) = start_with_journal("bigimage", 100);
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "bigimage", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    let text = |row: u32, col: u32| format!("r{row}c{col}-{}", "x".repeat(PAD));
+    let seed: Vec<Op> = (0..ROWS)
+        .flat_map(|row| (0..COLS).map(move |col| Op::Cell { sheet: SheetKey(0), at: CellRef::new(row, col), input: CellInput::Auto(text(row, col)) }))
+        .collect();
+    let started = std::time::Instant::now();
+    let set = ann_replica.author(seed).expect("the seed set authors locally");
+    let set_bytes = serde_json::to_vec(&set).expect("the set encodes").len();
+    assert!(set_bytes > FRAME_LIMIT, "the set is above one frame: {set_bytes}");
+    Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 60_000).expect("the change scope is locked");
+    let sequenced =
+        Session::submit(&ann, &document, &ann_session, set.to_body().expect("the set encodes")).expect("the oversized set travels in parts");
+    assert_eq!(sequenced, Sequence(1), "one set, one version");
+    let authored = started.elapsed();
+
+    // A peer below the set receives it in parts that keep version 1 and assembles the same bytes
+    // before the adapter sees one entry.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "bigimage", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (_bob_session, tail) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+    assert_eq!(tail.len(), 1, "one assembled set, not a part run");
+    assert_eq!(tail[0].sequence, Sequence(1), "the set keeps its version");
+    assert!(matches!(tail[0].body, Body::Frame(_)), "the assembled set is one frame");
+    if let Body::Frame(frame) = &tail[0].body {
+        // The relay authors the set, so its actor is the session and its bytes differ from the
+        // proposer's by that name; the version and every operation must come back whole.
+        let assembled: ChangeSet = serde_json::from_slice(frame.bytes()).expect("the assembled frame is the set");
+        assert_eq!(assembled.version, 1, "the assembled set keeps its version");
+        assert_eq!(assembled.ops.len(), (ROWS * COLS) as usize, "every operation survived the parts");
+    }
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("the assembled set applies");
+    assert_eq!(bob_replica.version(), 1, "versions never moved");
+    assert_eq!(bob_replica.value(SheetKey(0), "C11000"), Some(Value::text(text(ROWS - 1, COLS - 1))), "the last seeded cell arrived");
+
+    // The structural image is the same volume, submitted in parts and refused by the contract on
+    // the live link; a small set after it lands on version 2, so the refusal moved nothing.
+    ann_replica.author(vec![Op::InsertLines { sheet: SheetKey(0), axis: Axis::Rows, at: 5, count: 2 }]).expect("the structural step authors");
+    let undo = ann_replica.undo().expect("the structural step reverts");
+    let undo_bytes = serde_json::to_vec(&undo).expect("the undo encodes").len();
+    assert!(undo_bytes > FRAME_LIMIT, "the image is above one frame: {undo_bytes}");
+    let refused = ann.submit_in_parts(&document, &ann_session, undo.to_body().expect("the undo encodes"), PART, None);
+    assert!(refused.is_err(), "a caller's image set is refused after crossing the link in parts");
+    let at = CellRef::parse("A11001").expect("a cell address");
+    let next = Proposal {
+        actor: "ann".into(),
+        origin: Origin::Edit,
+        ops: vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("after".into()) }],
+    };
+    let sequenced = Session::submit(&ann, &document, &ann_session, next.to_body().expect("the next set encodes")).expect("the next set is sequenced");
+    assert_eq!(sequenced, Sequence(2), "the refusal took no version");
+
+    eprintln!(
+        "BIG_CHANGES set_bytes={set_bytes} image_bytes={undo_bytes} frame_limit={FRAME_LIMIT} parts={} per_part={PART} authored_ms={:.1}",
+        set_bytes.div_ceil(PART),
+        authored.as_secs_f64() * 1000.0,
     );
 }

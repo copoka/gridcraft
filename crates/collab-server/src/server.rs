@@ -2,7 +2,7 @@
 //! keeps the session so a reconnect under the same cabinet `sid` resumes from its acknowledged
 //! version.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +14,13 @@ use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use craft_live::{
-    ConversationId, Conversations, DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Session, SessionId, TextId, Texts,
+    Body, ConversationId, Conversations, DocumentId, GrantId, InviteId, InviteKey, Invites, OpenOutcome, Presence, Role, Scope, Session, SessionId,
+    TextId, Texts,
 };
 use sha1::{Digest, Sha1};
 
 use crate::auth::{self, Claims};
+use crate::changes;
 use crate::protocol::{self, Call, Reply, Request, Response, Resume};
 use crate::relay::LiveRelay;
 use crate::wire::{read_frame, read_head, write_frame};
@@ -43,17 +45,21 @@ impl Server {
         // Guest sids that have redeemed an invite. Keyed by the stable sid derived from the key,
         // so a reconnect under the same link keeps its admission and an unopened key cannot join.
         let opened: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        // Change-set parts held between messages. A set large enough to need them is applied
+        // once, when its last part lands, so it takes one version like any other set.
+        let pending: Arc<Mutex<Submissions>> = Arc::new(Mutex::new(Submissions::default()));
         let flag = shutdown.clone();
         thread::Builder::new().name("gridcraft-collab-server".into()).spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (relay, secret, document, opened) = (relay.clone(), secret.clone(), document.clone(), opened.clone());
+                        let pending = pending.clone();
                         let _ = thread::Builder::new().name("gridcraft-collab-link".into()).spawn(move || {
                             if let Ok(probe) = stream.try_clone()
                                 && let Ok(claims) = handshake(probe, &relay, &secret, &document)
                             {
-                                links(stream, &relay, &claims, &opened);
+                                links(stream, &relay, &claims, &opened, &pending);
                             }
                         });
                     }
@@ -156,14 +162,14 @@ fn now_seconds() -> u64 {
     0
 }
 
-fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mutex<BTreeSet<String>>) {
+fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mutex<BTreeSet<String>>, pending: &Mutex<Submissions>) {
     loop {
         match read_frame(&mut stream, true) {
             Ok(Some((0x1 | 0x2, payload))) => {
                 let Ok(text) = std::str::from_utf8(&payload) else { break };
                 let Ok(request) = serde_json::from_str::<Request>(text) else { break };
                 let mut broken = false;
-                for response in expand(dispatch(relay, claims, request, opened)) {
+                for response in expand(dispatch(relay, claims, request, opened, pending)) {
                     let Ok(bytes) = serde_json::to_vec(&response) else {
                         broken = true;
                         break;
@@ -192,10 +198,10 @@ fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mut
     }
 }
 
-/// One reply, or a run of snapshot parts followed by the reply that names the tail. A snapshot
-/// above one frame travels as [`Reply::SnapshotPart`] messages so no single message can exceed the
-/// transport's frame limit; a client reads them, assembles the snapshot and then reads the final
-/// reply. Every other call is one message.
+/// One reply, or a run of parts followed by the reply that names the tail. A snapshot or a
+/// change set above one frame travels as [`Reply::SnapshotPart`] or [`Reply::EntryPart`] messages
+/// so no single message can exceed the transport's frame limit; a client reads them, assembles the
+/// bytes at their own version and then reads the final reply. Every other call is one message.
 fn expand(response: Response) -> Vec<Response> {
     let Response::Ok { id, reply } = response else {
         return vec![response];
@@ -220,32 +226,131 @@ fn expand(response: Response) -> Vec<Response> {
     }
 }
 
-/// Separate snapshot parts from the ordinary tail entries. A part is recognised by the relay's
-/// binary header inside its frame; everything else (a change set, an inline small snapshot) stays
-/// in the tail and is read by the adapter as before.
+/// Separate framed parts from the ordinary tail entries. A part is recognised by the relay's
+/// binary header inside its frame, under the snapshot's magic or the change set's; everything else
+/// (an inline small set or snapshot) stays in the tail and is read by the adapter as before.
 fn split_parts(entries: Vec<protocol::EntryDto>) -> (Vec<Reply>, Vec<protocol::EntryDto>) {
     let mut parts = Vec::new();
     let mut rest = Vec::new();
     for entry in entries {
+        let mut split = false;
         if let protocol::BodyDto::Frame { payload } = &entry.body
             && let Ok(bytes) = protocol::decode(payload)
-            && let Some(part) = crate::snapshot::parse(&bytes)
         {
-            parts.push(Reply::SnapshotPart {
-                sequence: entry.sequence,
-                version: part.version,
-                index: part.index,
-                total: part.total,
-                payload: protocol::encode(&part.slice),
-            });
-        } else {
+            if let Some(part) = crate::snapshot::parse(&bytes) {
+                parts.push(Reply::SnapshotPart {
+                    sequence: entry.sequence,
+                    version: part.version,
+                    index: part.index,
+                    total: part.total,
+                    payload: protocol::encode(&part.slice),
+                });
+                split = true;
+            } else if let Some(part) = crate::changes::parse(&bytes) {
+                parts.push(Reply::EntryPart {
+                    sequence: entry.sequence,
+                    version: part.version,
+                    index: part.index,
+                    total: part.total,
+                    payload: protocol::encode(&part.slice),
+                });
+                split = true;
+            }
+        }
+        if !split {
             rest.push(entry);
         }
     }
     (parts, rest)
 }
 
-fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex<BTreeSet<String>>) -> Response {
+/// Change-set parts held between messages. Keyed by the admitted session and the client's
+/// submission name; a finished set remembers the version it landed on, so a retry of a part after
+/// a lost reply answers the same version instead of applying the set a second time.
+#[derive(Default)]
+struct Submissions {
+    open: BTreeMap<(String, String), changes::Assembler>,
+    done: BTreeMap<(String, String), u64>,
+}
+
+impl Submissions {
+    /// Bound the finished sets a room remembers; a retry older than this many completed sets is
+    /// beyond the transport's retry window and is refused as a fresh set.
+    fn remember(&mut self, key: (String, String), sequence: u64) {
+        const KEPT: usize = 64;
+        if self.done.len() >= KEPT {
+            self.done.pop_first();
+        }
+        self.done.insert(key, sequence);
+    }
+}
+
+/// One part as a client names it, gathered from the call so the collector keeps a short signature.
+struct PartSubmission {
+    session: SessionId,
+    change: String,
+    index: u32,
+    total: u32,
+    payload: String,
+}
+
+/// Collect one part of a change set and apply the whole set once the last part lands. The replica
+/// sees one command, so an oversized set takes one version whether it travelled in one message or
+/// in five, and a lost part only leaves the set incomplete: no version moves until it is whole.
+fn submit_part(
+    relay: &LiveRelay,
+    document: &DocumentId,
+    pending: &Mutex<Submissions>,
+    part: PartSubmission,
+) -> Result<Reply, (&'static str, String)> {
+    let PartSubmission { session, change, index, total, payload } = part;
+    let session = &session;
+    // A part above the part limit, or a set above the submission budget, is refused by name: the
+    // sender keeps its connection and reads why, instead of the socket dying mid-frame.
+    let slice = protocol::decode(&payload).map_err(|message| ("invalid", message))?;
+    if slice.len() > changes::MAX_PART_BYTES {
+        return Err(("too_large", format!("a change-set part is {} bytes, above the {} byte part limit", slice.len(), changes::MAX_PART_BYTES)));
+    }
+    let key = (session.as_str().to_owned(), change.clone());
+    let step = {
+        let mut held = pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sequence) = held.done.get(&key) {
+            return Ok(Reply::Part { change, index, total, sequence: Some(*sequence) });
+        }
+        if !held.open.contains_key(&key) {
+            const OPEN: usize = 8;
+            if held.open.len() >= OPEN {
+                return Err(("too_many", "too many unfinished change sets on this room".to_owned()));
+            }
+            let fresh = changes::Assembler::new(total).map_err(|message| ("invalid", message))?;
+            held.open.insert(key.clone(), fresh);
+        }
+        let assembler = held.open.get_mut(&key).ok_or(("invalid", "the change-set buffer is absent".to_owned()))?;
+        if assembler.total() != total {
+            return Err(("invalid", format!("the change set is {} parts, not {total}", assembler.total())));
+        }
+        assembler.accept(index, slice).map_err(|message| ("invalid", message))?
+    };
+    match step {
+        changes::Step::Pending => Ok(Reply::Part { change, index, total, sequence: None }),
+        changes::Step::Done(bytes) => {
+            let body = Body::Command { scope: Scope::new(gridcraft_collab_adapter::CHANGE_SCOPE), payload: bytes };
+            match relay.submit(document, session, body) {
+                Ok(sequence) => {
+                    let mut held = pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    held.open.remove(&key);
+                    held.remember(key, sequence.0);
+                    Ok(Reply::Part { change, index, total, sequence: Some(sequence.0) })
+                }
+                // The buffer stays whole, so a repeat of the last part retries the apply. The
+                // usual refusal is a lock the caller has not taken yet, and it moved no version.
+                Err(error) => Err((protocol::error_kind(&error), error.to_string())),
+            }
+        }
+    }
+}
+
+fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex<BTreeSet<String>>, pending: &Mutex<Submissions>) -> Response {
     let id = request.id;
     if let Some(document) = request.call.document()
         && document != claims.doc.as_str()
@@ -301,9 +406,20 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
                 .map(|sequence| Reply::Sequence { sequence: sequence.0 })
                 .map_err(|error| (protocol::error_kind(&error), error.to_string()))
         }),
-        Call::Leave { session, .. } => Session::leave(relay, &document, &SessionId::new(session))
-            .map(|()| Reply::Done)
-            .map_err(|error| (protocol::error_kind(&error), error.to_string())),
+        Call::SubmitPart { session, change, index, total, payload, .. } => {
+            let session = SessionId::new(session);
+            editor(relay, &session, "send a change set")
+                .and_then(|()| submit_part(relay, &document, pending, PartSubmission { session, change, index, total, payload }))
+        }
+        Call::Leave { session, .. } => {
+            // A session that leaves drops the parts it had not finished: they were never
+            // applied, so nothing is lost and the memory goes back.
+            let done = Session::leave(relay, &document, &SessionId::new(session.clone()));
+            if done.is_ok() {
+                pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).open.retain(|(owner, _), _| owner != &session);
+            }
+            done.map(|()| Reply::Done).map_err(|error| (protocol::error_kind(&error), error.to_string()))
+        }
         Call::Publish { session, kind, payload, .. } => protocol::decode(&payload).map_err(|message| ("invalid", message)).and_then(|payload| {
             relay
                 .publish(&document, &SessionId::new(session), &kind, payload)
