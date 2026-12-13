@@ -119,6 +119,17 @@ pub struct Share {
     pub error: Option<String>,
 }
 
+/// The guest entry surface: a share link this window was opened with, or one the user pasted, and
+/// what the shell reported back. `pending` asks the shell to dial, redeem and join on its next
+/// tick; `error` is the parser's refusal or the relay's own reason (expired, revoked, spent,
+/// unknown key), so a dead link is never shown as a live room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Join {
+    pub link: String,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
 /// A formula-bar commit the shell should carry on the room's lock-free text surface instead of
 /// the ordered journal. The commit itself still runs its engine command locally; the shell drains
 /// this queue on its own tick and enters the same string through `Texts`, then skips the ordered
@@ -169,12 +180,22 @@ pub struct View {
     pub share: Share,
     /// The room's conversation when the backend has one; `None` draws no conversation surface.
     pub conversation: Option<Conversation>,
+    /// The guest entry surface, when this window was opened with a share link or the user is
+    /// joining one. `None` in a window that is not joining, so the sheet stays editable.
+    pub join: Option<Join>,
 }
 
 impl View {
     /// Whether this client may change the document.
     pub fn can_edit(&self) -> bool {
         self.access == Access::Edit
+    }
+
+    /// Whether the shell has a room behind this view. A view carrying only a link has none yet, so
+    /// nothing about it may gate the document or claim a link state. A link surface the user closed
+    /// keeps no document either, so it stops being a room without the shell's help.
+    pub fn in_room(&self) -> bool {
+        self.join.is_none() && !self.document.is_empty()
     }
 }
 
@@ -274,6 +295,42 @@ pub fn panel(view: &mut View, ctx: &egui::Context) {
     view.open = open;
 }
 
+/// Draw the guest entry for a shared link. A button only asks: the shell dials the relay, redeems
+/// the key and joins on its own tick, then reports the room (which clears `join`) or the relay's
+/// reason. A link that is expired, revoked or spent therefore looks like a dead link, never like
+/// a live room somebody else is typing in.
+pub fn join_panel(view: &mut View, ctx: &egui::Context) {
+    let Some(join) = view.join.as_mut() else { return };
+    let language = i18n::current(ctx);
+    let mut open = true;
+    egui::Window::new(language.tr("Open a shared link"))
+        .id(egui::Id::unique("gridcraft-collab-join"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .resizable(false)
+        .collapsible(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(language.tr("Paste a link to join a live document."));
+            ui.add(egui::TextEdit::singleline(&mut join.link).desired_width(360.0).hint_text("gridcraft://live/…"));
+            ui.horizontal(|ui| {
+                let ready = !join.link.trim().is_empty();
+                if ui.add_enabled(ready, egui::Button::new(language.tr("Join the room"))).clicked() {
+                    join.pending = true;
+                    join.error = None;
+                }
+                if join.pending {
+                    ui.weak(language.tr("Joining…"));
+                }
+            });
+            if let Some(error) = &join.error {
+                ui.label(error);
+            }
+        });
+    if !open {
+        view.join = None;
+    }
+}
+
 /// Draw the conversation panel for this window's viewport. The panel only reports; the shell
 /// performs the read and the post on its own tick, so a slow relay never blocks a frame.
 pub fn conversation_panel(view: &mut View, ctx: &egui::Context) {
@@ -333,7 +390,7 @@ pub fn conversation_panel(view: &mut View, ctx: &egui::Context) {
 /// live, and a warning in the danger colour while the link is down and the shell is reconnecting.
 /// A single-user app has no room and draws nothing.
 pub fn status(app: &SheetApp, ui: &mut egui::Ui) {
-    let Some(view) = app.collab.as_ref() else { return };
+    let Some(view) = app.collab.as_ref().filter(|view| view.in_room()) else { return };
     let tokens = theme::Tokens::get(ui.ctx());
     let language = i18n::current(ui.ctx());
     let (text, color) = if view.connected {
@@ -352,7 +409,9 @@ pub fn status(app: &SheetApp, ui: &mut egui::Ui) {
 /// history. View commands, saves, window switches and UI-only commands pass, so a viewer can
 /// still navigate, copy, print and save their own copy.
 pub fn refuse_viewer_edit(app: &SheetApp, id: &str) -> Option<String> {
-    let view = app.collab.as_ref()?;
+    // A link surface is not a room: until a guest joins, the document is the user's own and stays
+    // editable, however the link's access will turn out.
+    let view = app.collab.as_ref().filter(|view| view.in_room())?;
     if view.can_edit() {
         return None;
     }
@@ -378,6 +437,7 @@ mod tests {
             open: true,
             share: Share::default(),
             conversation: None,
+            join: None,
         });
         app
     }

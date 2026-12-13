@@ -32,7 +32,8 @@ use std::sync::Arc;
 
 use craft_live::{
     Access, ConversationId, Conversations, DocumentId, Entry, Invite, InviteError, InviteId, InviteKey, Invites, Join, JoinRequest, Message,
-    Presence as PresenceContract, ReplicaId, Role, Sequence, Session as SessionContract, SessionError, SessionId, TextError, TextId, TextOp, Texts,
+    OpenOutcome, Presence as PresenceContract, ReplicaId, Role, Sequence, Session as SessionContract, SessionError, SessionId, TextError, TextId,
+    TextOp, Texts,
 };
 use gridcraft_collab_adapter::{
     CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError, TextDraft, cell_text_id, range_text_id,
@@ -204,31 +205,42 @@ impl LiveRoom {
     /// the room's document when it already has history; a viewer always adopts the room's
     /// document (a fresh room has none until an editor publishes).
     pub fn connect(relay: Arc<dyn Relay>, document: DocumentId, actor: &str, role: Role, workbook: &Workbook) -> Result<LiveRoom, LiveError> {
+        Self::join(relay, document, actor, role, Some(workbook))
+    }
+
+    /// Join a room from a shared link. The invite key is the credential, so there is no account
+    /// behind this client and no local file to offer: the room's document is always the one
+    /// shown, and nothing this client holds is fed into the room. The relay resolves the role
+    /// from the invite's access, so a view link joins as a viewer whatever the caller asked for.
+    pub fn connect_guest(relay: Arc<dyn Relay>, document: DocumentId, actor: &str, role: Role) -> Result<LiveRoom, LiveError> {
+        Self::join(relay, document, actor, role, None)
+    }
+
+    /// The one join path: `seed` is this client's own workbook, offered to a fresh room; a guest
+    /// has none, so the room's copy (even an empty one) is adopted instead.
+    fn join(relay: Arc<dyn Relay>, document: DocumentId, actor: &str, role: Role, seed: Option<&Workbook>) -> Result<LiveRoom, LiveError> {
         let request = JoinRequest { display: actor.to_owned(), role, resume: Join::New };
         let joined = SessionContract::join(&*relay, &document, &request).map_err(relay_error)?;
         // The relay resolves the role from the token; the request role was only a hint.
         let role = joined.peer.role;
         let mut replica = Replica::blank(actor, role);
-        let pending;
-        if role.can_write() {
-            if joined.tail.is_empty() {
+        let pending = match seed {
+            Some(workbook) if role.can_write() && joined.tail.is_empty() => {
                 let next = replica.next_sheet_key().0;
                 let ops = diff(replica.workbook(), replica.sheet_keys(), next, workbook);
                 if !ops.is_empty() {
                     replica.submit(&*relay, &document, &joined.session, actor, ops).map_err(submit_error)?;
                 }
-                pending = None;
-            } else {
-                replica.apply_entries(&command_tail(&joined.tail)).map_err(entries_error)?;
-                pending = Some(replica.workbook().clone());
+                None
             }
-        } else {
-            if !joined.tail.is_empty() {
-                replica.apply_entries(&command_tail(&joined.tail)).map_err(entries_error)?;
+            _ => {
+                if !joined.tail.is_empty() {
+                    replica.apply_entries(&command_tail(&joined.tail)).map_err(entries_error)?;
+                }
+                // A viewer and a guest show the room's copy; neither feeds its own file back.
+                Some(replica.workbook().clone())
             }
-            // A viewer shows the room's copy; it never feeds its own file back.
-            pending = Some(replica.workbook().clone());
-        }
+        };
         Ok(LiveRoom {
             relay,
             document,
@@ -686,6 +698,132 @@ pub(crate) fn transport_from_env() -> Option<(String, String)> {
 /// the host; a guest client reads the relay and calls `RemoteSession::connect_guest` with the key.
 pub(crate) fn share_link(relay_url: &str, document: &DocumentId, key: &InviteKey) -> String {
     format!("gridcraft://live/{}?relay={relay_url}&invite={}", document.as_str(), key.as_str())
+}
+
+/// A shared link taken apart: the room it names, the relay to dial and the one-time key. The key
+/// is the whole credential, so nothing else in the link is trusted to name a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShareAddress {
+    pub document: DocumentId,
+    pub relay: String,
+    pub key: InviteKey,
+}
+
+/// Why a string is not a live share link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkError {
+    /// Not `gridcraft://live/…`, so it names no live room (a `gridcraft://workbook` URI is not one).
+    NotLive,
+    /// The link has no room segment.
+    NoRoom,
+    /// The link names no relay to dial.
+    NoRelay,
+    /// The link carries no invite key.
+    NoKey,
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkError::NotLive => f.write_str("this is not a GridCraft live link"),
+            LinkError::NoRoom => f.write_str("the link names no room"),
+            LinkError::NoRelay => f.write_str("the link names no relay"),
+            LinkError::NoKey => f.write_str("the link carries no invite key"),
+        }
+    }
+}
+
+/// Why a share link did not become a room: the address itself, or the relay's refusal (an expired,
+/// revoked or spent key, or a relay this client cannot reach).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GuestError {
+    Link(LinkError),
+    /// The relay's own reason, passed through: "the invite has expired", "the invite was revoked".
+    Refused(String),
+}
+
+impl fmt::Display for GuestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuestError::Link(error) => error.fmt(f),
+            GuestError::Refused(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<LinkError> for GuestError {
+    fn from(error: LinkError) -> Self {
+        GuestError::Link(error)
+    }
+}
+
+/// Read a `gridcraft://live/<room>?relay=<url>&invite=<key>` link. The two parameters may come in
+/// either order; an unknown parameter is ignored so a host may add its own without breaking the
+/// client, but a link missing the room, the relay or the key is refused rather than guessed at.
+pub(crate) fn parse_share_link(text: &str) -> Result<ShareAddress, LinkError> {
+    let rest = text.trim().strip_prefix("gridcraft://live/").ok_or(LinkError::NotLive)?;
+    let (room, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let room = room.trim_end_matches('/');
+    if room.is_empty() {
+        return Err(LinkError::NoRoom);
+    }
+    let mut relay = None;
+    let mut key = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match name {
+            "relay" => relay = Some(value.to_owned()),
+            "invite" => key = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let relay = relay.filter(|relay| !relay.is_empty()).ok_or(LinkError::NoRelay)?;
+    let key = key.filter(|key| !key.is_empty()).ok_or(LinkError::NoKey)?;
+    Ok(ShareAddress { document: DocumentId::new(room), relay, key: InviteKey::new(key) })
+}
+
+/// A shared link the app was opened with. The cabinet hands `gridcraft://live/…` to the app, so
+/// the link is the whole configuration: no account token and no relay URL are set separately.
+pub(crate) fn share_link_from_env() -> Option<String> {
+    let link = std::env::var("GRIDCRAFT_LIVE_LINK").ok()?;
+    let link = link.trim();
+    (!link.is_empty()).then(|| link.to_owned())
+}
+
+/// The name a guest joins under. A guest has no account, so the default is a neutral label rather
+/// than the account path's "Me"; `GRIDCRAFT_LIVE_ACTOR` still names the person when the host
+/// knows it.
+pub(crate) fn guest_actor_from_env() -> String {
+    std::env::var("GRIDCRAFT_LIVE_ACTOR").ok().filter(|actor| !actor.trim().is_empty()).unwrap_or_else(|| "Guest".to_owned())
+}
+
+/// Turn a share link into a room, without an account: dial the relay with the key alone, redeem it
+/// (the preview fixed the room, the redemption is what admits a join) and join with the access the
+/// grant carries. An expired, revoked, spent or unknown key fails here with the relay's own reason,
+/// before anything of this client's own file is published.
+pub(crate) fn join_share_link(text: &str, actor: &str) -> Result<LiveRoom, GuestError> {
+    let address = parse_share_link(text)?;
+    let (session, preview) = gridcraft_collab_server::RemoteSession::connect_guest(&address.relay, address.key.as_str()).map_err(dial_error)?;
+    let access = match Invites::open(&session, &address.key, actor) {
+        Ok(OpenOutcome::Granted(grant) | OpenOutcome::Replayed(grant)) => grant.access,
+        Err(error) => return Err(GuestError::Refused(error.to_string())),
+    };
+    let relay: Arc<dyn Relay> = Arc::new(session);
+    let role = match access {
+        Access::Edit => Role::Edit,
+        Access::Comment => Role::Comment,
+        Access::View => Role::View,
+    };
+    LiveRoom::connect_guest(relay, preview.document, actor, role).map_err(|error| GuestError::Refused(error.to_string()))
+}
+
+/// A dial that never reached a preview: an unknown key is refused at the handshake, which the
+/// transport reports as a refused token — the link is what to tell the user about, not the token.
+fn dial_error(error: gridcraft_collab_server::ClientError) -> GuestError {
+    match error {
+        gridcraft_collab_server::ClientError::Auth => GuestError::Refused("the relay does not know this link's key".to_owned()),
+        other => GuestError::Refused(other.to_string()),
+    }
 }
 
 /// Which presence kind names a place best when a peer holds several.
@@ -1340,5 +1478,133 @@ mod tests {
         Arc::make_mut(&mut changed.sheets[0]).set_cell(CellRef::parse("B1").expect("cell address"), cell("B1", "2"));
         assert!(bob.tick(&changed).expect("feed").published);
         assert_eq!(bob.version(), before + 1, "the text entry held no lock on the next ordered set");
+    }
+
+    #[test]
+    fn a_share_link_round_trips_and_its_parameters_may_swap() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+        let (_, key) = ann.share(Access::View, None).expect("the editor mints an invite");
+        let link = share_link("ws://relay/", ann.document(), &key);
+        let parsed = parse_share_link(&link).expect("the app's own link parses");
+        assert_eq!(parsed.document, *ann.document());
+        assert_eq!(parsed.relay, "ws://relay/");
+        assert_eq!(parsed.key, key);
+
+        // The host may reorder the parameters or add its own; the room, the relay and the key are
+        // what the client reads, and the whitespace around a pasted link is not part of it.
+        let reordered = format!(" gridcraft://live/room?invite={}&utm=mail&relay=ws://relay/ \n", key.as_str());
+        assert_eq!(parse_share_link(&reordered).expect("the order does not matter"), parsed);
+    }
+
+    #[test]
+    fn a_string_that_names_no_live_room_is_refused() {
+        assert_eq!(parse_share_link("https://example.com/live/room").unwrap_err(), LinkError::NotLive);
+        assert_eq!(parse_share_link("gridcraft://workbook").unwrap_err(), LinkError::NotLive, "a document URI is not a share link");
+        assert_eq!(parse_share_link("gridcraft://live/").unwrap_err(), LinkError::NoRoom);
+        assert_eq!(parse_share_link("gridcraft://live/?relay=ws://relay/&invite=k").unwrap_err(), LinkError::NoRoom);
+        assert_eq!(parse_share_link("gridcraft://live/room?invite=k").unwrap_err(), LinkError::NoRelay);
+        assert_eq!(parse_share_link("gridcraft://live/room?relay=&invite=k").unwrap_err(), LinkError::NoRelay);
+        assert_eq!(parse_share_link("gridcraft://live/room?relay=ws://relay/").unwrap_err(), LinkError::NoKey);
+        assert_eq!(LinkError::NoKey.to_string(), "the link carries no invite key");
+    }
+
+    #[test]
+    fn a_guest_adopts_the_rooms_document_and_never_feeds_its_own_file() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let _ann = room(&hub, "ann", Role::Edit, &workbook(&[("A1", "1")]));
+
+        let mut guest = LiveRoom::connect_guest(hub.clone(), DocumentId::new("room"), "alice", Role::Edit).expect("the guest joins");
+        let adopted = guest.tick(&workbook(&[("B1", "mine")])).expect("pump").applied.expect("the room's document");
+        assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)), "the guest reads the room");
+        assert_eq!(value(&adopted, "B1"), None, "a guest's own file never reaches the room");
+        assert_eq!(guest.version(), 1, "the guest's file was not published");
+        assert!(!guest.tick(&adopted).expect("a clean tick").published, "an adopted room is not fed back");
+    }
+
+    #[test]
+    fn a_guest_in_an_empty_room_publishes_nothing_of_its_own() {
+        let hub = Arc::new(craft_live::MockHub::new());
+        let mut guest = LiveRoom::connect_guest(hub.clone(), DocumentId::new("room"), "alice", Role::Edit).expect("the guest joins");
+        let adopted = guest.tick(&workbook(&[("A1", "secret")])).expect("pump").applied.expect("the empty room");
+        assert_eq!(value(&adopted, "A1"), None, "an edit access guest still does not seed the room");
+        assert_eq!(guest.version(), 0, "nothing was published");
+    }
+
+    /// The app's guest path over the real transport: a link an editor minted opens the room for a
+    /// guest with no account, and an expired, revoked or unknown key is refused with the reason
+    /// the join surface shows.
+    mod guest {
+        use super::*;
+
+        const SECRET: &[u8] = b"gridcraft-app-guest-test";
+
+        fn server(document: &str) -> (gridcraft_collab_server::Server, DocumentId) {
+            let document = DocumentId::new(document);
+            let relay = gridcraft_collab_server::LiveRelay::new(document.clone(), 100);
+            let server = gridcraft_collab_server::Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+            (server, document)
+        }
+
+        fn editor(server: &gridcraft_collab_server::Server, document: &DocumentId) -> LiveRoom {
+            let claims = gridcraft_collab_server::Claims {
+                sub: "ann".into(),
+                app: gridcraft_collab_server::APP.into(),
+                doc: document.as_str().to_owned(),
+                role: Role::Edit,
+                sid: "s-ann".into(),
+                exp: u64::MAX,
+            };
+            let token = gridcraft_collab_server::auth::sign(&claims, SECRET).expect("the token signs");
+            let relay: Arc<dyn Relay> =
+                Arc::new(gridcraft_collab_server::RemoteSession::connect(&server.url(), &token, document.clone()).expect("the editor dials"));
+            LiveRoom::connect(relay, document.clone(), "ann", Role::Edit, &workbook(&[("A1", "1")])).expect("the editor opens the room")
+        }
+
+        #[test]
+        fn a_valid_link_opens_the_room_as_a_guest() {
+            let (server, document) = server("book");
+            let ann = editor(&server, &document);
+            let (_, key) = ann.share(Access::View, None).expect("the editor mints");
+            let link = share_link(&server.url(), &document, &key);
+
+            let mut guest = join_share_link(&link, "alice").expect("the valid link opens");
+            assert_eq!(guest.document(), &document);
+            assert_eq!(guest.role(), Role::View, "the invite's access is the role, not the caller's");
+            let adopted = guest.tick(&Workbook::new()).expect("pump").applied.expect("the room's document");
+            assert_eq!(value(&adopted, "A1"), Some(Value::Number(1.0)), "the guest reads the room, not its own file");
+            assert!(!guest.tick(&adopted).expect("a viewer's clean tick").published);
+        }
+
+        #[test]
+        fn an_expired_link_is_refused_with_its_reason() {
+            let (server, document) = server("book");
+            let ann = editor(&server, &document);
+            let (_, key) = ann.share(Access::Edit, Some(0)).expect("mint a link that is already expired");
+            let link = share_link(&server.url(), &document, &key);
+            assert_eq!(join_share_link(&link, "alice").err().expect("an expired link"), GuestError::Refused("the invite has expired".to_owned()));
+        }
+
+        #[test]
+        fn a_revoked_link_is_refused_with_its_reason() {
+            let (server, document) = server("book");
+            let ann = editor(&server, &document);
+            let (invite, key) = ann.share(Access::Edit, None).expect("mint");
+            ann.end_invite(&invite.id).expect("the editor ends the link");
+            let link = share_link(&server.url(), &document, &key);
+            assert_eq!(join_share_link(&link, "alice").err().expect("a revoked link"), GuestError::Refused("the invite was revoked".to_owned()));
+        }
+
+        #[test]
+        fn an_unknown_key_or_a_broken_link_is_refused_before_any_dial() {
+            let (server, document) = server("book");
+            let _ann = editor(&server, &document);
+            let link = format!("gridcraft://live/book?relay={}&invite=no-such-key", server.url());
+            assert_eq!(
+                join_share_link(&link, "alice").err().expect("an unknown key"),
+                GuestError::Refused("the relay does not know this link's key".to_owned())
+            );
+            assert_eq!(join_share_link("gridcraft://workbook", "alice").err().expect("not a link"), GuestError::Link(LinkError::NotLive));
+        }
     }
 }

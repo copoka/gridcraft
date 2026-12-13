@@ -1,0 +1,123 @@
+//! The guest entry for a shared link (the `collab` feature): the link a window was opened with,
+//! the button the shell consumes, the relay's reason on a dead link, and the sheet staying
+//! editable until a room is actually joined.
+
+use egui::accesskit::Role;
+use egui::vec2;
+use egui_kittest::kittest::Queryable;
+use gridcraft_engine::Session;
+use gridcraft_ui_egui::SheetApp;
+use gridcraft_ui_egui::collab::{Access, Join, Share, View};
+
+type Harness = egui_kittest::Harness<'static, SheetApp>;
+
+fn link() -> String {
+    "gridcraft://live/room?relay=ws://relay/&invite=key-1".to_owned()
+}
+
+/// A view carrying only a link: no room has been joined, so `connected` is false and the
+/// participant panel is closed.
+fn link_view(link: String, pending: bool, error: Option<&str>) -> View {
+    View {
+        document: String::new(),
+        me: "Guest".into(),
+        access: Access::View,
+        connected: false,
+        version: 0,
+        participants: Vec::new(),
+        open: false,
+        share: Share::default(),
+        conversation: None,
+        join: Some(Join { link, pending, error: error.map(str::to_owned) }),
+    }
+}
+
+fn harness(view: View) -> Harness {
+    let mut session = Session::new();
+    session.new_workbook();
+    let mut app = crate::common::app(session);
+    app.collab = Some(view);
+    let mut h = crate::common::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn a_link_surface_names_the_link_and_asks_the_shell_to_join() {
+    let mut h = harness(link_view(link(), false, None));
+    assert!(h.query_by_label("Open a shared link").is_some(), "the entry surface is drawn for a link");
+    let field =
+        h.get_all_by_role(Role::TextInput).find(|node| node.value().as_deref() == Some(link().as_str())).expect("the link is in an editable field");
+    assert_eq!(field.value().as_deref(), Some(link().as_str()), "the link is shown, editable and copyable");
+
+    // A button only asks: the shell performs the dial and the redemption on its next tick.
+    h.get_by_label("Join the room").click();
+    h.run_steps(2);
+    assert!(h.state().collab.as_ref().unwrap().join.as_ref().unwrap().pending, "the surface asks, the shell joins");
+}
+
+#[test]
+fn a_refused_link_shows_the_relay_reason_instead_of_a_room() {
+    let h = harness(link_view(link(), false, Some("the invite has expired")));
+    assert!(h.query_by_label("the invite has expired").is_some(), "an expired link says why");
+    assert!(h.query_by_label("the invite was revoked").is_none());
+    let app = h.state();
+    assert!(!app.collab.as_ref().unwrap().connected, "a refused link is not a live room");
+
+    let revoked = harness(link_view(link(), false, Some("the invite was revoked")));
+    assert!(revoked.query_by_label("the invite was revoked").is_some(), "a revoked link says why");
+}
+
+#[test]
+fn a_link_surface_does_not_gate_the_users_own_sheet() {
+    let mut h = harness(link_view(link(), false, None));
+    h.get_by_label("Join the room").click();
+    h.run_steps(2);
+    assert!(h.state().collab.as_ref().unwrap().join.as_ref().unwrap().pending, "the click asks the shell");
+
+    // Editing before the room is joined is the user's own document, not a viewer's: the link's
+    // access is unknown until the relay answers.
+    let app = h.state_mut();
+    app.begin_edit(Some("42".into()), false);
+    assert!(app.commit_edit(0, 0, false, false), "the sheet stays editable until a room is joined");
+
+    // The status bar draws no room state for a link that is not a room yet.
+    assert!(h.query_by_label("Reconnecting…").is_none(), "a joining window is not a reconnecting room");
+}
+
+#[test]
+fn a_closed_link_surface_is_not_a_room() {
+    // The user closed the link window: no link, no room, no document. The sheet is the user's own
+    // again and the status bar claims nothing, even before the shell drops the view.
+    let mut view = link_view(link(), false, None);
+    view.join = None;
+    let mut h = harness(view);
+    assert!(h.query_by_label("Open a shared link").is_none(), "a closed surface draws nothing");
+    assert!(h.query_by_label("Reconnecting…").is_none(), "a closed surface is not a down room");
+    let app = h.state_mut();
+    app.begin_edit(Some("7".into()), false);
+    assert!(app.commit_edit(0, 0, false, false), "the user's own sheet stays editable after closing a link");
+}
+
+#[test]
+fn a_joined_room_replaces_the_link_surface() {
+    let mut h = harness(link_view(link(), false, None));
+    // The shell reports the room back: the link surface is gone and the panel is the room's.
+    {
+        let view = h.state_mut().collab.as_mut().unwrap();
+        view.document = "room".into();
+        view.connected = true;
+        view.open = true;
+        view.access = Access::View;
+        view.join = None;
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("Open a shared link").is_none(), "a joined room draws no link surface");
+    assert!(h.query_by_label("You can view this live document but not edit it.").is_some(), "the room's access is the grant's");
+}

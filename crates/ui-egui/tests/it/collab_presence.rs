@@ -27,6 +27,7 @@ fn view(me: &str, access: Access, participants: Vec<Participant>) -> View {
         open: false,
         share: Share::default(),
         conversation: None,
+        join: None,
     }
 }
 

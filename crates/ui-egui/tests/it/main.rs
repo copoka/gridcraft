@@ -24,6 +24,8 @@ mod chart_resize;
 mod chart_source_layering;
 mod clipboard;
 #[cfg(feature = "collab")]
+mod collab_join;
+#[cfg(feature = "collab")]
 mod collab_presence;
 mod comments_pane;
 mod commit_after_pointing;

@@ -88,28 +88,9 @@ impl App {
             return;
         }
         if self.live.is_none() {
-            let Some((document, actor, role)) = live::config_from_env() else { return };
-            let Some((uid, workbook)) = self.app.session.active().map(|doc| (doc.uid, doc.wb.clone())) else { return };
-            let Some((url, token)) = live::transport_from_env() else {
-                log::warn!("collab: GRIDCRAFT_LIVE_URL/GRIDCRAFT_LIVE_TOKEN are not set; no room is opened");
+            self.open_room();
+            if self.live.is_none() {
                 return;
-            };
-            let relay: Arc<dyn live::Relay> = match gridcraft_collab_server::RemoteSession::connect(&url, &token, document.clone()) {
-                Ok(session) => Arc::new(session),
-                Err(error) => {
-                    log::warn!("collab: the relay refused the connection: {error}");
-                    return;
-                }
-            };
-            match live::LiveRoom::connect(relay, document, &actor, role, &workbook) {
-                Ok(room) => {
-                    self.live = Some(room);
-                    self.live_doc = uid;
-                }
-                Err(error) => {
-                    log::warn!("collab: the live room did not open: {error}");
-                    return;
-                }
             }
         }
         self.enter_queued_text();
@@ -259,7 +240,71 @@ impl App {
             open,
             share,
             conversation,
+            join: None,
         });
+    }
+
+    /// Open the room this window was started for: a shared link first, then the cabinet's own
+    /// account path. A link that is refused leaves its reason on the join surface and opens no
+    /// room, so a dead link never becomes a silent single-user window.
+    fn open_room(&mut self) {
+        // A link surface the user closed holds no link and no room: drop it, so the window goes
+        // back to single-user instead of keeping a view with nothing behind it.
+        if self.app.collab.as_ref().is_some_and(|view| view.join.is_none() && view.document.is_empty()) {
+            self.app.collab = None;
+        }
+        // A share link opens the app without an account: the cabinet hands `gridcraft://live/…`
+        // to the app, and the guest entry surface starts with that link.
+        if self.app.collab.is_none()
+            && let Some(link) = live::share_link_from_env()
+        {
+            self.app.collab = Some(guest_view(link));
+        }
+        let asked = match self.app.collab.as_mut().and_then(|view| view.join.as_mut()) {
+            Some(join) if join.pending => {
+                // One attempt per ask: a retry waits for the user's next click.
+                join.pending = false;
+                Some(join.link.clone())
+            }
+            _ => None,
+        };
+        if let Some(link) = asked {
+            let Some(uid) = self.app.session.active().map(|doc| doc.uid) else { return };
+            match live::join_share_link(&link, &live::guest_actor_from_env()) {
+                Ok(room) => {
+                    log::info!("collab: joined {} from a shared link", room.document().as_str());
+                    self.live = Some(room);
+                    self.live_doc = uid;
+                }
+                Err(error) => {
+                    log::warn!("collab: the shared link did not open: {error}");
+                    if let Some(join) = self.app.collab.as_mut().and_then(|view| view.join.as_mut()) {
+                        join.error = Some(error.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        let Some((document, actor, role)) = live::config_from_env() else { return };
+        let Some((uid, workbook)) = self.app.session.active().map(|doc| (doc.uid, doc.wb.clone())) else { return };
+        let Some((url, token)) = live::transport_from_env() else {
+            log::warn!("collab: GRIDCRAFT_LIVE_URL/GRIDCRAFT_LIVE_TOKEN are not set; no room is opened");
+            return;
+        };
+        let relay: Arc<dyn live::Relay> = match gridcraft_collab_server::RemoteSession::connect(&url, &token, document.clone()) {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                log::warn!("collab: the relay refused the connection: {error}");
+                return;
+            }
+        };
+        match live::LiveRoom::connect(relay, document, &actor, role, &workbook) {
+            Ok(room) => {
+                self.live = Some(room);
+                self.live_doc = uid;
+            }
+            Err(error) => log::warn!("collab: the live room did not open: {error}"),
+        }
     }
 
     /// Enter the formula-bar commits the UI queued on the room's lock-free text surface. The room
@@ -288,6 +333,25 @@ impl App {
                 Some(Ok(_)) => {}
             }
         }
+    }
+}
+
+/// The view a shared link starts with: no room yet, only the link and the place the relay's
+/// answer will show. It leaves the document alone until a room is joined, so the sheet stays
+/// editable between the attempt and the answer.
+#[cfg(feature = "collab")]
+fn guest_view(link: String) -> gridcraft_ui_egui::collab::View {
+    gridcraft_ui_egui::collab::View {
+        document: String::new(),
+        me: live::guest_actor_from_env(),
+        access: gridcraft_ui_egui::collab::Access::View,
+        connected: false,
+        version: 0,
+        participants: Vec::new(),
+        open: false,
+        share: gridcraft_ui_egui::collab::Share::default(),
+        conversation: None,
+        join: Some(gridcraft_ui_egui::collab::Join { link, pending: true, error: None }),
     }
 }
 
