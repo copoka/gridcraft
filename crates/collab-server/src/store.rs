@@ -51,6 +51,17 @@ pub enum StoreError {
         /// What is wrong with it.
         why: String,
     },
+    /// Something outside the relay wrote to the log after it was opened, so an append would land
+    /// after bytes the next reader would take for a torn tail. The room refuses writes instead.
+    #[error("the relay log at {path} changed under the relay: {expected} bytes were written, the file holds {actual}")]
+    Changed {
+        /// The path the relay was given.
+        path: String,
+        /// The byte length the relay itself last wrote.
+        expected: u64,
+        /// The byte length the file holds now.
+        actual: u64,
+    },
 }
 
 impl StoreError {
@@ -69,6 +80,9 @@ impl StoreError {
 pub(crate) struct Restored {
     pub(crate) snapshot: Option<(u64, Vec<u8>)>,
     pub(crate) entries: Vec<(u64, Vec<u8>)>,
+    /// Bytes at the end of the file that did not form a complete, verified record. They were
+    /// never acknowledged, so the room drops them; the number is kept for the health surface.
+    pub(crate) torn_tail: u64,
 }
 
 /// The open log. Appends are one record each; a rewrite is the compaction the journal does, and it
@@ -78,6 +92,10 @@ pub(crate) struct Store {
     path: PathBuf,
     document: Vec<u8>,
     file: File,
+    /// The byte length the relay itself wrote. An append compares the file against it first, so a
+    /// writer the relay does not know about is a named refusal rather than a record the next
+    /// reader would have to call torn.
+    len: u64,
 }
 
 impl Store {
@@ -90,26 +108,44 @@ impl Store {
             OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|source| StoreError::io(path, source))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|source| StoreError::io(path, source))?;
-        let mut store = Store { path: path.to_path_buf(), document: document.clone(), file };
+        let mut store = Store { path: path.to_path_buf(), document: document.clone(), file, len: 0 };
         if bytes.is_empty() {
             write_header(&mut store.file, &document).map_err(|source| StoreError::io(path, source))?;
             store.file.sync_all().map_err(|source| StoreError::io(path, source))?;
-            return Ok((store, Restored { snapshot: None, entries: Vec::new() }));
+            store.len = record_header(&document);
+            return Ok((store, Restored { snapshot: None, entries: Vec::new(), torn_tail: 0 }));
         }
         let read = read_log(path, &bytes, &document)?;
         if read.ignored_tail > 0 {
             // Normalise the file now: an append after an incomplete record would be unreachable
-            // for the next reader, and the version it carried was never acknowledged.
+            // for the next reader, and the version it carried was never acknowledged. The rewrite
+            // also fixes the length the relay tracks, so the first append compares against the
+            // log the reader actually kept.
             store.rewrite(read.snapshot.as_ref().map(|(version, bytes)| (*version, bytes.as_slice())), &read.entries)?;
+        } else {
+            store.len = bytes.len() as u64;
         }
-        Ok((store, Restored { snapshot: read.snapshot, entries: read.entries }))
+        Ok((store, Restored { snapshot: read.snapshot, entries: read.entries, torn_tail: read.ignored_tail as u64 }))
+    }
+
+    /// How many bytes the log holds, header and records together. The health surface reports it.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     /// Append one sequenced change set. The caller acknowledges its submission only after this
-    /// returns, so a flushed record is exactly the durability the contract promises.
+    /// returns, so a flushed record is exactly the durability the contract promises. A file whose
+    /// length is not the one the relay wrote is refused before the write: appending after foreign
+    /// bytes would leave the record behind a torn tail, so the room must restart instead.
     pub(crate) fn append(&mut self, version: u64, payload: &[u8]) -> Result<(), StoreError> {
+        let actual = std::fs::metadata(&self.path).map_err(|source| StoreError::io(&self.path, source))?.len();
+        if actual != self.len {
+            return Err(StoreError::Changed { path: self.path.display().to_string(), expected: self.len, actual });
+        }
         write_frame(&mut self.file, CHANGE, version, payload).map_err(|source| StoreError::io(&self.path, source))?;
-        self.file.sync_data().map_err(|source| StoreError::io(&self.path, source))
+        self.file.sync_data().map_err(|source| StoreError::io(&self.path, source))?;
+        self.len = self.len.saturating_add(record_body(payload));
+        Ok(())
     }
 
     /// Replace the log with a snapshot at `base` and the retained sets after it. The journal calls
@@ -119,18 +155,32 @@ impl Store {
         let mut out =
             OpenOptions::new().write(true).create(true).truncate(true).open(&temporary).map_err(|source| StoreError::io(&temporary, source))?;
         write_header(&mut out, &self.document).map_err(|source| StoreError::io(&temporary, source))?;
+        let mut len = record_header(&self.document);
         if let Some((version, bytes)) = snapshot {
             write_frame(&mut out, SNAPSHOT, version, bytes).map_err(|source| StoreError::io(&temporary, source))?;
+            len = len.saturating_add(record_body(bytes));
         }
         for (version, payload) in entries {
             write_frame(&mut out, CHANGE, *version, payload).map_err(|source| StoreError::io(&temporary, source))?;
+            len = len.saturating_add(record_body(payload));
         }
         out.sync_all().map_err(|source| StoreError::io(&temporary, source))?;
         drop(out);
         std::fs::rename(&temporary, &self.path).map_err(|source| StoreError::io(&self.path, source))?;
         self.file = OpenOptions::new().append(true).open(&self.path).map_err(|source| StoreError::io(&self.path, source))?;
+        self.len = len;
         Ok(())
     }
+}
+
+/// The header's byte length: magic, format, the document id length and the id itself.
+fn record_header(document: &[u8]) -> u64 {
+    (HEADER_FIXED + document.len()) as u64
+}
+
+/// One record's byte length on top of its payload: the tag, the version, the length and the digest.
+fn record_body(payload: &[u8]) -> u64 {
+    (FRAME_FIXED + payload.len() + DIGEST) as u64
 }
 
 fn write_header(out: &mut impl Write, document: &[u8]) -> std::io::Result<()> {
@@ -275,5 +325,38 @@ mod tests {
         Store::open(&path, "book").expect("a fresh log opens");
         let refused = Store::open(&path, "other");
         assert!(matches!(refused, Err(StoreError::Format { .. })), "a log cannot serve two rooms");
+    }
+
+    #[test]
+    fn the_length_tracks_the_bytes_the_relay_writes() {
+        let path = scratch("length");
+        let (mut store, _) = Store::open(&path, "book").expect("a fresh log opens");
+        assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "the header is the whole file");
+        store.append(1, b"one").expect("a record appends");
+        assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "an append moves the length by its record");
+        store.rewrite(Some((1, b"image")), &[(2, b"two".to_vec())]).expect("compaction rewrites the log");
+        assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "a rewrite reports the new file");
+    }
+
+    #[test]
+    fn a_foreign_write_under_an_open_log_is_refused_before_the_next_append() {
+        let path = scratch("foreign");
+        let (mut store, _) = Store::open(&path, "book").expect("a fresh log opens");
+        store.append(1, b"one").expect("a record appends");
+        let mut file = OpenOptions::new().append(true).open(&path).expect("a second writer opens the log");
+        file.write_all(b"GCRL-torn").expect("a foreign tail lands");
+        drop(file);
+        let refused = store.append(2, b"two");
+        match &refused {
+            Err(StoreError::Changed { expected, actual, .. }) => {
+                assert_eq!(*expected, std::fs::metadata(&path).expect("the log exists").len() - 9, "the relay reports what it wrote");
+                assert_eq!(*actual, *expected + 9, "the relay reports what the file holds");
+            }
+            other => panic!("a foreign write must be a named refusal: {other:?}"),
+        }
+        // A restart drops the foreign tail and continues from the acknowledged record.
+        let (_, restored) = Store::open(&path, "book").expect("the torn log reopens");
+        assert_eq!(restored.entries, vec![(1, b"one".to_vec())]);
+        assert_eq!(restored.torn_tail, 9, "the ignored tail is reported");
     }
 }

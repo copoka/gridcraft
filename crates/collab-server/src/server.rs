@@ -88,7 +88,16 @@ fn handshake(mut stream: TcpStream, relay: &LiveRelay, secret: &[u8], document: 
     let mut lines = head.lines();
     let request = lines.next().ok_or(())?;
     let mut parts = request.split_whitespace();
-    let (Some("GET"), Some(target), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return Err(()) };
+    let (Some(method), Some(target), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return Err(()) };
+    // The health surface is a plain GET, not an upgrade: answer it and close, so a probe costs no
+    // token and never becomes a session. The room is read only when the route matches, so an
+    // upgrade does not take the relay's lock for a snapshot nobody asked for.
+    if crate::health::serves(target)
+        && let Some(reply) = crate::health::answer(&relay.health(), method, target)
+    {
+        let _ = write_head(&mut stream, &crate::health::render(&reply));
+        return Err(());
+    }
     let mut headers = Vec::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -355,17 +364,20 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
     if let Some(document) = request.call.document()
         && document != claims.doc.as_str()
     {
+        relay.refused();
         return failed(id, "wrong_doc", "the request is for another document");
     }
     let document = DocumentId::new(claims.doc.clone());
     if let Some(session) = request.call.session()
         && !relay.admits(&SessionId::new(session), &claims.sid)
     {
+        relay.refused();
         return failed(id, "unknown_session", "this session belongs to another connection");
     }
     if let Call::Join { resume: Resume::Session { session }, .. } = &request.call
         && !relay.admits(&SessionId::new(session.clone()), &claims.sid)
     {
+        relay.refused();
         return failed(id, "unknown_session", "this session belongs to another connection");
     }
     // A guest presents a capability, not an account: it may preview and redeem at once, but a
@@ -376,6 +388,7 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
         && matches!(&request.call, Call::Join { resume: Resume::New, .. })
         && !opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&claims.sid)
     {
+        relay.refused();
         return failed(id, "forbidden", "open the invite before joining a fresh session");
     }
     let result = match request.call {
@@ -537,7 +550,10 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
     };
     match result {
         Ok(reply) => Response::Ok { id, reply },
-        Err((kind, message)) => failed(id, kind, &message),
+        Err((kind, message)) => {
+            relay.refused();
+            failed(id, kind, &message)
+        }
     }
 }
 

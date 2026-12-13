@@ -9,7 +9,9 @@
 //! set advances a base replica, so a client that resumes below the compaction point receives a
 //! [`Snapshot`](gridcraft_collab_adapter::Snapshot) frame first and the remaining tail after it.
 //! [`Server`] is the RFC 6455 host behind HS256 JWT; [`RemoteSession`] is the client half. Signing
-//! and issuance stay with the cabinet, [`sign`] exists for hosts and tests.
+//! and issuance stay with the cabinet, [`sign`] exists for hosts and tests. The host's operating
+//! surface is [`health`]: `/healthz` and `/metrics` answer a plain GET with the room's journal and
+//! store state and its counters, before any upgrade and behind no token.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -17,6 +19,7 @@
 pub mod auth;
 mod changes;
 mod client;
+pub mod health;
 mod protocol;
 mod relay;
 mod server;
@@ -26,6 +29,7 @@ mod wire;
 
 pub use auth::{APP, AuthError, Claims, sign, verify};
 pub use client::{ClientError, RemoteSession};
+pub use health::{Counters, Health, JournalHealth, Status, StoreHealth, StoreState};
 pub use relay::LiveRelay;
 pub use server::Server;
 pub use store::StoreError;

@@ -13,6 +13,7 @@ use craft_live::{
 use gridcraft_collab_adapter::{ApplyError, ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
 
 use crate::frame_of;
+use crate::health::{Counters, Health, JournalHealth, StoreHealth, StoreState};
 use crate::store::{Restored, Store, StoreError};
 
 #[derive(Clone)]
@@ -51,6 +52,9 @@ struct InviteRecord {
 struct JournalEntry {
     version: u64,
     change: ChangeSet,
+    /// The set's encoded length, so the compaction can subtract exactly what it evicts without
+    /// re-encoding a set it already wrote once.
+    bytes: u64,
 }
 
 /// The room's chat record. Message ids start at 1, so `read(None)` returns the whole record and
@@ -98,6 +102,15 @@ struct State {
     engine: RgaEngine,
     texts: BTreeMap<TextId, TextState>,
     journal: VecDeque<JournalEntry>,
+    /// The bytes the retained journal encodes to. Compaction subtracts what it evicts, so the
+    /// health surface reports the tail's size without walking the queue.
+    journal_bytes: u64,
+    /// The last version a client was told was stored. A restart restores exactly this position.
+    durable_version: u64,
+    /// Bytes the reader dropped when the room opened because they did not form a complete record.
+    torn_tail: u64,
+    /// Monotonic counters since the room was opened; the health surface renders them.
+    counters: Counters,
     /// The log behind the journal, when the room was opened on a path. Without it the room lives
     /// in memory only, as a test relay and an embedder that persists elsewhere choose.
     store: Option<Durable>,
@@ -130,6 +143,10 @@ impl State {
             engine: RgaEngine,
             texts: BTreeMap::new(),
             journal: VecDeque::new(),
+            journal_bytes: 0,
+            durable_version: 0,
+            torn_tail: 0,
+            counters: Counters::default(),
             store: None,
         }
     }
@@ -139,7 +156,8 @@ impl State {
     /// a hole is refused rather than served, because a room that cannot prove its sequence would
     /// hand a joiner a tail with a gap.
     fn restore(&mut self, restored: Restored) -> Result<(), String> {
-        if let Some((base, bytes)) = restored.snapshot {
+        let Restored { snapshot, entries, torn_tail } = restored;
+        if let Some((base, bytes)) = snapshot {
             let snapshot = Snapshot::decode(&bytes).ok_or_else(|| "the stored snapshot does not decode".to_owned())?;
             if snapshot.image.version != base {
                 return Err(format!("the stored snapshot is at version {} but its record says {base}", snapshot.image.version));
@@ -150,7 +168,7 @@ impl State {
             self.head = base;
         }
         let mut expected = self.base.saturating_add(1);
-        for (version, bytes) in restored.entries {
+        for (version, bytes) in entries {
             if version != expected {
                 return Err(format!("the log holds version {version} where {expected} would follow"));
             }
@@ -160,10 +178,17 @@ impl State {
                 return Err(format!("the stored set at version {version} names version {}", change.version));
             }
             self.replica.apply_remote(&change).map_err(|error| format!("the stored set at version {version} does not apply: {error}"))?;
-            self.journal.push_back(JournalEntry { version, change });
+            let bytes = bytes.len() as u64;
+            self.journal.push_back(JournalEntry { version, change, bytes });
+            self.journal_bytes = self.journal_bytes.saturating_add(bytes);
             self.head = version;
             expected = expected.saturating_add(1);
         }
+        // A restored room's durable position is the last set the log held; the counter continues
+        // from it. Torn bytes were never a version a client heard, so they are reported, not
+        // replayed.
+        self.durable_version = self.head;
+        self.torn_tail = torn_tail;
         Ok(())
     }
 
@@ -194,7 +219,7 @@ impl State {
     /// handed the compaction snapshot first and then the journal after it; a client inside the
     /// journal just gets the journal. The snapshot is not a version: it carries the compaction
     /// version, and the entries after it keep their own, so compaction never renumbers a set.
-    fn tail(&self, after: u64) -> Result<Vec<Entry>, SessionError> {
+    fn tail(&mut self, after: u64) -> Result<Vec<Entry>, SessionError> {
         if after > self.head {
             return Err(SessionError::SequenceAhead);
         }
@@ -204,6 +229,9 @@ impl State {
         let mut out = Vec::new();
         let mut from = after;
         if after < self.base {
+            // One snapshot image serves a client below the compaction point, however many parts
+            // it travels in: the counter moves once per image, not once per frame.
+            self.counters.snapshots = self.counters.snapshots.saturating_add(1);
             let snapshot = Snapshot::new(self.base_replica.document().image());
             let bytes = snapshot.encode().map_err(|error| SessionError::Invalid(format!("the snapshot does not encode: {error}")))?;
             if bytes.len() <= self.max_snapshot_part {
@@ -345,6 +373,40 @@ impl LiveRelay {
         state.purge_locks();
     }
 
+    /// The room's health: the journal's position, the log behind it, the admitted sessions and
+    /// the counters. One lock spans the read, so the numbers come from one consistent moment
+    /// rather than a set of reads that could straddle a submission.
+    pub fn health(&self) -> Health {
+        let state = self.lock();
+        let store = match &state.store {
+            None => StoreHealth { state: StoreState::Memory, last_durable_version: 0, bytes: 0, torn_tail_bytes: state.torn_tail, reason: None },
+            Some(durable) => StoreHealth {
+                state: if durable.broken.is_some() { StoreState::Broken } else { StoreState::Ok },
+                last_durable_version: state.durable_version,
+                bytes: durable.store.len(),
+                torn_tail_bytes: state.torn_tail,
+                reason: durable.broken.clone(),
+            },
+        };
+        Health {
+            version: crate::health::VERSION,
+            contract: crate::health::CONTRACT_VERSION,
+            rooms: 1,
+            clients: state.sessions.len(),
+            journal: JournalHealth { head: state.head, base: state.base, entries: state.journal.len(), bytes: state.journal_bytes },
+            store,
+            counters: state.counters,
+        }
+    }
+
+    /// Record one call the transport answered with a named error. The transport calls it once per
+    /// error reply, so `refusals` counts what a client actually saw refused and not every internal
+    /// refusal of an offer an embedder caught.
+    pub fn refused(&self) {
+        let mut state = self.lock();
+        state.counters.refusals = state.counters.refusals.saturating_add(1);
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -456,6 +518,16 @@ impl Session for LiveRelay {
             Some(held) => return Err(SessionError::Locked { scope, holder: PeerId::new(held.session.as_str()) }),
             None => return Err(SessionError::LockRequired(scope)),
         }
+        // A room whose log stopped taking writes refuses before it authors anything: the replica
+        // must not run ahead of the last stored version, or a restart would replay to a position
+        // the acknowledged sequence never reached.
+        if let Some(durable) = &state.store
+            && let Some(message) = &durable.broken
+        {
+            return Err(SessionError::Invalid(format!(
+                "the journal is not writable ({message}); restart the room to recover the last stored version"
+            )));
+        }
         // The relay is the document's version authority: the next ordered position is its own
         // counter, never the replica's guess, and the set is authored at exactly that version.
         let version = state.head.saturating_add(1);
@@ -470,17 +542,17 @@ impl Session for LiveRelay {
         // first, so a restart replays exactly what was acknowledged and never a set it missed.
         let encoded = serde_json::to_vec(&change).map_err(|error| SessionError::Invalid(format!("version {version} does not encode: {error}")))?;
         if let Some(durable) = &mut state.store {
-            if let Some(message) = &durable.broken {
-                return Err(SessionError::Invalid(format!(
-                    "the journal is not writable ({message}); restart the room to recover the last stored version"
-                )));
-            }
             if let Err(error) = durable.store.append(version, &encoded) {
                 durable.broken = Some(error.to_string());
                 return Err(SessionError::Invalid(format!("version {version} was not stored: {error}")));
             }
+            state.counters.appends = state.counters.appends.saturating_add(1);
+            state.durable_version = version;
         }
-        state.journal.push_back(JournalEntry { version, change });
+        let bytes = encoded.len() as u64;
+        state.journal.push_back(JournalEntry { version, change, bytes });
+        state.journal_bytes = state.journal_bytes.saturating_add(bytes);
+        state.counters.completions = state.counters.completions.saturating_add(1);
         // Compact from the front: apply each evicted set to the base replica so the relay keeps a
         // snapshot of the compacted state, and advance the base to that set's version. The base
         // replica moves one set at a time, so a snapshot's document and its version agree.
@@ -489,6 +561,7 @@ impl Session for LiveRelay {
             let Some(evicted) = state.journal.pop_front() else {
                 break;
             };
+            state.journal_bytes = state.journal_bytes.saturating_sub(evicted.bytes);
             state
                 .base_replica
                 .apply_remote(&evicted.change)
@@ -498,6 +571,7 @@ impl Session for LiveRelay {
         }
         state.head = version;
         if compacted {
+            state.counters.compactions = state.counters.compactions.saturating_add(1);
             // The stored snapshot stays paired with its version and the retained journal follows
             // it. A rewrite that fails leaves the previous log in place: every set after it was
             // appended and still replays, so the compaction is an optimisation, not a promise, and
