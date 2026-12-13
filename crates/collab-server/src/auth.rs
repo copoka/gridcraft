@@ -106,6 +106,19 @@ pub fn verify(token: &str, secret: &[u8], now: u64, document: &str) -> Result<Cl
     Ok(Claims { sub: claims.sub, app: claims.app, doc: claims.doc, role, sid: claims.sid, exp: claims.exp })
 }
 
+/// The document a token claims, read without checking the signature. A listener that serves more
+/// than one room uses it to pick the room before it verifies; [`verify`] still has to accept the
+/// token against that document, so the choice never widens what the token may reach.
+pub fn document_of(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Doc {
+        doc: String,
+    }
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Doc>(&bytes).ok().map(|raw| raw.doc)
+}
+
 /// Sign claims for a host or a test; real issuance stays with the cabinet.
 pub fn sign(claims: &Claims, secret: &[u8]) -> Result<String, AuthError> {
     let header = serde_json::to_vec(&RawHeader { alg: "HS256", typ: "JWT" }).map_err(|_| AuthError::new("encode", "the header does not encode"))?;

@@ -150,6 +150,18 @@ pub struct Health {
 }
 
 impl Health {
+    /// One room's view for a listener's aggregate answer: the same JSON without the fields that
+    /// describe the listener (`version`, `contract`, `rooms`), which the aggregate prints once.
+    pub fn room_view(&self) -> Value {
+        let mut value = self.json();
+        if let Some(map) = value.as_object_mut() {
+            map.remove("version");
+            map.remove("contract");
+            map.remove("rooms");
+        }
+        value
+    }
+
     /// `degraded` when the log stopped taking writes, `ok` otherwise. A memory room is `ok`: it
     /// never promised durability.
     pub fn status(&self) -> Status {
@@ -265,6 +277,128 @@ pub fn serves(target: &str) -> bool {
     matches!(target.split('?').next().unwrap_or(target), "/healthz" | "/metrics")
 }
 
+/// The per-room form of a health route: `(/healthz, id)` or `(/metrics, id)`.
+fn room_route(target: &str) -> Option<(&'static str, String)> {
+    let path = target.split('?').next().unwrap_or(target);
+    for (prefix, route) in [("/healthz/", "/healthz"), ("/metrics/", "/metrics")] {
+        if let Some(id) = path.strip_prefix(prefix)
+            && !id.is_empty()
+            && !id.contains('/')
+        {
+            return Some((route, id.to_owned()));
+        }
+    }
+    None
+}
+
+/// Whether the transport should answer this target before any upgrade: the aggregate routes or a
+/// room's own.
+pub fn serves_any(target: &str) -> bool {
+    serves(target) || room_route(target).is_some()
+}
+
+/// Answer a health or metrics `GET` for one room or for the whole registry. With one room the
+/// answer is exactly [`answer`]'s, so a single-room host reads the body it always did; with
+/// several, `/healthz` names each room under `room` and `/metrics` labels every gauge with it.
+/// `/healthz/<id>` and `/metrics/<id>` answer that one room, and an unknown room is a 404.
+pub fn answer_rooms(rooms: &[(String, Health)], method: &str, target: &str) -> Option<Reply> {
+    if let Some((route, id)) = room_route(target) {
+        if method != "GET" {
+            return Some(method_only());
+        }
+        let Some((_, health)) = rooms.iter().find(|(room, _)| room == &id) else {
+            return Some(Reply { status: 404, content_type: "text/plain; charset=utf-8", body: format!("no room `{id}` on this listener\n") });
+        };
+        return answer(health, method, route);
+    }
+    if !serves(target) {
+        return None;
+    }
+    if method != "GET" {
+        return Some(method_only());
+    }
+    if rooms.len() == 1 {
+        return answer(&rooms[0].1, method, target);
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    Some(match path {
+        "/healthz" => {
+            let degraded = rooms.iter().any(|(_, health)| health.status() == Status::Degraded);
+            let status = if degraded { 503 } else { 200 };
+            Reply { status, content_type: "application/json", body: aggregate_json(rooms).to_string() }
+        }
+        _ => Reply { status: 200, content_type: "text/plain; version=0.0.4; charset=utf-8", body: aggregate_metrics(rooms) },
+    })
+}
+
+fn method_only() -> Reply {
+    Reply { status: 405, content_type: "text/plain; charset=utf-8", body: "the health surface answers GET only\n".to_owned() }
+}
+
+/// The JSON `/healthz` answers for a multi-room listener: the totals once, then each room's view.
+fn aggregate_json(rooms: &[(String, Health)]) -> Value {
+    let degraded = rooms.iter().any(|(_, health)| health.status() == Status::Degraded);
+    let clients: usize = rooms.iter().map(|(_, health)| health.clients).sum();
+    let texts: usize = rooms.iter().map(|(_, health)| health.texts).sum();
+    let mut each = serde_json::Map::new();
+    for (id, health) in rooms {
+        each.insert(id.clone(), health.room_view());
+    }
+    json!({
+        "status": if degraded { "degraded" } else { "ok" },
+        "version": VERSION,
+        "contract": CONTRACT_VERSION,
+        "rooms": rooms.len(),
+        "clients": clients,
+        "texts": texts,
+        "room": Value::Object(each),
+    })
+}
+
+/// The Prometheus text `/metrics` answers for several rooms: the totals once, then each room's
+/// gauges and counters under a `room` label.
+fn aggregate_metrics(rooms: &[(String, Health)]) -> String {
+    let up = if rooms.iter().any(|(_, health)| health.status() == Status::Degraded) { 0 } else { 1 };
+    let clients: usize = rooms.iter().map(|(_, health)| health.clients).sum();
+    let texts: usize = rooms.iter().map(|(_, health)| health.texts).sum();
+    let mut out = String::new();
+    let _ = writeln!(out, "# TYPE gridcraft_relay_up gauge");
+    let _ = writeln!(out, "gridcraft_relay_up {up}");
+    let _ = writeln!(out, "gridcraft_relay_version_info{{version=\"{VERSION}\",contract=\"{CONTRACT_VERSION}\"}} 1");
+    let _ = writeln!(out, "# TYPE gridcraft_relay_rooms gauge");
+    let _ = writeln!(out, "gridcraft_relay_rooms {}", rooms.len());
+    let _ = writeln!(out, "gridcraft_relay_clients {clients}");
+    let _ = writeln!(out, "gridcraft_relay_texts {texts}");
+    for (id, health) in rooms {
+        let room = label(id);
+        let room_up = if health.status() == Status::Degraded { 0 } else { 1 };
+        let store_ok = if health.store.state == StoreState::Broken { 0 } else { 1 };
+        let _ = writeln!(out, "gridcraft_relay_room_up{{room=\"{room}\"}} {room_up}");
+        let _ = writeln!(out, "gridcraft_relay_room_clients{{room=\"{room}\"}} {}", health.clients);
+        let _ = writeln!(out, "gridcraft_relay_room_texts{{room=\"{room}\"}} {}", health.texts);
+        let _ = writeln!(out, "gridcraft_relay_room_head_version{{room=\"{room}\"}} {}", health.journal.head);
+        let _ = writeln!(out, "gridcraft_relay_room_durable_version{{room=\"{room}\"}} {}", health.store.last_durable_version);
+        let _ = writeln!(out, "gridcraft_relay_room_store_ok{{room=\"{room}\"}} {store_ok}");
+        let _ = writeln!(out, "gridcraft_relay_room_refusals_total{{room=\"{room}\"}} {}", health.counters.refusals);
+    }
+    out
+}
+
+/// Escape one label value so a document that carries a quote or a backslash cannot break the
+/// scrape's syntax.
+fn label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Answer a health or metrics `GET`; `None` when the target is not one of the two routes, so the
 /// caller falls through to the WebSocket upgrade.
 pub fn answer(health: &Health, method: &str, target: &str) -> Option<Reply> {
@@ -293,6 +427,7 @@ pub fn answer(health: &Health, method: &str, target: &str) -> Option<Reply> {
 pub fn render(reply: &Reply) -> String {
     let reason = match reply.status {
         200 => "OK",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         503 => "Service Unavailable",
         _ => "Unknown",

@@ -23,6 +23,7 @@ use crate::auth::{self, Claims};
 use crate::changes;
 use crate::protocol::{self, Call, Reply, Request, Response, Resume};
 use crate::relay::LiveRelay;
+use crate::rooms::Rooms;
 use crate::wire::{read_frame, read_head, write_frame};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -33,33 +34,45 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind a loopback listener and serve `relay` until the handle is dropped or shut down.
+    /// Bind a loopback listener and serve `relay` until the handle is dropped or shut down. One
+    /// relay is one room; a listener that holds several uses [`Server::serve_rooms`].
     pub fn serve(relay: LiveRelay, document: DocumentId, secret: Vec<u8>) -> std::io::Result<Server> {
+        let rooms = Rooms::new().with(document.as_str().to_owned(), Arc::new(relay));
+        Server::serve_rooms(rooms, secret)
+    }
+
+    /// Bind one loopback listener and serve every room in `rooms`. The address and port are shared;
+    /// a connection picks its room at the handshake (a path segment) or from its first frame (the
+    /// token's document, or the session a resume names), and everything after that stays in that
+    /// one room. A room removed from the registry stops taking new connections and probes while
+    /// the rooms beside it keep serving.
+    pub fn serve_rooms(rooms: Rooms, secret: Vec<u8>) -> std::io::Result<Server> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let relay = Arc::new(relay);
         let secret = Arc::new(secret);
-        let document = Arc::new(document.as_str().to_owned());
-        // Guest sids that have redeemed an invite. Keyed by the stable sid derived from the key,
-        // so a reconnect under the same link keeps its admission and an unopened key cannot join.
-        let opened: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        // Guest sids that have redeemed an invite, keyed by the room and the stable sid derived
+        // from the key, so a reconnect under the same link keeps its admission and an unopened key
+        // cannot join. The room is part of the key: a redemption in one room does not admit a
+        // fresh join in another.
+        let opened: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new(BTreeSet::new()));
         // Change-set parts held between messages. A set large enough to need them is applied
-        // once, when its last part lands, so it takes one version like any other set.
+        // once, when its last part lands, so it takes one version like any other set. The room is
+        // part of the key, because two rooms mint session ids from their own counters.
         let pending: Arc<Mutex<Submissions>> = Arc::new(Mutex::new(Submissions::default()));
         let flag = shutdown.clone();
         thread::Builder::new().name("gridcraft-collab-server".into()).spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (relay, secret, document, opened) = (relay.clone(), secret.clone(), document.clone(), opened.clone());
+                        let (rooms, secret, opened) = (rooms.clone(), secret.clone(), opened.clone());
                         let pending = pending.clone();
                         let _ = thread::Builder::new().name("gridcraft-collab-link".into()).spawn(move || {
                             if let Ok(probe) = stream.try_clone()
-                                && let Ok(claims) = handshake(probe, &relay, &secret, &document)
+                                && let Ok((claims, fixed)) = handshake(probe, &rooms, &secret)
                             {
-                                links(stream, &relay, &claims, &opened, &pending);
+                                links(stream, &rooms, fixed.as_deref(), &claims, &opened, &pending);
                             }
                         });
                     }
@@ -74,6 +87,11 @@ impl Server {
     pub fn url(&self) -> String {
         format!("ws://{}/", self.addr)
     }
+
+    /// The URL a client dials to join `room` on this listener.
+    pub fn room_url(&self, room: &str) -> String {
+        format!("ws://{}/room/{room}", self.addr)
+    }
 }
 
 impl Drop for Server {
@@ -82,7 +100,13 @@ impl Drop for Server {
     }
 }
 
-fn handshake(mut stream: TcpStream, relay: &LiveRelay, secret: &[u8], document: &str) -> Result<Claims, ()> {
+/// Read the request head, answer a health probe, verify the token and fix the room the connection
+/// will use. A path segment (`/room/<id>` or `/<id>`) names the room up front and must agree with
+/// the token's document; with no path the room is left open for the first frame to select, and the
+/// token's document is what a stateless cabinet token uses. A guest is an invite key, not a JWT, so
+/// it must name its room in the path. Returns the claims and the path-selected room, if there was
+/// one.
+fn handshake(mut stream: TcpStream, rooms: &Rooms, secret: &[u8]) -> Result<(Claims, Option<String>), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let head = read_head(&mut stream).map_err(|_| ())?;
     let mut lines = head.lines();
@@ -90,10 +114,10 @@ fn handshake(mut stream: TcpStream, relay: &LiveRelay, secret: &[u8], document: 
     let mut parts = request.split_whitespace();
     let (Some(method), Some(target), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return Err(()) };
     // The health surface is a plain GET, not an upgrade: answer it and close, so a probe costs no
-    // token and never becomes a session. The room is read only when the route matches, so an
-    // upgrade does not take the relay's lock for a snapshot nobody asked for.
-    if crate::health::serves(target)
-        && let Some(reply) = crate::health::answer(&relay.health(), method, target)
+    // token and never becomes a session. The rooms are read only when the route matches, so an
+    // upgrade does not take every relay's lock for a snapshot nobody asked for.
+    if crate::health::serves_any(target)
+        && let Some(reply) = crate::health::answer_rooms(&rooms.health(), method, target)
     {
         let _ = write_head(&mut stream, &crate::health::render(&reply));
         return Err(());
@@ -111,23 +135,47 @@ fn handshake(mut stream: TcpStream, relay: &LiveRelay, secret: &[u8], document: 
         let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Err(());
     };
-    let claims = match auth::verify(&token, secret, now_seconds(), document) {
+    // A path-selected room is the document the token must name. With one room and no path, that
+    // room is the document too, so a token for another document is refused exactly as before.
+    // With several rooms and no path, the token's own document is verified and the first frame
+    // picks the room (its document, or the session it resumes).
+    let fixed = crate::rooms::room_of(target);
+    let single = if rooms.len() == 1 { rooms.ids().into_iter().next() } else { None };
+    let document = match &fixed {
+        Some(id) => id.clone(),
+        None => single.clone().unwrap_or_else(|| auth::document_of(&token).unwrap_or_default()),
+    };
+    let claims = match auth::verify(&token, secret, now_seconds(), &document) {
         Ok(claims) => claims,
         // A token that is not a cabinet JWT may be an invite key: a guest presents the link
-        // itself, with no account. The preview names the document and the access it grants.
-        Err(_) => match guest_claims(relay, &token, document) {
-            Some(claims) => claims,
-            None => {
+        // itself, with no account. The preview fixes the document; with a path the key must match
+        // that room, and with no path (one room, or a dozen) the room whose preview it is admits it.
+        Err(_) => {
+            let Some(claims) = guest_claims_in(rooms, &token, fixed.as_deref().or(single.as_deref())) else {
                 let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return Err(());
-            }
-        },
+            };
+            claims
+        }
     };
+    // A path and a token that name different documents would let one connection straddle two
+    // rooms; refuse it instead of picking one. A path to a room this listener does not serve is a
+    // 404 before any upgrade.
+    if let Some(id) = &fixed {
+        if id != &claims.doc {
+            let _ = write_head(&mut stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Err(());
+        }
+        if rooms.get(id).is_none() {
+            let _ = write_head(&mut stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Err(());
+        }
+    }
     let accept = STANDARD.encode(Sha1::digest(format!("{key}{GUID}").as_bytes()));
     let response = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     write_head(&mut stream, &response).map_err(|_| ())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    Ok(claims)
+    Ok((claims, fixed))
 }
 
 /// Resolve an invite key into guest claims. The key is a capability, so the connection names no
@@ -152,6 +200,23 @@ fn guest_claims(relay: &LiveRelay, key: &str, document: &str) -> Option<Claims> 
     })
 }
 
+/// Resolve an invite key against the room that holds it. With `only` set (a path, or the one room
+/// of a single-room listener) that room is tried; otherwise every room is previewed — a preview
+/// consumes nothing — and the first whose document the key names admits the guest.
+fn guest_claims_in(rooms: &Rooms, key: &str, only: Option<&str>) -> Option<Claims> {
+    let candidates = match only {
+        Some(document) => vec![document.to_owned()],
+        None => rooms.ids(),
+    };
+    for document in candidates {
+        let Some(relay) = rooms.get(&document) else { continue };
+        if let Some(claims) = guest_claims(&relay, key, &document) {
+            return Some(claims);
+        }
+    }
+    None
+}
+
 fn write_head(stream: &mut TcpStream, head: &str) -> std::io::Result<()> {
     stream.write_all(head.as_bytes())
 }
@@ -171,14 +236,24 @@ fn now_seconds() -> u64 {
     0
 }
 
-fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mutex<BTreeSet<String>>, pending: &Mutex<Submissions>) {
+fn links(
+    mut stream: TcpStream,
+    rooms: &Rooms,
+    fixed: Option<&str>,
+    claims: &Claims,
+    opened: &Mutex<BTreeSet<(String, String)>>,
+    pending: &Mutex<Submissions>,
+) {
+    // The room is fixed by the path at the handshake, or by the first frame here. Once fixed it
+    // never changes for this connection, so a later call cannot reach a neighbour.
+    let mut room: Option<(String, Arc<LiveRelay>)> = fixed.and_then(|id| rooms.get(id).map(|relay| (id.to_owned(), relay)));
     loop {
         match read_frame(&mut stream, true) {
             Ok(Some((0x1 | 0x2, payload))) => {
                 let Ok(text) = std::str::from_utf8(&payload) else { break };
                 let Ok(request) = serde_json::from_str::<Request>(text) else { break };
                 let mut broken = false;
-                for response in expand(dispatch(relay, claims, request, opened, pending)) {
+                for response in expand(dispatch_rooms(rooms, &mut room, claims, request, opened, pending)) {
                     let Ok(bytes) = serde_json::to_vec(&response) else {
                         broken = true;
                         break;
@@ -204,6 +279,73 @@ fn links(mut stream: TcpStream, relay: &LiveRelay, claims: &Claims, opened: &Mut
             Ok(Some(_)) | Ok(None) => {}
             Err(_) => break,
         }
+    }
+}
+
+/// Route one request to its room, selecting the room on the first frame when the path named none.
+/// Selection prefers the token's own document, then the session a resume names (it is unforgeable
+/// and bound to this connection's `sid`), then the document the call itself names. After a room is
+/// chosen, a call for another document is a named `wrong_doc` refusal, not a hop.
+fn dispatch_rooms(
+    rooms: &Rooms,
+    room: &mut Option<(String, Arc<LiveRelay>)>,
+    claims: &Claims,
+    request: Request,
+    opened: &Mutex<BTreeSet<(String, String)>>,
+    pending: &Mutex<Submissions>,
+) -> Response {
+    let id = request.id;
+    if let Some(document) = request.call.document()
+        && let Some((held, _)) = &*room
+        && document != held
+    {
+        return failed(id, "wrong_doc", "the request is for another document");
+    }
+    let (room_id, relay) = match &*room {
+        Some((held, relay)) => (held.clone(), relay.clone()),
+        None => match resolve_room(rooms, claims, &request) {
+            Some(selected) => {
+                *room = Some(selected.clone());
+                selected
+            }
+            None => {
+                return failed(id, "wrong_doc", "no room on this listener serves this document");
+            }
+        },
+    };
+    dispatch(&relay, &room_id, claims, request, opened, pending)
+}
+
+/// The room a connection's first frame points at when the path named none: the token's own
+/// document when this listener serves it, else the one room that admits the session the frame
+/// resumes (the session is bound to this connection's `sid`, so it is unforgeable). Two rooms
+/// admitting the same session is ambiguity, and ambiguity is a refusal; a plain document on the
+/// wire never selects a room, so a token scoped to one document cannot reach another.
+fn resolve_room(rooms: &Rooms, claims: &Claims, request: &Request) -> Option<(String, Arc<LiveRelay>)> {
+    if let Some(relay) = rooms.get(&claims.doc) {
+        return Some((claims.doc.clone(), relay));
+    }
+    let session = resumed_session(&request.call)?;
+    let session = SessionId::new(session.to_owned());
+    let mut found: Option<(String, Arc<LiveRelay>)> = None;
+    for id in rooms.ids() {
+        if let Some(relay) = rooms.get(&id)
+            && relay.admits(&session, &claims.sid)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((id, relay));
+        }
+    }
+    found
+}
+
+/// The session a `Join` would resume, if the call resumes one.
+fn resumed_session(call: &Call) -> Option<&str> {
+    match call {
+        Call::Join { resume: Resume::Session { session }, .. } => Some(session),
+        _ => None,
     }
 }
 
@@ -279,11 +421,12 @@ fn split_parts(entries: Vec<protocol::EntryDto>) -> (Vec<Reply>, Vec<protocol::E
 /// version instead of applying the set a second time.
 #[derive(Default)]
 struct Submissions {
-    open: BTreeMap<(String, String), changes::Assembler>,
+    open: BTreeMap<(String, String, String), changes::Assembler>,
 }
 
 /// One part as a client names it, gathered from the call so the collector keeps a short signature.
 struct PartSubmission {
+    room: String,
     session: SessionId,
     change: String,
     index: u32,
@@ -303,7 +446,7 @@ fn submit_part(
     pending: &Mutex<Submissions>,
     part: PartSubmission,
 ) -> Result<Reply, (&'static str, String)> {
-    let PartSubmission { session, change, index, total, payload } = part;
+    let PartSubmission { room, session, change, index, total, payload } = part;
     let session = &session;
     // A part above the part limit, or a set above the submission budget, is refused by name: the
     // sender keeps its connection and reads why, instead of the socket dying mid-frame.
@@ -311,7 +454,7 @@ fn submit_part(
     if slice.len() > changes::MAX_PART_BYTES {
         return Err(("too_large", format!("a change-set part is {} bytes, above the {} byte part limit", slice.len(), changes::MAX_PART_BYTES)));
     }
-    let key = (session.as_str().to_owned(), change.clone());
+    let key = (room, session.as_str().to_owned(), change.clone());
     if let Some(sequence) = relay.landed(sid, &change) {
         return Ok(Reply::Part { change, index, total, sequence: Some(sequence) });
     }
@@ -351,15 +494,22 @@ fn submit_part(
     }
 }
 
-fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex<BTreeSet<String>>, pending: &Mutex<Submissions>) -> Response {
+fn dispatch(
+    relay: &LiveRelay,
+    room: &str,
+    claims: &Claims,
+    request: Request,
+    opened: &Mutex<BTreeSet<(String, String)>>,
+    pending: &Mutex<Submissions>,
+) -> Response {
     let id = request.id;
     if let Some(document) = request.call.document()
-        && document != claims.doc.as_str()
+        && document != room
     {
         relay.refused();
         return failed(id, "wrong_doc", "the request is for another document");
     }
-    let document = DocumentId::new(claims.doc.clone());
+    let document = DocumentId::new(room.to_owned());
     if let Some(session) = request.call.session()
         && !relay.admits(&SessionId::new(session), &claims.sid)
     {
@@ -378,7 +528,7 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
     // already-admitted session passes, because `admits` proves the sid.
     if claims.is_guest()
         && matches!(&request.call, Call::Join { resume: Resume::New, .. })
-        && !opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&claims.sid)
+        && !opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(room.to_owned(), claims.sid.clone()))
     {
         relay.refused();
         return failed(id, "forbidden", "open the invite before joining a fresh session");
@@ -413,15 +563,20 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
         }),
         Call::SubmitPart { session, change, index, total, payload, .. } => {
             let session = SessionId::new(session);
-            editor(relay, &session, "send a change set")
-                .and_then(|()| submit_part(relay, &document, &claims.sid, pending, PartSubmission { session, change, index, total, payload }))
+            editor(relay, &session, "send a change set").and_then(|()| {
+                submit_part(relay, &document, &claims.sid, pending, PartSubmission { room: room.to_owned(), session, change, index, total, payload })
+            })
         }
         Call::Leave { session, .. } => {
             // A session that leaves drops the parts it had not finished: they were never
             // applied, so nothing is lost and the memory goes back.
             let done = Session::leave(relay, &document, &SessionId::new(session.clone()));
             if done.is_ok() {
-                pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).open.retain(|(owner, _), _| owner != &session);
+                pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .open
+                    .retain(|(owner_room, owner, _), _| owner_room != room || owner != &session);
             }
             done.map(|()| Reply::Done).map_err(|error| (protocol::error_kind(&error), error.to_string()))
         }
@@ -467,10 +622,10 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
                 };
                 // An invite for one document cannot redeem into another: the guest's connection
                 // is fixed to the preview's document.
-                if grant.document.as_str() != claims.doc {
+                if grant.document.as_str() != room {
                     return Err(craft_live::InviteError::Absent);
                 }
-                opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(claims.sid.clone());
+                opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((room.to_owned(), claims.sid.clone()));
                 Ok(Reply::Opened { replayed, grant: protocol::grant_out(&grant) })
             })
             .map_err(|error| (protocol::invite_error_kind(&error), error.to_string())),
