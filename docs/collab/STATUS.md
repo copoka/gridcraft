@@ -1180,3 +1180,36 @@ measured): 10/10 steps, 5 763 tests, 0 failed, 5 skipped, parity 282/296. Pushed
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) healthcheck and metrics on
 the relay; (d) text-state durability and the submission name table across a restart.
+
+## 78. The relay's health and its counters (2026-12-13)
+Queue item (c) is behaviour: a host reads the room without a client, and a broken log is a status
+code, not a silence. Truth `collab/integration`, pin `269f4327` untouched.
+
+- **Surface.** `crates/collab-server/src/health.rs`: `/healthz` answers a plain `GET` with JSON —
+  `status`, crate `version`, cabinet `contract` (`"1"`), `rooms`, `clients`, the `journal` (`head`,
+  `base`, retained `entries`, `bytes`) and the `store` (`state` = `ok`/`broken`/`memory`,
+  `last_durable_version`, `bytes`, `torn_tail_bytes`, `reason`); `/metrics` renders the same numbers
+  as Prometheus text. Both answer before the WebSocket upgrade, carry no token, GET only (405 else).
+- **Counters.** `appends` (durable records written), `completions` (sets that took a version),
+  `snapshots` (images served below the compaction point, one per image however many parts),
+  `compactions`, `refusals` (calls the transport answered with a named error). A restart starts
+  them clean; `last_durable_version` bridges it and `torn_tail_bytes` reports what the reader dropped.
+- **Store refusal.** `Store` tracks the byte length it wrote and compares the file before each
+  append, so a writer the relay does not know about is `StoreError::Changed`, a named refusal. The
+  broken flag is checked before the replica authors, so the document never moves ahead of the stored
+  counter; `health` turns `degraded` (503) while reads are served, and a restart drops the foreign
+  tail and comes back healthy.
+- **Tests.** Server integration 41 (36 before; five health cases: values and a scrape, a memory
+  room, a counted refusal, a foreign write that degrades and restarts, a torn tail over a restart);
+  crate unit 19 (11 before). **Limits.** Counters are process-local and `rooms` is 1 for one relay;
+  a host-wide registry over one listener is not built yet.
+
+Gate: `cargo xtask ci` on `agents` (font/i18n pins, `umask 022`, `-j 4`, runner capped at 8
+threads): 10/10 steps, 5 776 tests, 0 failed, 5 skipped, parity 282/296. A first run stopped on the
+wall-clock `gridcraft-math::gate` case at load ~114 (19.5 s against its 15 s bound); it passed alone
+and the rerun is the green one. Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`,
+`.github`, pin untouched; main still `607466fa`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) done — health and metrics;
+(d) text-state durability and the submission name table across a restart; (e) a room registry over
+one listener if several documents share a host.

@@ -472,3 +472,12 @@ unknown key/id refusal.
     text state and the invites/grants registries stay process-local, and a client's unacknowledged
     submission is not de-duplicated by name across a restart (the transport's table is in memory):
     both are named limits, and persisting text needs the contract to expose its state.
+13. ~~Give the relay a healthcheck and metrics.~~ Done in increment 28: `crates/collab-server/src/health.rs`
+    answers plain `GET /healthz` (JSON: status, version, contract, room and client counts, journal
+    and store state, last durable version) and `GET /metrics` (Prometheus text) on the relay's
+    listener, before the WebSocket upgrade and behind no token. The relay keeps appends,
+    completions, snapshots, compactions and refusals counters; `Store` tracks the byte length it
+    wrote, so a writer it does not know about is a named refusal and the room answers `degraded`
+    with a 503 until a restart drops the foreign tail. The counters are process-local, and a
+    host-wide room registry under one listener is the next step only if the cabinet serves several
+    documents from one process.
