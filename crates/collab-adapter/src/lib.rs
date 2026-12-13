@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
-use gridcraft_calc::{Calc, Key};
+use gridcraft_calc::{Calc, Edit, Key};
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust;
@@ -849,6 +849,9 @@ impl Document {
         let mut keys = self.keys.clone();
         let mut changed = Vec::new();
         let mut structural = false;
+        // The structural edit as recalculation sees it, when the set is one: the graph then
+        // follows the cells instead of being rebuilt from every formula.
+        let mut moves = Vec::new();
         for op in ops {
             match op {
                 Op::Cell { sheet, at, input } => {
@@ -918,26 +921,44 @@ impl Document {
                     let index = sheet_index(&keys, *sheet)?;
                     rename_sheet(&mut wb, *sheet, index, name)?;
                     structural = true;
+                    // A rename moves no cell and no sheet index: the references were rewritten to
+                    // resolve to the very same areas, so there is nothing to recalculate.
                 }
                 Op::AddSheet { key, name } => {
                     add_sheet(&mut wb, &mut keys, *key, name)?;
                     structural = true;
+                    moves.push(Edit::SheetAdded);
                 }
                 Op::InsertLines { sheet, axis, at, count } => {
+                    let index = sheet_index(&keys, *sheet)?;
                     insert_lines(&mut wb, &keys, *sheet, *axis, *at, *count)?;
                     structural = true;
+                    moves.push(Edit::Lines { sheet: index, axis: axis.adjust(), at: *at, count: *count, insert: true });
                 }
                 Op::DeleteLines { sheet, axis, at, count } => {
+                    let index = sheet_index(&keys, *sheet)?;
                     delete_lines(&mut wb, &keys, *sheet, *axis, *at, *count)?;
                     structural = true;
+                    // Deleting past the last line removes up to the end of the sheet, as the sheet
+                    // does; the graph follows the same clamped count.
+                    let count = (*count).min(axis.limit().saturating_sub(*at));
+                    moves.push(Edit::Lines { sheet: index, axis: axis.adjust(), at: *at, count, insert: false });
                 }
                 Op::DeleteSheet { sheet } => {
+                    let index = sheet_index(&keys, *sheet)?;
                     delete_sheet(&mut wb, &mut keys, *sheet)?;
                     structural = true;
+                    moves.push(Edit::SheetRemoved { index });
                 }
                 Op::MoveSheet { sheet, to } => {
+                    let index = sheet_index(&keys, *sheet)?;
+                    let len = keys.len();
+                    let at = (*to as usize).min(len.saturating_sub(1));
                     move_sheet(&mut wb, &mut keys, *sheet, *to)?;
                     structural = true;
+                    if at != index {
+                        moves.push(Edit::SheetMoved { from: index, to: at });
+                    }
                 }
                 Op::RestoreCell { sheet, at, cell, picture } => {
                     let index = sheet_index(&keys, *sheet)?;
@@ -968,14 +989,24 @@ impl Document {
                 }
             }
         }
-        if structural || self.calc.is_none() {
+        if self.calc.is_none() {
             recalc_all(&mut self.calc, &mut wb);
-        } else {
-            // A content set writes cells; the graph already holds every formula, so the changed
-            // cells and what reads them are what the calculation owes. A structural set moved the
-            // formulas themselves, so it rebuilds the graph as it always has.
+        } else if moves.is_empty() {
+            // Nothing moved: a content set writes cells, and a merge or a rename changes cells or
+            // names in place. The graph already holds every formula, so the changed cells and what
+            // reads them are what the calculation owes.
             let keys_changed: Vec<Key> = changed.iter().filter_map(|(sheet, at)| sheet_index(&keys, *sheet).ok().map(|index| (index, *at))).collect();
             recalc_changed(&mut self.calc, &mut wb, &keys_changed);
+        } else if ops.len() == 1 && moves.len() == 1 {
+            // The set is one structural edit: the graph follows the cells, so the formulas outside
+            // the move keep their nodes. A set that both moves and writes cells is left to the
+            // wholesale pass, which is also the safety net for a spilled sheet.
+            let patched = self.calc.as_mut().is_some_and(|calc| calc.restructure(&mut wb, moves[0]));
+            if !patched {
+                recalc_all(&mut self.calc, &mut wb);
+            }
+        } else {
+            recalc_all(&mut self.calc, &mut wb);
         }
         self.wb = wb;
         self.keys = keys;

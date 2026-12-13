@@ -536,8 +536,9 @@ unknown key/id refusal.
     set pays.
 18. Recalculate a content set, not the workbook. Done in increment 42: the `Calc` graph is kept in
     `Document`, a content set evaluates its own cells and their dependents, and a structural set
-    keeps the wholesale rebuild. The rebuild is still superlinear in the formula count (21–302 ms
-    for 10 000–80 000 formulas) and is now off the typing path; it is the next measured term.
+    keeps the wholesale rebuild. The rebuild was still superlinear in the formula count (21–302 ms
+    for 10 000–80 000 formulas) and off the typing path; increment 43 (below) takes it off the
+    structural path too.
 
 ## 2026-12-13 — the re-pin to the craft-libs #8139/#8201 union head
 
@@ -615,3 +616,52 @@ unknown key/id refusal.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. History, undo
   and the text surface keep their semantics; a content set in the workbook's Manual calc mode now
   evaluates only the formulas it wrote (the engine's rule) where the wholesale pass evaluated all.
+
+## 2026-12-13 — a structural set moves the graph instead of rebuilding it
+
+- **The cost §Next 18 named.** A structural set ran `Calc::recalc_all`: resolve every formula into
+  the dependency graph, then evaluate every formula. Measured on one sheet of 10 000 rows × 10
+  columns with four formula columns (10 000 / 20 000 / 40 000 / 80 000 formulas), the pass costs
+  **34 / 64 / 140 / 314 ms** (insert) and **30 / 72 / 146 / 345 ms** (delete) in the same run. A
+  profiled `rebuild` splits it: the walk over the formulas ~40 ms, the reverse-index build ~40–56
+  ms at 80 000, and the evaluation with its write-back the larger half (~190 ms).
+- **The patch.** `Calc::restructure(wb, Edit)` follows the edit the workbook has already taken.
+  `Edit::{Lines, SheetAdded, SheetRemoved, SheetMoved}` says where the cells went, and the graph's
+  node keys and precedent areas map through `adjust::map_index`/`adjust::map_span` — the very
+  functions that rewrote the references — so a moved formula reads exactly the cells its data moved
+  to and keeps its value. Only what the move can change is evaluated: a range an insertion spans
+  gained lines, a range a deletion overlaps lost cells, a formula whose precedent lines were
+  deleted whole has `#REF!` now and is resolved again from the workbook, every dynamic formula is
+  re-evaluated, and everything that reads any of them follows. A sheet added at the end moves no
+  index, so only the nodes with no precedent at all are resolved again (`=Extra!A1` before `Extra`
+  existed had no area and therefore no edge either). A rename recalculates nothing, and
+  `Merge`/`Unmerge` — structural for the undo image but moving no cell — ride the content path.
+- **Measured after** (`crates/collab-adapter/tests/structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`:
+  the patch and the wholesale pass timed on the *same* edited workbook, one run):
+
+  | formulas | insert patch | insert whole | delete patch | delete whole |
+  |---|---|---|---|---|
+  | 10 000 | 15.2 ms | 34.1 ms | 7.9 ms | 30.3 ms |
+  | 20 000 | 19.0 ms | 64.3 ms | 18.4 ms | 71.7 ms |
+  | 40 000 | 42.0 ms | 139.5 ms | 40.3 ms | 145.7 ms |
+  | 80 000 | 104.1 ms | 313.9 ms | 95.3 ms | 344.5 ms |
+
+  2.2× at the smallest workbook and 3.0–3.6× at the largest; the evaluation is gone, and what is
+  left is the graph's index build (the moved nodes are re-inserted). An added sheet — no index, no
+  cell — costs the edit: **245 ms → 0.8 ms** at 80 000 formulas. The whole apply of an insert at
+  80 000 is 236 ms, of which ~130 ms is the reference rewrite every line edit pays, app or room.
+- **Correctness.** `calc`'s unit case moves a graph through an insertion, a deletion and an added
+  sheet and compares every value with a whole recalculation of the same workbook. `conformance.rs`
+  adds `a_structural_set_follows_the_graph_and_the_commit_agrees`: two sheets holding a reference
+  below the edit, an absolute one, a total spanning the insertion point, `ROWS` of that range, a
+  reference a deletion turns into `#REF!`, an array formula inside the deleted block, a dynamic
+  `INDIRECT` whose text no rewrite touches, `=Extra!A1` before and after the sheet exists, a moved
+  sheet and a rename — after each set both replicas and the `.xlsx` commit, recalculated on the way
+  in, agree on all 800 cells.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+  `Calc::recalc_all` stays the safety net: a snapshot, the first set of an uncalculated document, a
+  sheet whose spill areas a line edit moved (the model moves cells, not the recorded spill area, so
+  that sheet is laid out again whole), a set that both moves and writes, and an image restore.
+- **Next.** The patch still builds the reverse index from the moved nodes (≈40–56 ms at 80 000);
+  shifting the indexes in place is the next term, and the reference rewrite of a line edit (~130 ms
+  at 80 000) is behind it.

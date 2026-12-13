@@ -1762,3 +1762,132 @@ fn a_warm_content_set_recalculates_its_own_group_and_the_commit_agrees() {
         assert_eq!(cat.value(key(0), a1), bob.value(key(0), a1), "{a1} is the same on the peer");
     }
 }
+
+/// Every cell of a document as a replica holds it: the whole grid of four sheets, so a stale value
+/// anywhere is compared, not only the cells the test names.
+fn grid(replica: &Replica) -> Vec<Option<Value>> {
+    let mut out = Vec::new();
+    for sheet in 0..4u64 {
+        for row in 0..20u32 {
+            for col in 0..10u32 {
+                let at = CellRef::new(row, col).a1();
+                out.push(replica.value(key(sheet), &at));
+            }
+        }
+    }
+    out
+}
+
+/// A structural set follows the graph instead of rebuilding it, and what it leaves agrees with a
+/// whole recalculation.
+///
+/// The sheets hold every shape the line mapping has to get right: a reference below the edit, an
+/// absolute one, a total spanning the insertion point, a range whose height a formula reads, a
+/// reference a deletion turns into `#REF!`, an array formula that goes with its row, a dynamic
+/// reference whose text no rewrite touches, and references from another sheet. Each set is checked
+/// on both replicas, and the `.xlsx` commit — which recalculates on the way in — is the third
+/// opinion on all 800 cells.
+#[test]
+fn a_structural_set_follows_the_graph_and_the_commit_agrees() {
+    let mut workbook = Workbook::new();
+    {
+        let data = workbook.sheet_mut(0).expect("a sheet");
+        data.name = "Data".into();
+        for row in 1..=11u32 {
+            data.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(f64::from(row * 10))));
+        }
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        let formula = |sheet: &mut gridcraft_model::Sheet, a1: &str, text: &str| {
+            sheet.set_cell(at(a1), Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() });
+        };
+        formula(data, "B1", "=SUM($A$2:$A$12)");
+        formula(data, "B2", "=ROWS($A$2:$A$12)");
+        formula(data, "C1", "=A6*2");
+        formula(data, "C2", "=$A$6");
+        formula(data, "D1", "=INDIRECT(\"Data!A7\")");
+        formula(data, "E1", "=A1+1");
+        formula(data, "F1", "=A4");
+        formula(data, "H2", "=Extra!A1");
+        // A formula inside the block a later deletion removes.
+        formula(data, "A4", "=A2*10");
+    }
+    workbook.sheets.push(Arc::new(gridcraft_model::Sheet::new("Totals")));
+    {
+        let totals = workbook.sheet_mut(1).expect("a sheet");
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        for (a1, text) in [("A1", "=Data!A6"), ("A2", "=SUM(Data!A2:A12)"), ("A3", "=Data!A4")] {
+            totals.set_cell(at(a1), Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() });
+        }
+    }
+    let mut ann = Replica::new("ann", Role::Edit, workbook.clone());
+    let mut bob = Replica::new("bob", Role::Edit, workbook);
+
+    // The first set calculates the document once; every later set rides the graph.
+    commit(&mut ann, &mut bob, vec![cell(0, "A1", "5")]);
+    let total = |replica: &Replica| match replica.value(key(0), "B1") {
+        Some(Value::Number(n)) => n,
+        other => panic!("the total read as {other:?}"),
+    };
+
+    // Two rows inserted over the block: the total spans them, the height follows them, and the
+    // references below move with their data.
+    commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Rows, at: 5, count: 2 }]);
+    assert_eq!(ann.value(key(0), "B2"), Some(Value::Number(13.0)), "the range spans the insertion");
+    assert_eq!(bob.value(key(0), "B2"), Some(Value::Number(13.0)));
+    assert_eq!(ann.value(key(0), "C1"), Some(Value::Number(100.0)), "=A6*2 moved with its input to A8");
+    assert_eq!(bob.value(key(0), "C1"), Some(Value::Number(100.0)));
+    assert_eq!(ann.value(key(0), "D1"), Some(Value::Number(0.0)), "INDIRECT keeps A7, which the insertion left blank");
+    assert_eq!(bob.value(key(0), "D1"), Some(Value::Number(0.0)));
+    assert_eq!(total(&ann), total(&bob));
+
+    // The commit recalculates from scratch: it must hold the same document.
+    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
+    assert_eq!(grid(&ann), grid(&opened), "the insert matches a whole recalculation");
+    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+
+    // Two rows deleted from the block: the reference inside it is `#REF!`, the total shrinks, and
+    // the array formula in the block goes with its row.
+    commit(&mut ann, &mut bob, vec![Op::DeleteLines { sheet: key(0), axis: Axis::Rows, at: 3, count: 2 }]);
+    assert_eq!(ann.value(key(0), "F1"), Some(Value::Error(CellError::Ref)), "=A4 lost its cell");
+    assert_eq!(bob.value(key(0), "F1"), Some(Value::Error(CellError::Ref)));
+    assert_eq!(ann.value(key(0), "B2"), Some(Value::Number(11.0)), "the range lost the deleted rows");
+    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
+    assert_eq!(grid(&ann), grid(&opened), "the delete matches a whole recalculation");
+    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+
+    // A column inserted shifts the formulas sideways; their values stay where they were.
+    commit(&mut ann, &mut bob, vec![Op::InsertLines { sheet: key(0), axis: Axis::Cols, at: 1, count: 1 }]);
+    assert_eq!(ann.value(key(0), "C2"), Some(Value::Number(11.0)), "=ROWS moved to C2");
+    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
+    assert_eq!(grid(&ann), grid(&opened), "the column insert matches a whole recalculation");
+
+    // A sheet that did not exist resolves now: `=Extra!A1` was `#REF!` and is 7 once `Extra` is
+    // there with a value in it.
+    commit(&mut ann, &mut bob, vec![Op::AddSheet { key: key(2), name: "Extra".into() }]);
+    commit(&mut ann, &mut bob, vec![cell(2, "A1", "7")]);
+    assert_eq!(ann.value(key(0), "I2"), Some(Value::Number(7.0)), "the reference resolves once the sheet exists");
+    assert_eq!(bob.value(key(0), "I2"), Some(Value::Number(7.0)));
+    commit(&mut ann, &mut bob, vec![cell(0, "J4", "=Extra!A1*2")]);
+    assert_eq!(ann.value(key(0), "J4"), Some(Value::Number(14.0)));
+
+    // A sheet moved to the front re-indexes the others; nothing a formula reads changes.
+    commit(&mut ann, &mut bob, vec![Op::AddSheet { key: key(3), name: "Third".into() }]);
+    commit(&mut ann, &mut bob, vec![cell(3, "A1", "3")]);
+    commit(&mut ann, &mut bob, vec![Op::MoveSheet { sheet: key(3), to: 0 }]);
+    assert_eq!(ann.value(key(0), "I2"), Some(Value::Number(7.0)), "a move changes no value");
+    assert_eq!(bob.value(key(0), "I2"), Some(Value::Number(7.0)));
+
+    // A rename rewrites the references by name; they resolve to the same cells.
+    commit(&mut ann, &mut bob, vec![Op::RenameSheet { sheet: key(1), name: "Summary".into() }]);
+    assert_eq!(ann.value(key(1), "A1"), bob.value(key(1), "A1"), "the rename moves no value");
+
+    // Deleting a sheet turns every reference to it into `#REF!`.
+    commit(&mut ann, &mut bob, vec![Op::DeleteSheet { sheet: key(2) }]);
+    assert_eq!(ann.value(key(0), "J4"), Some(Value::Error(CellError::Ref)), "the deleted sheet's reader lost it");
+    assert_eq!(bob.value(key(0), "J4"), Some(Value::Error(CellError::Ref)));
+
+    let opened = Replica::from_commit("cat", Role::Edit, ann.commit().expect("the room commits")).expect("the commit opens");
+    assert_eq!(grid(&ann), grid(&opened), "every set so far matches a whole recalculation");
+    assert_eq!(grid(&bob), grid(&opened), "and the peer too");
+    assert_eq!(ann.value(key(0), "A1"), bob.value(key(0), "A1"));
+}

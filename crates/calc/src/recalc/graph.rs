@@ -1,6 +1,7 @@
 use super::RangeRef;
 use crate::eval::Area;
-use gridcraft_core::CellRef;
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
+use gridcraft_formula::adjust::{Axis, map_index, map_span};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -425,4 +426,140 @@ impl Graph {
     pub fn precedents_of(&self, k: Key) -> Vec<Area> {
         self.nodes.get(&k).map(|n| n.areas.clone()).unwrap_or_default()
     }
+}
+
+/// A structural edit as the graph follows it (see [`Calc::restructure`](super::Calc::restructure)).
+#[derive(Clone, Debug)]
+pub(super) enum Shift {
+    /// `count` lines of `axis` inserted before `at`, or deleted from `at`, on `sheet`.
+    Lines { sheet: usize, axis: Axis, at: u32, count: u32, insert: bool },
+    /// Sheets re-indexed: entry `i` is where old sheet `i` went, `None` when the sheet went away.
+    Sheets(Vec<Option<usize>>),
+}
+
+/// What [`Graph::restructure`] found: the formulas whose precedents the patch cannot read off
+/// their old areas — they are resolved again from the workbook — and those the edit can change the
+/// value of. Everything that reads either is recalculated as well.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Moved {
+    pub(super) rederive: Vec<Key>,
+    pub(super) eval: Vec<Key>,
+}
+
+/// Where an old sheet index went under a [`Shift`].
+fn map_sheet(shift: &Shift, sheet: usize) -> Option<usize> {
+    match shift {
+        Shift::Lines { .. } => Some(sheet),
+        // An index the map does not cover is left alone: the caller builds the map from the sheet
+        // list it edited, so this is only the belt to the braces.
+        Shift::Sheets(map) => map.get(sheet).copied().unwrap_or(Some(sheet)),
+    }
+}
+
+/// Where one cell moved. `None` when its line was deleted.
+fn map_cell(shift: &Shift, sheet: usize, c: CellRef) -> Option<CellRef> {
+    match shift {
+        Shift::Lines { sheet: edited, axis, at, count, insert } if *edited == sheet => match axis {
+            Axis::Rows => map_index(c.row, *at, *count, *insert, MAX_ROWS).map(|row| CellRef { row, ..c }),
+            Axis::Cols => map_index(c.col, *at, *count, *insert, MAX_COLS).map(|col| CellRef { col, ..c }),
+        },
+        _ => Some(c),
+    }
+}
+
+/// Whether a line edit moved `range` into an area the formula did not read before: a range that
+/// spans an insertion gained lines, one that overlaps a deletion lost cells, and neither leaves
+/// the value where it was.
+fn range_changed(shift: &Shift, sheet: usize, range: RangeRef) -> bool {
+    let Shift::Lines { sheet: edited, axis, at, count, insert } = shift else { return false };
+    if *edited != sheet {
+        return false;
+    }
+    let (lo, hi) = match axis {
+        Axis::Rows => (range.start.row, range.end.row),
+        Axis::Cols => (range.start.col, range.end.col),
+    };
+    if *insert { lo < *at && hi >= *at } else { lo < at.saturating_add(*count) && hi >= *at }
+}
+
+/// One precedent area after the edit, or `None` when the patch cannot place it: the lines it read
+/// were deleted whole (the reference became `#REF!`) or pushed off the sheet.
+fn map_area(shift: &Shift, area: Area) -> Option<(Area, bool)> {
+    let sheet = map_sheet(shift, area.sheet)?;
+    let range = area.range;
+    match shift {
+        Shift::Lines { sheet: edited, axis, at, count, insert } if *edited == area.sheet => {
+            let (lo, hi) = match axis {
+                Axis::Rows => (range.start.row, range.end.row),
+                Axis::Cols => (range.start.col, range.end.col),
+            };
+            let (lo, hi) = map_span(
+                lo,
+                hi,
+                *at,
+                *count,
+                *insert,
+                match axis {
+                    Axis::Rows => MAX_ROWS,
+                    Axis::Cols => MAX_COLS,
+                },
+            )?;
+            let moved = match axis {
+                Axis::Rows => RangeRef { start: CellRef { row: lo, col: range.start.col }, end: CellRef { row: hi, col: range.end.col } },
+                Axis::Cols => RangeRef { start: CellRef { row: range.start.row, col: lo }, end: CellRef { row: range.end.row, col: hi } },
+            };
+            Some((Area { sheet, range: moved }, range_changed(shift, area.sheet, range)))
+        }
+        _ => Some((Area { sheet, range }, false)),
+    }
+}
+
+impl Graph {
+    /// Follows a structural edit the workbook has already taken: every node key and precedent area
+    /// moves the way the cells and the rewritten formulas moved, so the graph is not resolved again
+    /// from every formula. The reverse indexes are built from the moved nodes.
+    ///
+    /// The mapping is the same [`map_index`]/[`map_span`] pair `adjust` rewrites references with,
+    /// so a shifted formula reads exactly the cells its data moved to and keeps its value. What the
+    /// edit can change is reported in [`Moved`]: a range that gained or lost lines, an area taken
+    /// with the deleted ones, a formula that has to be resolved again.
+    pub(super) fn restructure(&mut self, shift: &Shift) -> Moved {
+        let old = std::mem::take(self);
+        let mut moved = Moved::default();
+        let mut graph = Graph::default();
+        for (k, node) in old.nodes {
+            let Some(cell) = map_cell(shift, k.0, k.1) else { continue };
+            let Some(sheet) = map_sheet(shift, k.0) else { continue };
+            let key = (sheet, cell);
+            let mut areas = Vec::with_capacity(node.areas.len());
+            let mut again = false;
+            let mut eval = false;
+            for area in node.areas {
+                match map_area(shift, area) {
+                    Some((area, changed)) => {
+                        areas.push(area);
+                        eval |= changed;
+                    }
+                    None => again = true,
+                }
+            }
+            if again {
+                moved.rederive.push(key);
+                continue;
+            }
+            if eval {
+                moved.eval.push(key);
+            }
+            graph.insert(key, Node { areas, dynamic: node.dynamic });
+        }
+        graph.settle();
+        *self = graph;
+        moved
+    }
+}
+
+/// Where a key went under a [`Shift`]; `None` when its line or sheet was deleted.
+pub(super) fn map_key(shift: &Shift, k: Key) -> Option<Key> {
+    let sheet = map_sheet(shift, k.0)?;
+    map_cell(shift, k.0, k.1).map(|c| (sheet, c))
 }

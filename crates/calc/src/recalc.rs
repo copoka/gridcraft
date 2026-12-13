@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
+use gridcraft_formula::adjust::Axis;
 use gridcraft_model::{CalcMode, Workbook};
 
 use crate::eval::{Evaluator, Host, precedents, stack_position};
@@ -35,8 +36,51 @@ mod pass_host;
 #[cfg(test)]
 use graph::Intervals;
 pub use graph::{FxHasher, Graph, Key};
-use graph::{HashMap, HashSet, Node, Taken};
+use graph::{HashMap, HashSet, Node, Shift, Taken};
 use pass_host::{PassHost, spills_as_before};
+
+/// A structural edit the caller has already applied to the workbook, as recalculation sees it: it
+/// says where the cells went, not how they were moved.
+///
+/// [`Calc::restructure`] follows one of these instead of resolving every formula again. An adapter
+/// hands one over after it has moved the cells and rewritten the references, and keeps
+/// [`Calc::recalc_all`] for what the patch does not cover: a snapshot, a document that arrived
+/// uncalculated, a sheet whose spill areas a line edit moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// `count` lines of `axis` inserted before `at`, or deleted from `at`, on `sheet`.
+    Lines { sheet: usize, axis: Axis, at: u32, count: u32, insert: bool },
+    /// A sheet added at the end of the sheet list.
+    SheetAdded,
+    /// The sheet that was at `index` deleted.
+    SheetRemoved { index: usize },
+    /// The sheet at `from` moved so that it now sits at `to`.
+    SheetMoved { from: usize, to: usize },
+}
+
+/// Where sheet `i` sits after the sheet at `from` moved to `to`.
+fn sheet_after_move(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < to && i > from && i <= to {
+        i - 1
+    } else if to < from && i >= to && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// The graph node the cell at `key` has in `wb` now: its precedent areas, or none when the cell
+/// holds neither a formula nor Python code any more.
+fn node_at(wb: &Workbook, (si, c): Key) -> Option<Node> {
+    let cell = wb.sheet(si)?.cell(c)?;
+    if let Some(formula) = &cell.formula {
+        let (areas, dynamic) = formula.with_expr(|e| precedents(wb, si, e))?;
+        return Some(Node { areas, dynamic });
+    }
+    cell.py.is_some().then_some(Node { areas: Vec::new(), dynamic: false })
+}
 
 /// Calculation state kept beside a workbook.
 #[derive(Clone, Debug)]
@@ -497,6 +541,100 @@ impl Calc {
         }
     }
 
+    /// Follows a structural edit the workbook has already taken instead of rebuilding the graph
+    /// from every formula: the graph's keys and precedent areas move with the cells and the
+    /// rewritten references, and only what the move can change is recalculated.
+    ///
+    /// `false` when the edit is beyond the patch — a sheet whose spill areas a line edit moved —
+    /// and the caller runs [`Calc::recalc_all`] instead, which stays the safety net there.
+    pub fn restructure(&mut self, wb: &mut Workbook, edit: Edit) -> bool {
+        let shift = match edit {
+            Edit::Lines { sheet, axis, at, count, insert } => {
+                // A dynamic array's spill area is laid out from its anchor's result, and the model
+                // moves the cells but not that recorded area, so the wholesale pass lays it out
+                // again. (It also clears the stale area, which the patch cannot reach.)
+                if wb.sheet(sheet).is_none_or(|s| !s.spill_ranges.is_empty() || !s.spill.is_empty()) {
+                    return false;
+                }
+                Shift::Lines { sheet, axis, at, count, insert }
+            }
+            Edit::SheetAdded => {
+                // The sheet went to the end of the list: no index and no cell moved. Only a formula
+                // whose references resolved to nothing can find them now (`=Extra!A1` before the
+                // sheet `Extra` existed had no precedent area, and so no edge from it either): it
+                // is resolved again, which both gives it the edge and recalculates it.
+                let again: Vec<Key> = self.graph.nodes.iter().filter(|(_, node)| node.areas.is_empty()).map(|(k, _)| *k).collect();
+                let seeds = again.clone();
+                for key in again {
+                    if let Some(node) = node_at(wb, key) {
+                        self.graph.insert(key, node);
+                    }
+                }
+                self.recalculate(wb, seeds);
+                return true;
+            }
+            Edit::SheetRemoved { index } => {
+                let len = wb.sheets.len().saturating_add(1);
+                if index >= len {
+                    return false;
+                }
+                let map = (0..len)
+                    .map(|i| {
+                        if i == index {
+                            None
+                        } else if i > index {
+                            Some(i - 1)
+                        } else {
+                            Some(i)
+                        }
+                    })
+                    .collect();
+                Shift::Sheets(map)
+            }
+            Edit::SheetMoved { from, to } => {
+                let len = wb.sheets.len();
+                if from >= len || to >= len || from == to {
+                    return false;
+                }
+                let map = (0..len).map(|i| Some(sheet_after_move(i, from, to))).collect();
+                Shift::Sheets(map)
+            }
+        };
+        let moved = self.graph.restructure(&shift);
+        // A formula whose precedents the patch cannot place (its lines were deleted whole, so the
+        // reference is `#REF!` now, or the sheet it read went) is resolved from the workbook.
+        let mut seeds = moved.eval;
+        for key in moved.rederive {
+            if let Some(node) = node_at(wb, key) {
+                self.graph.insert(key, node);
+            }
+            seeds.push(key);
+        }
+        if !self.spill_errors.is_empty() {
+            self.spill_errors.clear();
+            for (si, sheet) in wb.sheets.iter().enumerate() {
+                for (c, cell) in sheet.cells.iter() {
+                    if cell.value == Value::Error(CellError::Spill) {
+                        self.spill_errors.insert((si, c));
+                    }
+                }
+            }
+        }
+        self.circular = std::mem::take(&mut self.circular).into_iter().filter_map(|k| graph::map_key(&shift, k)).collect();
+        self.recalculate(wb, seeds);
+        true
+    }
+
+    /// Evaluates `seeds` and everything that reads them, the way an incremental pass does.
+    fn recalculate(&mut self, wb: &mut Workbook, mut seeds: Vec<Key>) {
+        seeds.sort_unstable_by_key(|(s, c)| (*s, c.row, c.col));
+        seeds.dedup();
+        // A formula with references only known while evaluating reads whatever the sheet shows now.
+        seeds.extend(self.graph.dynamic.iter().copied());
+        let dirty = self.dirty_closure(wb, &seeds, &[]);
+        self.run(wb, dirty, false);
+    }
+
     /// The formulas to recalculate after `seeds` and every cell of `areas` changed: the seeds
     /// that are formulas, and everything that reads them, directly or through other formulas.
     fn dirty_closure(&self, wb: &Workbook, seeds: &[Key], areas: &[(usize, RangeRef)]) -> Vec<Key> {
@@ -900,6 +1038,119 @@ pub(crate) mod tests {
         iv.query(a, b, &mut |t| v.push(*t));
         v.sort_unstable();
         v
+    }
+
+    /// The workbook a line edit leaves behind, built the way the adapter builds it: the cells move
+    /// and every formula is rewritten with `adjust`.
+    fn with_lines(wb: &Workbook, at: u32, count: u32, insert: bool) -> Workbook {
+        use gridcraft_formula::adjust::{Axis, Edit as Rewrite, adjust_if_changed};
+        let mut edited = wb.clone();
+        let name = edited.sheet(0).map(|s| s.name.clone()).unwrap_or_default();
+        let rewrite = if insert { Rewrite::Insert { axis: Axis::Rows, at, count } } else { Rewrite::Delete { axis: Axis::Rows, at, count } };
+        if let Some(sheet) = edited.sheet_mut(0) {
+            if insert {
+                sheet.cells.shift_rows(at, i64::from(count));
+                sheet.insert_lines(Axis::Rows, at, count);
+            } else {
+                sheet.take_cells(RangeRef::rows(at, at.saturating_add(count).saturating_sub(1)));
+                sheet.cells.shift_rows(at.saturating_add(count), -i64::from(count));
+                sheet.shift_features(Axis::Rows, at, count, false);
+            }
+            let formulas: Vec<(CellRef, std::sync::Arc<Formula>)> =
+                sheet.cells.iter().filter_map(|(c, cell)| cell.formula.clone().map(|f| (c, f))).collect();
+            for (c, formula) in formulas {
+                if let Some(expr) = formula.expr()
+                    && let Some(next) = adjust_if_changed(&expr, &name, &name, &rewrite)
+                    && let Some(cell) = sheet.cells.get_mut(c)
+                {
+                    cell.formula = Some(std::sync::Arc::new(Formula::from_expr(next)));
+                }
+            }
+        }
+        edited
+    }
+
+    /// Every value of a sheet's first block, for comparing two documents.
+    fn block(wb: &Workbook) -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Some(sheet) = wb.sheet(0) {
+            for row in 0..12u32 {
+                for col in 0..3u32 {
+                    out.push(sheet.value(CellRef::new(row, col)));
+                }
+            }
+        }
+        out
+    }
+
+    /// A structural edit moves the graph with the cells instead of rebuilding it, and it leaves the
+    /// values a whole recalculation gives: a range an insertion spans gains its lines, a deletion
+    /// takes the cells it removed and the formula that read them is `#REF!`, and an empty precedent
+    /// list is resolved again when the sheet it names is added.
+    #[test]
+    fn a_structural_edit_moves_the_graph_and_agrees_with_a_whole_recalculation() {
+        use super::Edit;
+        use gridcraft_formula::adjust::Axis;
+        let mut wb = Workbook::new();
+        if let Some(sheet) = wb.sheet_mut(0) {
+            for row in 1..=6u32 {
+                sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(f64::from(row * 10))));
+            }
+            sheet.cells.set(CellRef::new(0, 1), Cell::formula(Formula::new("=SUM($A$2:$A$7)")));
+            sheet.cells.set(CellRef::new(1, 1), Cell::formula(Formula::new("=ROWS($A$2:$A$7)")));
+            sheet.cells.set(CellRef::new(2, 1), Cell::formula(Formula::new("=A3*2")));
+            sheet.cells.set(CellRef::new(3, 1), Cell::formula(Formula::new("=A3")));
+            sheet.cells.set(CellRef::new(4, 1), Cell::formula(Formula::new("=Extra!A1")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        // Two rows inserted over the block at row 3.
+        let mut edited = with_lines(&wb, 3, 2, true);
+        assert!(
+            calc.restructure(&mut edited, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 3, count: 2, insert: true }),
+            "the graph follows the cells"
+        );
+        let mut whole = edited.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(block(&edited), block(&whole), "the insertion leaves what a whole recalculation gives");
+        let value = |at: &str| CellRef::parse(at).and_then(|c| edited.sheet(0).map(|s| s.value(c)));
+        assert_eq!(value("B2"), Some(Value::Number(8.0)), "the range an insertion spans gained two lines");
+        assert_eq!(value("B3"), Some(Value::Number(40.0)), "a reference above the edit keeps its cell");
+
+        // One row deleted: the cell the formula read is gone, so it is `#REF!` now.
+        let mut deleted = with_lines(&edited, 4, 1, false);
+        assert!(calc.restructure(&mut deleted, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 4, count: 1, insert: false }));
+        let mut whole = deleted.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(block(&deleted), block(&whole), "the deletion leaves what a whole recalculation gives");
+
+        // The sheet the empty precedent list named is there now: the formula resolves to its cell.
+        if let Some(sheet) = deleted.sheet_mut(0) {
+            sheet.name = "Data".into();
+        }
+        deleted.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Extra")));
+        if let Some(extra) = deleted.sheet_mut(1) {
+            extra.cells.set(CellRef::new(0, 0), Cell::value(Value::Number(7.0)));
+        }
+        assert!(calc.restructure(&mut deleted, Edit::SheetAdded));
+        let mut whole = deleted.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(block(&deleted), block(&whole), "the added sheet leaves what a whole recalculation gives");
+        // `=Extra!A1` started at B5, moved to B7 with the insertion and back to B6 with the deletion.
+        assert_eq!(deleted.sheet(0).map(|s| s.value(CellRef::new(5, 1))), Some(Value::Number(7.0)), "=Extra!A1 found its cell");
+
+        // A sheet whose spill areas a line edit moved is laid out again whole: the patch declines.
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.set(CellRef::new(9, 1), Cell::formula(Formula::new("=SEQUENCE(2,1,1,1)")));
+        }
+        let mut spilled = Calc::new();
+        spilled.recalc_all(&mut wb);
+        let mut shifted = with_lines(&wb, 1, 1, true);
+        assert!(
+            !spilled.restructure(&mut shifted, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 1, count: 1, insert: true }),
+            "a spilled sheet is rebuilt"
+        );
     }
 
     /// One changed cell on a sheet with many small spills does not index them just because the

@@ -206,7 +206,11 @@ pub fn adjust_if_changed(e: &Expr, host: &str, target: &str, edit: &Edit) -> Opt
 }
 
 /// New position of an index after an insert (`None` never) or delete (`None` = deleted).
-fn map_index(v: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<u32> {
+///
+/// Public so that a dependency graph can follow the same edit as the formulas: a graph that maps
+/// its keys and precedent ranges through this function no longer has to resolve every formula
+/// again after a row or column is inserted or deleted.
+pub fn map_index(v: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<u32> {
     if insert {
         if v >= at {
             let n = v as u64 + count as u64;
@@ -223,8 +227,9 @@ fn map_index(v: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<u32>
     }
 }
 
-/// Adjusts a span `[lo, hi]` (inclusive) on one axis.
-fn map_span(lo: u32, hi: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<(u32, u32)> {
+/// Adjusts a span `[lo, hi]` (inclusive) on one axis. Public for the same reason as
+/// [`map_index`]: a graph patch maps a precedent range exactly as the formula's reference moved.
+pub fn map_span(lo: u32, hi: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<(u32, u32)> {
     if insert {
         let lo2 = if lo >= at { lo as u64 + count as u64 } else { lo as u64 };
         let hi2 = if hi >= at { hi as u64 + count as u64 } else { hi as u64 };
