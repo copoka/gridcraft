@@ -1492,3 +1492,32 @@ fork `collab/integration`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the guest participant panel
 (the room's peers beside the link surface) and a disconnect notice that survives the next tick.
+
+## 88. The drift closes: `origin/main` `607466fa` joins the line (2026-12-13)
+
+Measured before: `origin/main...HEAD` = behind 1834 / ahead 126, merge-base `640fbf22`
+(2026-11-07). The tree already carried `607466fa` (content commit `d412ba74`):
+`git diff origin/main HEAD` = 75 files, all collab perimeter plus the branch's `.github`
+base (13 files, +7/−447).
+
+- **The merge.** `33d86181` (parents `b5d8dee8`, `607466fa`) uses `-s ours`: 14 conflicts
+  (`Cargo.lock`, `Cargo.toml`, `apps/gridcraft/{Cargo.toml,src/main.rs}`,
+  `engine/cmd/{sheet,paste_special}.rs`, `model/src/lib.rs`, five `ui-egui` files,
+  `xlsx/{Cargo.toml,src/lib.rs}`) all resolve to the branch side — `d412ba74` had already
+  applied main's engine, format and pivot batch, so the merge adds nothing and the tree
+  stays byte-identical to the pre-merge head. `.github` keeps the branch base.
+- **The push.** Deploy key `id_craft_fork_gridcraft` pushed the merge commit whose diff
+  against `main` touches the 13 `.github` files: accepted. The earlier "the deploy key
+  does not bypass it" note was an https-path measurement.
+- **After.** behind 0 / ahead 127, merge-base `607466fa`: the next drift is an ordinary
+  merge, conflicts only on the collab perimeter. `#5230` and `#5216` are `mergeable=true`
+  (API), the pin `269f4327` is untouched.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5797 tests,
+0 failed, 5 skipped, parity 282/296. The host sat at load 70 on 20 cores
+(photocraft/cadcraft/pdfcraft builds): the first pass failed `gridcraft-math::gate` and
+`macro_editor` on their time budgets; both pass in isolation (26.8 s, 3.2 s) and the
+rerun was green — a busy host, not the diff.
+
+Queue unchanged: (a) re-pin #8139/#8201; (b) #5230 sync; (c) the guest participant
+panel and the disconnect notice.
