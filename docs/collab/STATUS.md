@@ -1781,11 +1781,12 @@ parity 282/296; a re-run on the final head hit the known load flake (`gridcraft-
   canonical text, `is_pending()` names the deferral). `Formula::from_expr` no longer prints, and
   `line_rewrite_plan` no longer falls back to the wholesale walk for a line over most of the sheet:
   the graph names exactly the formulas whose tree the line changes.
-- **Measured** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`, 10 000 / 20 000 / 40 000 / 80 000
-  formulas): the mid-line rewrite is **5.0 / 12.1 / 23.8 / 61.4 ms** against 5.9 / 15.7 / 33.4 /
-  72.9 wholesale, and with every pending text read out 10.1 / 26.0 / 50.4 / 152.7 — deferred, not
-  removed; a line below the data stays 1.1 / 3.0 / 8.2 / 17.5 ms, a replica's whole insert at
-  80 000 is 173.1 ms. The app's own line commands still walk wholesale but no longer print eagerly.
+- **Measured** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`, re-run on the final head at load 4;
+  10 000 / 20 000 / 40 000 / 80 000 formulas): the mid-line rewrite is **5.4 / 13.1 / 26.2 / 54.8 ms**
+  against 6.5 / 16.5 / 33.9 / 68.7 wholesale, and with every pending text read out 10.8 / 26.8 / 54.6 /
+  116.2 — deferred, not removed; a line below the data stays 1.3 / 3.5 / 9.8 / 20.2 ms, and a replica's
+  whole insert at 80 000 is 175.7 ms. The app's own line commands still walk wholesale but no longer
+  print eagerly.
 - **Tests.** A `model` case holds a tree formula's pending text and the image that prints it; a
   `workbook` case holds a line rewrite leaving an unreached text alone and printing a moved one;
   the §94 conformance case compares every formula's text with its tree on both replicas and in the
