@@ -52,11 +52,11 @@ impl Server {
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let secret = Arc::new(secret);
-        // Guest sids that have redeemed an invite, keyed by the room and the stable sid derived
-        // from the key, so a reconnect under the same link keeps its admission and an unopened key
-        // cannot join. The room is part of the key: a redemption in one room does not admit a
-        // fresh join in another.
-        let opened: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        // Guest admissions: the stable sid derived from the key and the grant it redeemed, so a
+        // reconnect under the same link keeps its admission, an unopened key cannot join, and a
+        // revoked grant ends the admission it backed. The room is part of the key: a redemption in
+        // one room does not admit a fresh join in another.
+        let opened: Arc<Mutex<Admissions>> = Arc::new(Mutex::new(Admissions::default()));
         // Change-set parts held between messages. A set large enough to need them is applied
         // once, when its last part lands, so it takes one version like any other set. The room is
         // part of the key, because two rooms mint session ids from their own counters.
@@ -264,14 +264,50 @@ fn now_ms() -> u64 {
     0
 }
 
-fn links(
-    mut stream: TcpStream,
-    rooms: &Rooms,
-    fixed: Option<&str>,
-    claims: &Claims,
-    opened: &Mutex<BTreeSet<(String, String)>>,
-    pending: &Mutex<Submissions>,
-) {
+/// The transport's own record of guest admissions. The contract's `Invites` carries no session, so
+/// "who may join" is decided here, and remembering the grant a guest sid redeemed is what lets
+/// `revoke_grant` end that admission instead of only refusing the next `open`.
+#[derive(Default)]
+struct Admissions {
+    /// The grant a guest sid was admitted under, per room.
+    granted: BTreeMap<(String, String), String>,
+    /// Guest sids whose grant was revoked after it was redeemed, per room.
+    revoked: BTreeSet<(String, String)>,
+}
+
+impl Admissions {
+    /// Record that this guest sid redeemed `grant`; a fresh redemption clears an older refusal.
+    fn admit(&mut self, room: &str, sid: &str, grant: &str) {
+        let key = (room.to_owned(), sid.to_owned());
+        self.revoked.remove(&key);
+        self.granted.insert(key, grant.to_owned());
+    }
+
+    /// Whether this guest sid redeemed an invite in this room at all.
+    fn admits(&self, room: &str, sid: &str) -> bool {
+        self.granted.contains_key(&(room.to_owned(), sid.to_owned()))
+    }
+
+    /// Whether the grant this sid rests on has since been revoked.
+    fn is_revoked(&self, room: &str, sid: &str) -> bool {
+        self.revoked.contains(&(room.to_owned(), sid.to_owned()))
+    }
+
+    /// End every admission in `room` that rests on `grant` and remember the refusal, so a reconnect
+    /// under the same key is told the grant is gone rather than asked to open the invite again. The
+    /// grant counter restarts per room, so the room stays part of the key.
+    fn revoke(&mut self, room: &str, grant: &str) {
+        let ended: Vec<(String, String)> =
+            self.granted.iter().filter(|(key, held)| key.0 == room && held.as_str() == grant).map(|(key, _)| key.clone()).collect();
+        for key in ended {
+            self.granted.remove(&key);
+            let sid = key.1;
+            self.revoked.insert((room.to_owned(), sid));
+        }
+    }
+}
+
+fn links(mut stream: TcpStream, rooms: &Rooms, fixed: Option<&str>, claims: &Claims, opened: &Mutex<Admissions>, pending: &Mutex<Submissions>) {
     // The room is fixed by the path at the handshake, or by the first frame here. Once fixed it
     // never changes for this connection, so a later call cannot reach a neighbour.
     let mut room: Option<(String, Arc<LiveRelay>)> = fixed.and_then(|id| rooms.get(id).map(|relay| (id.to_owned(), relay)));
@@ -327,7 +363,7 @@ fn dispatch_rooms(
     room: &mut Option<(String, Arc<LiveRelay>)>,
     claims: &Claims,
     request: Request,
-    opened: &Mutex<BTreeSet<(String, String)>>,
+    opened: &Mutex<Admissions>,
     pending: &Mutex<Submissions>,
 ) -> Response {
     let id = request.id;
@@ -533,14 +569,7 @@ fn submit_part(
     }
 }
 
-fn dispatch(
-    relay: &LiveRelay,
-    room: &str,
-    claims: &Claims,
-    request: Request,
-    opened: &Mutex<BTreeSet<(String, String)>>,
-    pending: &Mutex<Submissions>,
-) -> Response {
+fn dispatch(relay: &LiveRelay, room: &str, claims: &Claims, request: Request, opened: &Mutex<Admissions>, pending: &Mutex<Submissions>) -> Response {
     let id = request.id;
     if let Some(document) = request.call.document()
         && document != room
@@ -562,15 +591,26 @@ fn dispatch(
         return failed(id, "unknown_session", "this session belongs to another connection");
     }
     // A guest presents a capability, not an account: it may preview and redeem at once, but a
-    // fresh join waits for the redemption to record the grant. The redeemed set is keyed by the
-    // stable guest sid, so a reconnect after a dropped socket keeps its admission. A resume of an
-    // already-admitted session passes, because `admits` proves the sid.
-    if claims.is_guest()
-        && matches!(&request.call, Call::Join { resume: Resume::New, .. })
-        && !opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&(room.to_owned(), claims.sid.clone()))
-    {
-        relay.refused();
-        return failed(id, "forbidden", "open the invite before joining a fresh session");
+    // fresh join waits for the redemption to record the grant. The admission is keyed by the
+    // stable guest sid, so a reconnect after a dropped socket keeps it. A resume of an
+    // already-admitted session passes, because `admits` proves the sid. Revoking the grant ends
+    // the admission, so both a reconnect and a resume are refused and the refusal says why.
+    if claims.is_guest() {
+        let (revoked, admitted) = {
+            let admissions = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            (admissions.is_revoked(room, &claims.sid), admissions.admits(room, &claims.sid))
+        };
+        // A revoked grant ends the access, not only the next join: a session this guest already
+        // holds is refused too. Leaving stays open, so the seat can still be given back.
+        let held = request.call.session().is_some() && !matches!(&request.call, Call::Leave { .. });
+        if revoked && (matches!(&request.call, Call::Join { .. }) || held) {
+            relay.refused();
+            return failed(id, "revoked", "the invite's grant was revoked");
+        }
+        if matches!(&request.call, Call::Join { resume: Resume::New, .. }) && !admitted {
+            relay.refused();
+            return failed(id, "forbidden", "open the invite before joining a fresh session");
+        }
     }
     let result = match request.call {
         Call::Join { .. } => join(relay, claims, &request.call),
@@ -664,7 +704,7 @@ fn dispatch(
                 if grant.document.as_str() != room {
                     return Err(craft_live::InviteError::Absent);
                 }
-                opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((room.to_owned(), claims.sid.clone()));
+                opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).admit(room, &claims.sid, grant.id.as_str());
                 Ok(Reply::Opened { replayed, grant: protocol::grant_out(&grant) })
             })
             .map_err(|error| (protocol::invite_error_kind(&error), error.to_string())),
@@ -678,8 +718,13 @@ fn dispatch(
             let session = SessionId::new(session);
             editor(relay, &session, "share this room").and_then(|()| {
                 relay
-                    .revoke_grant(&GrantId::new(grant))
-                    .map(|()| Reply::Done)
+                    .revoke_grant(&GrantId::new(grant.clone()))
+                    .map(|()| {
+                        // The relay stopped honouring the grant; the transport stops admitting the
+                        // guest sid that redeemed it, so a reconnect under the same key is refused.
+                        opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).revoke(room, &grant);
+                        Reply::Done
+                    })
                     .map_err(|error| (protocol::invite_error_kind(&error), error.to_string()))
             })
         }
@@ -777,4 +822,27 @@ pub(crate) fn target(url: &str) -> Result<(String, SocketAddr, String), String> 
     };
     let addr = (host, port).to_socket_addrs().map_err(|error| error.to_string())?.next().ok_or_else(|| "the host does not resolve".to_owned())?;
     Ok((host.to_owned(), addr, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Admissions;
+
+    #[test]
+    fn a_revoked_grant_ends_the_admission_it_backed_and_only_in_its_room() {
+        let mut admissions = Admissions::default();
+        admissions.admit("book", "sid-a", "grant-0");
+        admissions.admit("deck", "sid-b", "grant-0");
+        assert!(admissions.admits("book", "sid-a"), "a redeemed key admits its sid");
+        assert!(!admissions.is_revoked("book", "sid-a"), "nothing is revoked yet");
+
+        admissions.revoke("book", "grant-0");
+        assert!(!admissions.admits("book", "sid-a"), "the revoked grant's admission is gone");
+        assert!(admissions.is_revoked("book", "sid-a"), "a reconnect is told the grant is revoked");
+        assert!(admissions.admits("deck", "sid-b"), "the grant counter restarts per room, so the neighbour keeps its grant");
+
+        admissions.admit("book", "sid-a", "grant-1");
+        assert!(admissions.admits("book", "sid-a"), "a fresh redemption admits the sid again");
+        assert!(!admissions.is_revoked("book", "sid-a"), "and clears the older refusal");
+    }
 }

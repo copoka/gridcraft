@@ -4,7 +4,7 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use craft_live::{DocumentId, Join, JoinRequest, Role, Session};
+use craft_live::{Access, DocumentId, Invites, Join, JoinRequest, Role, Session};
 use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey};
 use gridcraft_collab_server::{ClientError, LiveRelay, RemoteSession, Rooms, Server};
 use gridcraft_core::CellRef;
@@ -164,6 +164,24 @@ fn a_viewer_in_one_room_holds_no_role_in_the_other() {
 
     let crossed = RemoteSession::connect(&server.room_url("book-b"), &token("vic", "book-a", Role::Edit, "s-vic"), b.clone());
     assert!(matches!(crossed, Err(ClientError::Auth)), "the token names book-a, the path names book-b");
+}
+
+/// A key is a capability for the room that minted it and nothing else: the guest names its room in
+/// the path, and the neighbour on the same address and port refuses the same key at the handshake.
+#[test]
+fn a_key_from_another_room_is_refused_on_a_fixed_path() {
+    let (server, _rooms) = registry(&["book-a", "book-b"]);
+    let a = DocumentId::new("book-a");
+    let ann = connect(&server, "book-a", "ann", Role::Edit, "s-ann");
+    let _ = join(&ann, &a, "ann", Join::New);
+    let (_, key) = Invites::mint(&ann, &a, Access::Edit, None).expect("the editor mints");
+
+    let (_, preview) = RemoteSession::connect_guest(&server.room_url("book-a"), key.as_str()).expect("the key admits its own room");
+    assert_eq!(preview.document, a, "the preview names the room the key was minted in");
+    assert!(preview.redeemable, "the preview does not spend the key");
+
+    let crossing = RemoteSession::connect_guest(&server.room_url("book-b"), key.as_str());
+    assert!(matches!(crossing, Err(ClientError::Auth)), "the neighbour refuses a key that is not its own");
 }
 
 /// Taking one room out of the registry stops new connections and probes for it; the neighbour keeps

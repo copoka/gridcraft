@@ -482,6 +482,46 @@ fn a_revoked_invite_still_previews_but_refuses_redemption() {
     assert_eq!(Invites::open(&guest, &key, "alice"), Err(InviteError::Revoked));
 }
 
+/// Revoking an invite leaves a grant it already issued; the grant's own revocation ends the
+/// admission: the session a guest holds is refused, a reconnect under the same key cannot resume,
+/// and the link still previews its room.
+#[test]
+fn revoking_the_grant_ends_the_guest_admission_but_revoking_the_invite_does_not() {
+    let (server, document) = start("book");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let _ = join(&ann, &document, "ann", Join::New);
+    let (invite, key) = Invites::mint(&ann, &document, Access::Edit, None).expect("the editor mints");
+
+    let (guest, _) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the guest dials with the key");
+    let OpenOutcome::Granted(grant) = Invites::open(&guest, &key, "alice").expect("alice redeems") else {
+        panic!("the first redemption grants");
+    };
+    let (session, _) = join(&guest, &document, "alice", Join::New);
+
+    // The spent invite dies; the grant lives, so the guest keeps writing and its reconnect resumes
+    // the same session.
+    Invites::revoke(&ann, &invite.id).expect("the editor revokes the spent invite");
+    let mut replica = Replica::blank("alice", Role::Edit);
+    write(&mut replica, &guest, &document, &session, "alice", "A1", "7");
+    guest.reconnect().expect("the guest reconnects");
+    let request = JoinRequest { display: "alice".into(), role: Role::Edit, resume: Join::Session(session.clone()) };
+    let _ = Session::join(&guest, &document, &request).expect("the grant survives the invite");
+
+    // The grant is the separate call: it ends the admission, so the held connection is refused and
+    // a reconnect cannot resume.
+    Invites::revoke_grant(&ann, &grant.id).expect("the editor ends the grant");
+    guest.reconnect().expect("the key still opens a socket");
+    let refused = Session::join(&guest, &document, &request).expect_err("a revoked grant admits no session");
+    assert!(refused.to_string().contains("revoked"), "{refused}");
+
+    // A fresh guest under the same key previews the room, cannot open it again, and cannot join.
+    let (late, preview) = RemoteSession::connect_guest(&server.url(), key.as_str()).expect("the revoked link still dials");
+    assert!(!preview.redeemable, "a revoked grant makes the invite unredeemable");
+    assert_eq!(Invites::open(&late, &key, "alice"), Err(InviteError::Revoked), "the grant is gone, not replayed");
+    let fresh = JoinRequest { display: "alice".into(), role: Role::Edit, resume: Join::New };
+    assert!(Session::join(&late, &document, &fresh).is_err(), "a fresh join is refused after the grant is revoked");
+}
+
 /// An invite minted with an expiry already past previews the room and refuses redemption.
 #[test]
 fn an_expired_invite_still_previews_but_refuses_redemption() {
