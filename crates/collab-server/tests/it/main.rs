@@ -1018,6 +1018,7 @@ fn a_real_oversized_change_set_travels_both_ways_in_parts() {
     );
 }
 
+mod big_workbook;
 mod health;
 mod persistence;
 mod rooms;

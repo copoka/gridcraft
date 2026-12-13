@@ -49,7 +49,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
@@ -1519,10 +1519,14 @@ impl Replica {
     }
 
     fn capture(&self, ops: &[Op]) -> Vec<CellSnapshot> {
+        // One snapshot per addressed cell, in first-occurrence order. The membership test is a
+        // set: a paste or a room seed can carry a hundred thousand cells in one set, and the
+        // linear scan this replaces was quadratic in that count.
+        let mut seen = BTreeSet::new();
         let mut out: Vec<CellSnapshot> = Vec::new();
         for op in ops {
             if let Op::Cell { sheet, at, .. } = op
-                && !out.iter().any(|known| known.sheet == *sheet && known.at == *at)
+                && seen.insert((*sheet, *at))
             {
                 out.push(CellSnapshot {
                     sheet: *sheet,
