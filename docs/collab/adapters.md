@@ -531,7 +531,13 @@ unknown key/id refusal.
     the measurement names: a client that misses more sets than the journal keeps is caught up by a
     snapshot, and that jump clears its local history — the "reasonable limits" TASK §4 allows; and
     `History::mark_touched` is quadratic in a set's changed cells against a user's recorded ones,
-    so a peer's hundred-thousand-cell paste is the next cost to watch.
+    so a peer's hundred-thousand-cell paste is the next cost to watch. Both were closed by the two
+    2026-12-13 measures recorded below; what remains of the item is the graph rebuild a structural
+    set pays.
+18. Recalculate a content set, not the workbook. Done in increment 42: the `Calc` graph is kept in
+    `Document`, a content set evaluates its own cells and their dependents, and a structural set
+    keeps the wholesale rebuild. The rebuild is still superlinear in the formula count (21–302 ms
+    for 10 000–80 000 formulas) and is now off the typing path; it is the next measured term.
 
 ## 2026-12-13 — the re-pin to the craft-libs #8139/#8201 union head
 
@@ -577,3 +583,35 @@ unknown key/id refusal.
   small sets after the paste average 220–258 ms each — the adapter's deliberate whole-workbook
   recalculation, not the marks — and a peer's structural set still clears the history, so the next
   set pays nothing. The case is skipped in a plain `cargo test`, as §74/§75/§90's are.
+
+## 2026-12-13 — a content set recalculates its own group, not the workbook
+
+- **The cost §Next 17 named as next.** `Document::apply_ops` ran `Calc::recalc_all` on every set:
+  rebuild the dependency graph from every formula and evaluate every formula. One keystroke
+  therefore cost the whole workbook, and the growth was faster than the workbook: a series of
+  single-cell text sets measured 18.4 / 47.6 / 121.8 / 279.8 ms per set at 2 500 / 5 000 / 10 000 /
+  20 000 rows (the full recalculation alone 21.2 / 57.2 / 142.6 / 302.4 ms), so each doubling of
+  the sheet multiplied the per-set cost by 2.3–2.6 — quadratic in the document, not linear.
+- **The fix.** The `Calc` graph lives beside the workbook (`Document::calc: Option<Calc>`). A
+  content set (`Cell`, `SetPython`, `RestoreCell`, style and picture writes) applies to the copy of
+  the workbook and then calls `Calc::cells_changed` for its own cells: the graph is kept, and only
+  the written cells and what reads them are evaluated. A structural set still rebuilds and
+  evaluates everything (a row insert moves the formulas themselves), as do `apply_snapshot`, the
+  block text entry, and the first set of a document that arrived without a calculation — that last
+  one is what makes the path safe for a `Replica::new` over a workbook read elsewhere.
+- **Measured after** (`crates/collab-adapter/tests/apply_recalc.rs`, `CRAFT_BIG_APPLY=1`, the same
+  four sizes and fifty sets each): the first set pays the whole pass (21.3 / 45.8 / 109.0 /
+  250.0 ms, unchanged from before), then **0.02–0.03 ms per set at every size** (min 0.02, max
+  0.07), next to a 0.00–0.04 ms replica copy. The set costs the set and its dependents; the
+  workbook's size no longer enters. A `Calc::rebuild` after a structural set still costs 21–302 ms
+  for 10 000–80 000 formulas and is the next superlinear term, now off the typing path.
+- **Correctness.** `conformance.rs` gains a case: `A1 → B1 → C1` plus a `SEQUENCE` array anchored
+  at `E1` reading `B1`, both replicas built over an uncalculated workbook, twenty content sets with
+  every value checked after each, a row insert and a write behind it, and the room's `.xlsx` commit
+  reopened as a third opinion — the wholesale recalculation on the way in agrees with the
+  incremental path cell for cell. The big workbook agrees too: `CRAFT_BIG_WORKBOOK=1` in the
+  adapter and through the socket (`crates/collab-server/tests/it/big_workbook.rs`, LibreOffice
+  phase included) both pass, a mass paste now applying in 10–13 ms where §90 recorded 0.4 s.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. History, undo
+  and the text surface keep their semantics; a content set in the workbook's Manual calc mode now
+  evaluates only the formulas it wrote (the engine's rule) where the wholesale pass evaluated all.
