@@ -1766,3 +1766,33 @@ ran the workspace: **5810 tests run, 5809 passed, 5 skipped**, the one failure
 Gate: `cargo xtask ci` on `agents`: 10/10 steps, **5812 tests run, 5812 passed, 0 failed, 5 skipped**,
 parity 282/296; a re-run on the final head hit the known load flake (`gridcraft-math::gate`, load
 155–169), which passed alone in 24.3 s. Pushed to `fork:collab/integration`.
+
+## 97. A moved formula's text is printed when it is read, not when the line moves (2026-12-13)
+
+`origin/main` is still `4e8fe95d` (0 behind / 150 ahead); `#5230` (`c67cb589`) and `#5216` are
+`mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost.** §96 left a mid-line edit on the wholesale path: a moved formula was printed the
+  moment its tree was adjusted, though the text is a pure function of the tree and the typing path
+  never reads it — a commit prints from the tree (`fmla::to_file`), and only an image or the
+  formula bar reads `text`.
+- **The fix.** `Formula.text` is a `FormulaText`: text from a file or a user is ready, a formula
+  from a tree keeps the tree and prints in a `OnceLock` on first read (`Deref`/`Serialize` give the
+  canonical text, `is_pending()` names the deferral). `Formula::from_expr` no longer prints, and
+  `line_rewrite_plan` no longer falls back to the wholesale walk for a line over most of the sheet:
+  the graph names exactly the formulas whose tree the line changes.
+- **Measured** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`, 10 000 / 20 000 / 40 000 / 80 000
+  formulas): the mid-line rewrite is **5.0 / 12.1 / 23.8 / 61.4 ms** against 5.9 / 15.7 / 33.4 /
+  72.9 wholesale, and with every pending text read out 10.1 / 26.0 / 50.4 / 152.7 — deferred, not
+  removed; a line below the data stays 1.1 / 3.0 / 8.2 / 17.5 ms, a replica's whole insert at
+  80 000 is 173.1 ms. The app's own line commands still walk wholesale but no longer print eagerly.
+- **Tests.** A `model` case holds a tree formula's pending text and the image that prints it; a
+  `workbook` case holds a line rewrite leaving an unreached text alone and printing a moved one;
+  the §94 conformance case compares every formula's text with its tree on both replicas and in the
+  commit (`assert_commit_agrees`, a helper clippy's complexity budget forced out of the test).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`): 10/10 steps, **5814 tests run, 5814 passed,
+0 failed, 5 skipped**, parity 282/296, adapter 81. Two earlier runs on the same head hit the known
+load flake under load 61–177 (`gridcraft-math::gate` 72–79 s, `macro_editor` 17.7 s); both passed
+alone (28.1 s and 3.1 s), and the clean run came at load 15. Pushed to `fork:collab/integration`;
+contract, pin, relay and `.github` untouched.
