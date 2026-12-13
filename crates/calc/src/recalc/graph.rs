@@ -117,23 +117,44 @@ impl<T: Copy + Ord> Intervals<T> {
         // Two sorted runs: the stable sort merges them in linear time.
         all.sort();
         all.dedup();
-        let size = all.len().next_power_of_two();
-        let mut max_end = vec![0; 2 * size];
-        if let Some(leaves) = max_end.get_mut(size..) {
-            for (slot, it) in leaves.iter_mut().zip(&all) {
-                *slot = it.1;
-            }
-        }
-        for i in (1..size).rev() {
-            let m = max_end.get(2 * i).copied().unwrap_or(0).max(max_end.get(2 * i + 1).copied().unwrap_or(0));
-            if let Some(slot) = max_end.get_mut(i) {
-                *slot = m;
-            }
-        }
+        self.max_end = max_end_tree(&all);
         self.dead = vec![false; all.len()];
         self.dead_count = 0;
         self.items = all;
-        self.max_end = max_end;
+    }
+
+    /// Moves every entry through `map` (returning `None` for one the edit removed) without
+    /// re-sorting what stays in order: a shift is monotone, so the sorted items keep their order
+    /// and only the tree is rebuilt, in linear time. Dead entries are dropped here.
+    pub(super) fn remap(&mut self, mut map: impl FnMut(u32, u32, T) -> Option<(u32, u32, T)>) {
+        let items = std::mem::take(&mut self.items);
+        let dead = std::mem::take(&mut self.dead);
+        let mut live: Vec<(u32, u32, T)> = Vec::with_capacity(items.len());
+        for (i, (r0, r1, t)) in items.into_iter().enumerate() {
+            if dead.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(it) = map(r0, r1, t) {
+                live.push(it);
+            }
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut next_pending = BTreeSet::new();
+        for (r0, r1, t) in pending {
+            if let Some(it) = map(r0, r1, t) {
+                next_pending.insert(it);
+            }
+        }
+        // A monotone mapping keeps the order; only entries that collapsed onto one start (a
+        // deletion) can tie, and the payload may order them differently, so check before sorting.
+        if !live.windows(2).all(|w| w[0] <= w[1]) {
+            live.sort();
+        }
+        self.max_end = max_end_tree(&live);
+        self.dead = vec![false; live.len()];
+        self.dead_count = 0;
+        self.items = live;
+        self.pending = next_pending;
     }
 
     /// Calls `f` for every interval overlapping rows `a..=b` (`r0 <= b && r1 >= a`). Returns the
@@ -215,6 +236,25 @@ impl<T: Copy + Ord> Intervals<T> {
         let mid = lo + (hi - lo) / 2;
         1 + self.walk(2 * node, lo, mid, p, a, f) + self.walk(2 * node + 1, mid, hi, p, a, f)
     }
+}
+
+/// The implicit segment tree over sorted `items`: node `i` (children `2i`, `2i + 1`) holds the
+/// largest end below it, leaves start at `max_end.len() / 2`.
+fn max_end_tree<T>(items: &[(u32, u32, T)]) -> Vec<u32> {
+    let size = items.len().next_power_of_two();
+    let mut max_end = vec![0; 2 * size];
+    if let Some(leaves) = max_end.get_mut(size..) {
+        for (slot, it) in leaves.iter_mut().zip(items) {
+            *slot = it.1;
+        }
+    }
+    for i in (1..size).rev() {
+        let m = max_end.get(2 * i).copied().unwrap_or(0).max(max_end.get(2 * i + 1).copied().unwrap_or(0));
+        if let Some(slot) = max_end.get_mut(i) {
+            *slot = m;
+        }
+    }
+    max_end
 }
 
 /// Range-index entries one dependency walk has already listed (see [`Graph::dependents_untaken`]).
@@ -514,22 +554,102 @@ fn map_area(shift: &Shift, area: Area) -> Option<(Area, bool)> {
     }
 }
 
+/// Whether the edit moves cells (and so keys) on `sheet`.
+fn moved_sheet(shift: &Shift, sheet: usize) -> bool {
+    match shift {
+        Shift::Lines { sheet: edited, .. } => *edited == sheet,
+        Shift::Sheets(_) => true,
+    }
+}
+
+/// Where the column of a range index moved; the row axis leaves it alone.
+fn map_col(shift: &Shift, sheet: usize, col: u32) -> Option<u32> {
+    match shift {
+        Shift::Lines { sheet: edited, axis: Axis::Cols, at, count, insert } if *edited == sheet => map_index(col, *at, *count, *insert, MAX_COLS),
+        _ => Some(col),
+    }
+}
+
+/// Where an interval on `axis` of a range index on `sheet` moved; an axis the edit does not touch
+/// (or another sheet) keeps it.
+fn map_interval(shift: &Shift, sheet: usize, axis: Axis, lo: u32, hi: u32) -> Option<(u32, u32)> {
+    match shift {
+        Shift::Lines { sheet: edited, axis: edited_axis, at, count, insert } if *edited == sheet && *edited_axis == axis => map_span(
+            lo,
+            hi,
+            *at,
+            *count,
+            *insert,
+            match axis {
+                Axis::Rows => MAX_ROWS,
+                Axis::Cols => MAX_COLS,
+            },
+        ),
+        _ => Some((lo, hi)),
+    }
+}
+
+/// Takes out the entries of a map whose key `take` accepts, leaving the rest in place.
+fn take_where<K, V>(map: &mut HashMap<K, V>, mut take: impl FnMut(&K) -> bool) -> Vec<(K, V)>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    let keys: Vec<K> = map.keys().filter(|k| take(k)).copied().collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(v) = map.remove(&k) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+/// Moves one index set's dependent keys with the edit and drops the ones resolved again. A set
+/// with nothing on a moved sheet is left alone, so a line edit only walks the edited sheet's edges.
+fn remap_set(set: &mut HashSet<Key>, shift: &Shift, dropped: &HashSet<Key>) {
+    if !set.iter().any(|k| moved_sheet(shift, k.0) || dropped.contains(k)) {
+        return;
+    }
+    let old: Vec<Key> = set.drain().collect();
+    for k in old {
+        if dropped.contains(&k) {
+            continue;
+        }
+        if let Some(k) = map_key(shift, k) {
+            set.insert(k);
+        }
+    }
+}
+
 impl Graph {
     /// Follows a structural edit the workbook has already taken: every node key and precedent area
     /// moves the way the cells and the rewritten formulas moved, so the graph is not resolved again
-    /// from every formula. The reverse indexes are built from the moved nodes.
+    /// from every formula. The reverse index moves in place — its keys and intervals shift, its
+    /// entries are not rebuilt from the areas — and only the edited sheet is walked.
     ///
     /// The mapping is the same [`map_index`]/[`map_span`] pair `adjust` rewrites references with,
     /// so a shifted formula reads exactly the cells its data moved to and keeps its value. What the
     /// edit can change is reported in [`Moved`]: a range that gained or lost lines, an area taken
     /// with the deleted ones, a formula that has to be resolved again.
     pub(super) fn restructure(&mut self, shift: &Shift) -> Moved {
-        let old = std::mem::take(self);
         let mut moved = Moved::default();
-        let mut graph = Graph::default();
-        for (k, node) in old.nodes {
-            let Some(cell) = map_cell(shift, k.0, k.1) else { continue };
-            let Some(sheet) = map_sheet(shift, k.0) else { continue };
+        // Nodes gone with their line or sheet: their index entries leave with them.
+        let mut dropped: HashSet<Key> = HashSet::default();
+
+        // Nodes: a line edit moves one sheet's cells, a sheet map re-indexes them all.
+        let moving: Vec<(Key, Node)> = match shift {
+            Shift::Lines { sheet, .. } => take_where(&mut self.nodes, |k| k.0 == *sheet),
+            Shift::Sheets(_) => std::mem::take(&mut self.nodes).into_iter().collect(),
+        };
+        for (k, node) in moving {
+            let Some(sheet) = map_sheet(shift, k.0) else {
+                dropped.insert(k);
+                continue;
+            };
+            let Some(cell) = map_cell(shift, k.0, k.1) else {
+                dropped.insert(k);
+                continue;
+            };
             let key = (sheet, cell);
             let mut areas = Vec::with_capacity(node.areas.len());
             let mut again = false;
@@ -544,16 +664,150 @@ impl Graph {
                 }
             }
             if again {
+                dropped.insert(k);
                 moved.rederive.push(key);
                 continue;
             }
             if eval {
                 moved.eval.push(key);
             }
-            graph.insert(key, Node { areas, dynamic: node.dynamic });
+            self.nodes.insert(key, Node { areas, dynamic: node.dynamic });
         }
-        graph.settle();
-        *self = graph;
+
+        // A node on another sheet can still read the edited one: its key stays, its areas move.
+        // One whose area the patch cannot place is taken out of the graph and resolved again from
+        // the workbook; its index still holds the old coordinates here, so the removal is exact,
+        // and the resolution inserts it anew under the same key.
+        if let Shift::Lines { sheet: edited, .. } = shift {
+            let mut again: Vec<Key> = Vec::new();
+            for (k, node) in self.nodes.iter_mut() {
+                if k.0 == *edited {
+                    continue;
+                }
+                let mut mapped = Vec::with_capacity(node.areas.len());
+                let mut unplaceable = false;
+                let mut eval = false;
+                for area in &node.areas {
+                    if area.sheet != *edited {
+                        mapped.push(*area);
+                        continue;
+                    }
+                    match map_area(shift, *area) {
+                        Some((area, changed)) => {
+                            mapped.push(area);
+                            eval |= changed;
+                        }
+                        None => unplaceable = true,
+                    }
+                }
+                if unplaceable {
+                    again.push(*k);
+                    continue;
+                }
+                node.areas = mapped;
+                if eval {
+                    moved.eval.push(*k);
+                }
+            }
+            for k in again {
+                self.remove(k);
+                moved.rederive.push(k);
+            }
+        }
+
+        // Cell precedents: the key moves with its cell, the dependent keys with their formulas.
+        let moving = take_where(&mut self.cell_deps, |k| moved_sheet(shift, k.0));
+        for set in self.cell_deps.values_mut() {
+            remap_set(set, shift, &dropped);
+        }
+        for ((sheet, cell), mut set) in moving {
+            let Some(new_sheet) = map_sheet(shift, sheet) else { continue };
+            let Some(new_cell) = map_cell(shift, sheet, cell) else { continue };
+            remap_set(&mut set, shift, &dropped);
+            if !set.is_empty() {
+                self.cell_deps.insert((new_sheet, new_cell), set);
+            }
+        }
+
+        // Column intervals: a column key moves only on a column edit; the rows of every interval
+        // and every dependent on the edited sheet move either way.
+        let moving = take_where(&mut self.col_deps, |k| match shift {
+            Shift::Lines { sheet, axis: Axis::Cols, .. } => k.0 == *sheet,
+            Shift::Sheets(_) => true,
+            _ => false,
+        });
+        for ((sheet, _), intervals) in self.col_deps.iter_mut() {
+            let sheet = *sheet;
+            intervals.remap(|r0, r1, k| {
+                if dropped.contains(&k) {
+                    return None;
+                }
+                let (r0, r1) = map_interval(shift, sheet, Axis::Rows, r0, r1)?;
+                Some((r0, r1, map_key(shift, k)?))
+            });
+        }
+        for ((sheet, col), mut intervals) in moving {
+            let Some(new_sheet) = map_sheet(shift, sheet) else { continue };
+            let Some(new_col) = map_col(shift, sheet, col) else { continue };
+            intervals.remap(|r0, r1, k| {
+                if dropped.contains(&k) {
+                    return None;
+                }
+                let (r0, r1) = map_interval(shift, sheet, Axis::Rows, r0, r1)?;
+                Some((r0, r1, map_key(shift, k)?))
+            });
+            if !intervals.is_empty() {
+                self.col_deps.insert((new_sheet, new_col), intervals);
+            }
+        }
+
+        // Wide ranges: the sheet moves under a sheet map, the rows and the columns of the entry
+        // move on the matching line edit, and the dependent moves with its formula.
+        let moving = take_where(&mut self.wide_deps, |_| matches!(shift, Shift::Sheets(_)));
+        for (sheet, intervals) in self.wide_deps.iter_mut() {
+            let sheet = *sheet;
+            intervals.remap(|r0, r1, (c0, c1, k)| {
+                if dropped.contains(&k) {
+                    return None;
+                }
+                let (r0, r1) = map_interval(shift, sheet, Axis::Rows, r0, r1)?;
+                let (c0, c1) = map_interval(shift, sheet, Axis::Cols, c0, c1)?;
+                Some((r0, r1, (c0, c1, map_key(shift, k)?)))
+            });
+        }
+        for (sheet, mut intervals) in moving {
+            let Some(new_sheet) = map_sheet(shift, sheet) else { continue };
+            intervals.remap(|r0, r1, (c0, c1, k)| {
+                if dropped.contains(&k) {
+                    return None;
+                }
+                let (r0, r1) = map_interval(shift, sheet, Axis::Rows, r0, r1)?;
+                let (c0, c1) = map_interval(shift, sheet, Axis::Cols, c0, c1)?;
+                Some((r0, r1, (c0, c1, map_key(shift, k)?)))
+            });
+            if !intervals.is_empty() {
+                self.wide_deps.insert(new_sheet, intervals);
+            }
+        }
+
+        // Formulas with references only known while evaluating keep moving with their cells.
+        let dynamic = std::mem::take(&mut self.dynamic);
+        for k in dynamic {
+            if dropped.contains(&k) {
+                continue;
+            }
+            if let Some(k) = map_key(shift, k) {
+                self.dynamic.insert(k);
+            }
+        }
+
+        // Every interval touched by the shift may hold pending insertions now, so let the settle
+        // merge them and drop the indexes left empty.
+        self.col_deps.retain(|_, v| !v.is_empty());
+        self.wide_deps.retain(|_, v| !v.is_empty());
+        self.unsettled_cols = self.col_deps.keys().copied().collect();
+        self.unsettled_wide = self.wide_deps.keys().copied().collect();
+        self.settle();
         moved
     }
 }

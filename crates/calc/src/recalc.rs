@@ -1070,6 +1070,29 @@ pub(crate) mod tests {
         edited
     }
 
+    /// References to a line-edited sheet from the other sheets move with the same `adjust` call
+    /// the adapter makes; `with_lines` above rewrites the edited sheet's own formulas only.
+    fn rewrite_other_sheets(wb: &mut Workbook, target: &str, at: u32, count: u32, insert: bool) {
+        use gridcraft_formula::adjust::{Axis, Edit as Rewrite, adjust_if_changed};
+        let rewrite = if insert { Rewrite::Insert { axis: Axis::Rows, at, count } } else { Rewrite::Delete { axis: Axis::Rows, at, count } };
+        for si in 1..wb.sheets.len() {
+            let host = wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
+            let Some(sheet) = wb.sheet_mut(si) else { continue };
+            let formulas: Vec<(CellRef, std::sync::Arc<Formula>)> =
+                sheet.cells.iter().filter_map(|(c, cell)| cell.formula.clone().map(|f| (c, f))).collect();
+            for (c, formula) in formulas {
+                let Some(expr) = formula.expr() else { continue };
+                let Some(next) = adjust_if_changed(&expr, &host, target, &rewrite) else { continue };
+                let mut next = Formula::from_expr(next);
+                next.array = formula.array;
+                next.dynamic = formula.dynamic;
+                if let Some(cell) = sheet.cells.get_mut(c) {
+                    cell.formula = Some(std::sync::Arc::new(next));
+                }
+            }
+        }
+    }
+
     /// Every value of a sheet's first block, for comparing two documents.
     fn block(wb: &Workbook) -> Vec<Value> {
         let mut out = Vec::new();
@@ -1151,6 +1174,129 @@ pub(crate) mod tests {
             !spilled.restructure(&mut shifted, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 1, count: 1, insert: true }),
             "a spilled sheet is rebuilt"
         );
+    }
+
+    /// Every value of every sheet, for comparing two documents cell for cell.
+    fn all_values(wb: &Workbook) -> Vec<(usize, CellRef, Value)> {
+        let mut out = Vec::new();
+        for (si, sheet) in wb.sheets.iter().enumerate() {
+            for (c, cell) in sheet.cells.iter() {
+                out.push((si, c, cell.value.clone()));
+            }
+        }
+        out
+    }
+
+    /// The reverse index moves with the cells, not only the nodes: after an insertion a precedent
+    /// is found under its new key through the single-cell, column and wide-range indexes, a
+    /// dependent on another sheet follows its formula, and later edits reach all of them — the
+    /// deletion that takes the lines back leaves the same answers a whole recalculation gives.
+    #[test]
+    fn a_structural_edit_moves_the_reverse_index_in_place() {
+        use super::Edit;
+        use gridcraft_formula::adjust::Axis;
+        use std::sync::Arc;
+
+        let at = |s: &str| CellRef::parse(s).unwrap();
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        wb.sheets.push(Arc::new(gridcraft_model::Sheet::new("Lookup")));
+        {
+            let data = wb.sheet_mut(0).expect("Data");
+            for row in 0..10u32 {
+                data.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(f64::from(row + 1))));
+            }
+            data.cells.set(at("B1"), Cell::formula(Formula::new("=SUM($A$1:$A$6)")));
+            data.cells.set(at("B2"), Cell::formula(Formula::new("=SUM(A:A)")));
+            data.cells.set(at("B20"), Cell::formula(Formula::new("=SUM(1:6)")));
+            data.cells.set(at("B4"), Cell::formula(Formula::new("=INDIRECT(\"A\"&7)")));
+            let lookup = wb.sheet_mut(1).expect("Lookup");
+            lookup.cells.set(at("A1"), Cell::formula(Formula::new("=SUM(Data!A2:A5)")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        // Two rows inserted at row index 2: cells from A3 down move, the formulas with them.
+        let mut edited = with_lines(&wb, 2, 2, true);
+        rewrite_other_sheets(&mut edited, "Data", 2, 2, true);
+        assert!(calc.restructure(&mut edited, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 2, count: 2, insert: true }));
+        let mut whole = edited.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&edited), all_values(&whole), "the insertion leaves what a whole recalculation gives");
+
+        // The node on another sheet moved its own area too, though its key stayed.
+        use crate::eval::Area;
+        assert_eq!(
+            calc.graph.precedents_of((1, at("A1"))),
+            vec![Area { sheet: 0, range: RangeRef::new(at("A2"), at("A7")) }],
+            "the cross-sheet range spans the insertion"
+        );
+
+        // A5 is the old A3: every index answers under the new key, and the wide formula moved
+        // below the insertion with its own cells.
+        let mut deps = Vec::new();
+        calc.graph.dependents(0, at("A5"), &mut deps);
+        deps.sort_unstable();
+        assert_eq!(deps, vec![(0, at("B1")), (0, at("B2")), (0, at("B22")), (1, at("A1"))]);
+
+        // An edit through the moved indexes updates the formula on the same sheet and on another.
+        edited.sheet_mut(0).expect("Data").cells.set(at("A5"), Cell::value(Value::Number(100.0)));
+        calc.cells_changed(&mut edited, &[(0, at("A5"))]);
+        let mut whole = edited.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&edited), all_values(&whole), "an edit reaches the formulas through the moved index");
+        // The wide range spans the insertion, so a cell in its new row reaches only that formula.
+        let before = edited.sheet(0).expect("Data").value(at("B1"));
+        edited.sheet_mut(0).expect("Data").cells.set(at("C5"), Cell::value(Value::Number(7.0)));
+        calc.cells_changed(&mut edited, &[(0, at("C5"))]);
+        assert_eq!(edited.sheet(0).expect("Data").value(at("B1")), before, "a column range does not read C5");
+        let mut whole = edited.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&edited), all_values(&whole), "the wide range answers through its moved index");
+
+        // The deletion takes the two lines back: the intervals shrink with the cells.
+        let mut back = with_lines(&edited, 2, 2, false);
+        rewrite_other_sheets(&mut back, "Data", 2, 2, false);
+        assert!(calc.restructure(&mut back, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 2, count: 2, insert: false }));
+        let mut whole = back.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&back), all_values(&whole), "the deletion leaves what a whole recalculation gives");
+        assert_eq!(
+            calc.graph.precedents_of((1, at("A1"))),
+            vec![Area { sheet: 0, range: RangeRef::new(at("A2"), at("A5")) }],
+            "the cross-sheet range shrinks back with the deletion"
+        );
+        // The old A3 is A3 again, and editing it still reaches the formulas.
+        back.sheet_mut(0).expect("Data").cells.set(at("A3"), Cell::value(Value::Number(50.0)));
+        calc.cells_changed(&mut back, &[(0, at("A3"))]);
+        let mut whole = back.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&back), all_values(&whole), "an edit after the deletion reaches the formulas");
+    }
+
+    /// A sheet move re-indexes the graph's sheets: the same cells under their new sheet numbers
+    /// point at each other, and the values follow an edit across the move.
+    #[test]
+    fn a_sheet_move_shifts_the_reverse_index() {
+        use super::Edit;
+        use std::sync::Arc;
+
+        let at = |s: &str| CellRef::parse(s).unwrap();
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        wb.sheets.push(Arc::new(gridcraft_model::Sheet::new("Calc")));
+        wb.sheet_mut(0).expect("Data").cells.set(at("A1"), Cell::value(Value::Number(5.0)));
+        wb.sheet_mut(1).expect("Calc").cells.set(at("A1"), Cell::formula(Formula::new("=Data!A1")));
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        // Calc moves in front of Data: the formula changes sheet, its precedent changes index.
+        wb.sheets.swap(0, 1);
+        assert!(calc.restructure(&mut wb, Edit::SheetMoved { from: 1, to: 0 }));
+        assert_eq!(wb.sheet(0).expect("Calc").value(at("A1")), Value::Number(5.0), "a move keeps the values");
+        wb.sheet_mut(1).expect("Data").cells.set(at("A1"), Cell::value(Value::Number(9.0)));
+        calc.cells_changed(&mut wb, &[(1, at("A1"))]);
+        assert_eq!(wb.sheet(0).expect("Calc").value(at("A1")), Value::Number(9.0), "the dependent moved with the formula");
     }
 
     /// One changed cell on a sheet with many small spills does not index them just because the

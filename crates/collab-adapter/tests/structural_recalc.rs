@@ -138,25 +138,34 @@ fn profile(rows: u32) -> Profile {
     let mut calc = Calc::default();
     calc.recalc_all(&mut workbook.clone());
 
-    let mut inserted = with_lines(&workbook, middle, 1, true);
-    let (patch_insert, _) =
-        time(|| {
-            assert!(calc.restructure(
-                &mut inserted,
-                Edit::Lines { sheet: 0, axis: gridcraft_formula::adjust::Axis::Rows, at: middle, count: 1, insert: true }
-            ))
-        });
-    let (whole_insert, _) = time(|| Calc::default().recalc_all(&mut inserted));
-
-    let mut deleted = with_lines(&workbook, middle, 1, false);
-    let (patch_delete, _) =
-        time(|| {
-            assert!(calc.restructure(
-                &mut deleted,
-                Edit::Lines { sheet: 0, axis: gridcraft_formula::adjust::Axis::Rows, at: middle, count: 1, insert: false }
-            ))
-        });
-    let (whole_delete, _) = time(|| Calc::default().recalc_all(&mut deleted));
+    // The first structural pass after a wholesale recalculation pays fresh pages, and an insert
+    // timed after a delete looks cheaper than the same work timed first. Time the second of two
+    // runs on the same graph state, so the number is the shift and not the allocator.
+    let patch = |insert: bool| {
+        let run = || {
+            let mut wb = with_lines(&workbook, middle, 1, insert);
+            let mut graph = calc.clone();
+            let started = Instant::now();
+            assert!(graph.restructure(&mut wb, Edit::Lines { sheet: 0, axis: gridcraft_formula::adjust::Axis::Rows, at: middle, count: 1, insert }));
+            started.elapsed()
+        };
+        run();
+        run()
+    };
+    let patch_insert = patch(true);
+    let patch_delete = patch(false);
+    let whole = |insert: bool| {
+        let run = || {
+            let mut wb = with_lines(&workbook, middle, 1, insert);
+            let started = Instant::now();
+            Calc::default().recalc_all(&mut wb);
+            started.elapsed()
+        };
+        run();
+        run()
+    };
+    let whole_insert = whole(true);
+    let whole_delete = whole(false);
 
     // The whole path a room pays. The relay's graph is warmed by one text set first, so the
     // structural set it measures is the patch; a fresh replica would take the wholesale path.
@@ -170,7 +179,14 @@ fn profile(rows: u32) -> Profile {
     let add = peer.author(vec![Op::AddSheet { key: SheetKey(1), name: "Extra".into() }]).expect("add");
     let (apply_sheet, _) = time(|| relay.apply_remote(&add).expect("the relay adds a sheet"));
 
-    let (recalc_all, _) = time(|| Calc::default().recalc_all(&mut workbook.clone()));
+    let open = || {
+        let mut wb = workbook.clone();
+        let started = Instant::now();
+        Calc::default().recalc_all(&mut wb);
+        started.elapsed()
+    };
+    open();
+    let recalc_all = open();
 
     Profile { rows, formulas, patch_insert, whole_insert, patch_delete, whole_delete, apply_insert, apply_delete, apply_sheet, recalc_all }
 }
