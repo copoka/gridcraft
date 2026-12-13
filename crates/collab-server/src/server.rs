@@ -273,25 +273,13 @@ fn split_parts(entries: Vec<protocol::EntryDto>) -> (Vec<Reply>, Vec<protocol::E
     (parts, rest)
 }
 
-/// Change-set parts held between messages. Keyed by the admitted session and the client's
-/// submission name; a finished set remembers the version it landed on, so a retry of a part after
-/// a lost reply answers the same version instead of applying the set a second time.
+/// Change-set parts held between messages, keyed by the admitted session and the client's
+/// submission name. A finished set is not remembered here: the relay keeps the name with the set
+/// it landed on, durably, so a retry after a lost reply — or after a restart — answers the same
+/// version instead of applying the set a second time.
 #[derive(Default)]
 struct Submissions {
     open: BTreeMap<(String, String), changes::Assembler>,
-    done: BTreeMap<(String, String), u64>,
-}
-
-impl Submissions {
-    /// Bound the finished sets a room remembers; a retry older than this many completed sets is
-    /// beyond the transport's retry window and is refused as a fresh set.
-    fn remember(&mut self, key: (String, String), sequence: u64) {
-        const KEPT: usize = 64;
-        if self.done.len() >= KEPT {
-            self.done.pop_first();
-        }
-        self.done.insert(key, sequence);
-    }
 }
 
 /// One part as a client names it, gathered from the call so the collector keeps a short signature.
@@ -305,10 +293,13 @@ struct PartSubmission {
 
 /// Collect one part of a change set and apply the whole set once the last part lands. The replica
 /// sees one command, so an oversized set takes one version whether it travelled in one message or
-/// in five, and a lost part only leaves the set incomplete: no version moves until it is whole.
+/// in five, and a lost part only leaves the set incomplete: no version moves until it is whole. A
+/// name the room already landed answers its version before any part is buffered, so a retry after
+/// a restart costs no assembly and moves no version.
 fn submit_part(
     relay: &LiveRelay,
     document: &DocumentId,
+    sid: &str,
     pending: &Mutex<Submissions>,
     part: PartSubmission,
 ) -> Result<Reply, (&'static str, String)> {
@@ -321,11 +312,11 @@ fn submit_part(
         return Err(("too_large", format!("a change-set part is {} bytes, above the {} byte part limit", slice.len(), changes::MAX_PART_BYTES)));
     }
     let key = (session.as_str().to_owned(), change.clone());
+    if let Some(sequence) = relay.landed(sid, &change) {
+        return Ok(Reply::Part { change, index, total, sequence: Some(sequence) });
+    }
     let step = {
         let mut held = pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(sequence) = held.done.get(&key) {
-            return Ok(Reply::Part { change, index, total, sequence: Some(*sequence) });
-        }
         if !held.open.contains_key(&key) {
             const OPEN: usize = 8;
             if held.open.len() >= OPEN {
@@ -344,11 +335,12 @@ fn submit_part(
         changes::Step::Pending => Ok(Reply::Part { change, index, total, sequence: None }),
         changes::Step::Done(bytes) => {
             let body = Body::Command { scope: Scope::new(gridcraft_collab_adapter::CHANGE_SCOPE), payload: bytes };
-            match relay.submit(document, session, body) {
+            // The name rides into the set's own record, so the flush that makes the version
+            // durable is the one that makes a later retry under it a no-op.
+            match relay.submit_named(document, session, body, Some(&change)) {
                 Ok(sequence) => {
                     let mut held = pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     held.open.remove(&key);
-                    held.remember(key, sequence.0);
                     Ok(Reply::Part { change, index, total, sequence: Some(sequence.0) })
                 }
                 // The buffer stays whole, so a repeat of the last part retries the apply. The
@@ -422,7 +414,7 @@ fn dispatch(relay: &LiveRelay, claims: &Claims, request: Request, opened: &Mutex
         Call::SubmitPart { session, change, index, total, payload, .. } => {
             let session = SessionId::new(session);
             editor(relay, &session, "send a change set")
-                .and_then(|()| submit_part(relay, &document, pending, PartSubmission { session, change, index, total, payload }))
+                .and_then(|()| submit_part(relay, &document, &claims.sid, pending, PartSubmission { session, change, index, total, payload }))
         }
         Call::Leave { session, .. } => {
             // A session that leaves drops the parts it had not finished: they were never

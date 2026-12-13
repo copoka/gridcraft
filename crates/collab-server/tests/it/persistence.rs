@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_live::{Body, DocumentId, Join, JoinRequest, Role, Sequence, Session};
-use gridcraft_collab_adapter::{CellInput, Op, Replica, SheetKey, Snapshot};
+use craft_live::{Body, DocumentId, Join, JoinRequest, ReplicaId, Role, Scope, Sequence, Session, Texts};
+use gridcraft_collab_adapter::{CHANGE_SCOPE, CellInput, Op, Origin, Proposal, Replica, SheetKey, Snapshot, TextDraft, cell_text_id};
 use gridcraft_collab_server::{LiveRelay, RemoteSession, Server, command_tail};
 use gridcraft_core::CellRef;
 
@@ -200,6 +200,140 @@ fn a_log_serves_one_room() {
     LiveRelay::open(scratch.log(), DocumentId::new("book"), 100).expect("the room opens");
     let refused = LiveRelay::open(scratch.log(), DocumentId::new("other"), 100);
     assert!(refused.is_err(), "a log cannot serve two rooms");
+}
+
+/// A room reopened on its log returns the lock-free texts its two clients wrote, at the version it
+/// acknowledged, and a chunked submission repeated under the same name after the restart answers
+/// the version the set already took instead of applying it a second time.
+#[test]
+fn texts_and_a_repeated_submission_survive_a_restart() {
+    let scratch = Scratch::new("texts");
+    let document = DocumentId::new("book");
+    let text = cell_text_id(SheetKey(0), CellRef::parse("A1").expect("a cell address"));
+    let body = Proposal {
+        actor: "ann".into(),
+        origin: Origin::Edit,
+        ops: vec![Op::Cell {
+            sheet: SheetKey(0),
+            at: CellRef::parse("B1").expect("a cell address"),
+            input: CellInput::Auto("=".to_owned() + &"1+".repeat(40) + "1"),
+        }],
+    }
+    .to_body()
+    .expect("the proposal encodes");
+    let chunk = 16;
+    let landed;
+    {
+        let relay = LiveRelay::open(scratch.log(), document.clone(), 100).expect("the room opens");
+        let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+        let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+        let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+        let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+        let (bob_session, _) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+
+        Texts::create(&ann, &document, &text).expect("ann creates the text");
+        let mut left = TextDraft::new(text.clone(), ReplicaId(1));
+        for op in &left.append("hello ") {
+            Texts::apply(&ann, &document, &text, op).expect("ann merges her run");
+        }
+        let mut right = TextDraft::new(text.clone(), ReplicaId(2));
+        for op in &right.append("world") {
+            Texts::apply(&bob, &document, &text, op).expect("bob merges his run into the same text");
+        }
+        assert_eq!(Texts::text(&bob, &document, &text).expect("the text reads"), "hello world", "both clients' runs are one text");
+
+        Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("the change scope is locked");
+        landed = ann
+            .submit_in_parts(&document, &ann_session, body.clone(), chunk, None)
+            .expect("the chunked set completes")
+            .expect("the set took a version");
+        assert_eq!(landed, Sequence(1), "the set landed on the first version");
+        assert_eq!(bob.subscribe(&document, &bob_session, Sequence(0)).expect("bob reads the tail").len(), 1);
+    }
+
+    let relay = LiveRelay::open(scratch.log(), document.clone(), 100).expect("the room reopens on its log");
+    let health = relay.health();
+    assert_eq!(health.texts, 1, "the text came back from the log");
+    assert_eq!(health.journal.head, 1, "the acknowledgment and the texts agree after the restart");
+    let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the restarted relay binds");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann reconnects");
+    let (ann_session, tail) = join(&ann, &document, "ann", Join::After(Sequence(0)));
+    assert_eq!(tail.len(), 1, "the set came back with its version");
+    assert_eq!(Texts::text(&ann, &document, &text).expect("the text reads"), "hello world", "the same text in the same version");
+
+    // The same submission under the same name is answered with the version it already took, with
+    // no lock taken after the restart and no version moved.
+    let repeated = ann.submit_in_parts(&document, &ann_session, body, chunk, None).expect("a retry is answered");
+    assert_eq!(repeated, Some(landed), "the retry answers the version the set already took");
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob reconnects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::After(Sequence(1)));
+    assert!(bob.subscribe(&document, &bob_session, Sequence(1)).expect("bob subscribes").is_empty(), "the retry moved no version");
+
+    // A genuinely new set still lands on the restored counter rather than on the retry's version.
+    let fresh = Proposal {
+        actor: "bob".into(),
+        origin: Origin::Edit,
+        ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("A2").expect("a cell address"), input: CellInput::Auto("2".into()) }],
+    }
+    .to_body()
+    .expect("the proposal encodes");
+    Session::acquire(&bob, &document, &bob_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("bob locks the change scope");
+    let next = bob.submit_in_parts(&document, &bob_session, fresh, chunk, None).expect("the new set completes");
+    assert_eq!(next, Some(Sequence(2)), "the counter continued past the restored version");
+}
+
+/// A compaction rewrite carries the text records and the finished names the contract does not
+/// version: after the restart the text reads back and a retry of the evicted set is still a no-op.
+#[test]
+fn a_compaction_keeps_the_texts_and_the_finished_names() {
+    let scratch = Scratch::new("compacted-texts");
+    let document = DocumentId::new("book");
+    let text = cell_text_id(SheetKey(0), CellRef::parse("C1").expect("a cell address"));
+    let first = Proposal {
+        actor: "ann".into(),
+        origin: Origin::Edit,
+        ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("A1").expect("a cell address"), input: CellInput::Auto("1+".repeat(40) + "1") }],
+    }
+    .to_body()
+    .expect("the proposal encodes");
+    let chunk = 16;
+    {
+        let relay = LiveRelay::open(scratch.log(), document.clone(), 1).expect("the room opens");
+        let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the relay binds");
+        let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+        let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+        Texts::create(&ann, &document, &text).expect("the text is created");
+        for op in &TextDraft::new(text.clone(), ReplicaId(1)).append("note") {
+            Texts::apply(&ann, &document, &text, op).expect("the op merges");
+        }
+        Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("the change scope is locked");
+        let landed = ann.submit_in_parts(&document, &ann_session, first.clone(), chunk, None).expect("the first set lands");
+        assert_eq!(landed, Some(Sequence(1)));
+        // A second set compacts the journal past the first, so the log the room leaves behind is a
+        // snapshot, the name of the evicted set and the text records.
+        Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("the second set locks");
+        let second = Proposal {
+            actor: "ann".into(),
+            origin: Origin::Edit,
+            ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("B1").expect("a cell address"), input: CellInput::Auto("2".into()) }],
+        }
+        .to_body()
+        .expect("the proposal encodes");
+        assert_eq!(ann.submit_in_parts(&document, &ann_session, second, chunk, None).expect("the second set lands"), Some(Sequence(2)));
+    }
+
+    let relay = LiveRelay::open(scratch.log(), document.clone(), 1).expect("the compacted room reopens");
+    assert_eq!(relay.health().texts, 1, "the text survived the compaction rewrite");
+    assert_eq!(relay.health().journal.base, 1, "the compaction point came back");
+    let server = Server::serve(relay, document.clone(), SECRET.to_vec()).expect("the restarted relay binds");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "book", Role::Edit, "s-ann"), document.clone()).expect("ann reconnects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::After(Sequence(2)));
+    assert_eq!(Texts::text(&ann, &document, &text).expect("the text reads"), "note", "the text reads the same after the rewrite");
+    let repeated = ann.submit_in_parts(&document, &ann_session, first, chunk, None).expect("a retry of the evicted set is answered");
+    assert_eq!(repeated, Some(Sequence(1)), "the name outlived the set it named");
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "book", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, _) = join(&bob, &document, "bob", Join::After(Sequence(2)));
+    assert!(bob.subscribe(&document, &bob_session, Sequence(2)).expect("bob subscribes").is_empty(), "the retry moved no version");
 }
 
 /// The restart measured on a room whose compacted snapshot is a real workbook rather than a test

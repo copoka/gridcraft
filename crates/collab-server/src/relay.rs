@@ -6,11 +6,13 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use craft_live::{
-    Access, Body, ConversationError, ConversationId, Conversations, DocumentId, Entry, Frame, Grant, GrantId, Invite, InviteError, InviteId,
-    InviteKey, Invites, Join, JoinRequest, Joined, Lock, Message, OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError, Preview, RelayId,
-    ReplicaId, RgaEngine, Scope, Sequence, Session, SessionError, SessionId, TextEngine, TextError, TextId, TextOp, TextState, Texts,
+    Access, Body, ConversationError, ConversationId, Conversations, DocumentId, ElementId, Entry, Frame, Grant, GrantId, Invite, InviteError,
+    InviteId, InviteKey, Invites, Join, JoinRequest, Joined, Lock, Message, OpenOutcome, Peer, PeerId, PeerPresence, Presence, PresenceError,
+    Preview, RelayId, ReplicaId, RgaEngine, Scope, Sequence, Session, SessionError, SessionId, TextEngine, TextError, TextId, TextOp, TextState,
+    Texts,
 };
 use gridcraft_collab_adapter::{ApplyError, ChangeSet, EditError, Proposal, Replica, Role, Snapshot};
+use serde::{Deserialize, Serialize};
 
 use crate::frame_of;
 use crate::health::{Counters, Health, JournalHealth, StoreHealth, StoreState};
@@ -48,6 +50,70 @@ struct InviteRecord {
     grant: Option<GrantId>,
     revoked: bool,
 }
+
+/// One durable text record. The contract keeps [`TextState`] opaque — it has no wire form and no
+/// constructor — so the log keeps the operations the relay merged and the reference engine rebuilds
+/// the same state from them on open: the engine's state is its operation log, appended in the same
+/// order. A text op moves no version, so a record names no version either.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredText {
+    /// The text exists now; it is created before any operation names it.
+    Create {
+        text: String,
+    },
+    Insert {
+        text: String,
+        replica: u64,
+        counter: u64,
+        after: Option<(u64, u64)>,
+        ch: char,
+    },
+    Delete {
+        text: String,
+        replica: u64,
+        counter: u64,
+    },
+}
+
+impl StoredText {
+    fn text(&self) -> &str {
+        match self {
+            StoredText::Create { text } | StoredText::Insert { text, .. } | StoredText::Delete { text, .. } => text,
+        }
+    }
+
+    /// The operation this record carries, or `None` for the creation.
+    fn op(&self) -> Option<TextOp> {
+        match self {
+            StoredText::Create { .. } => None,
+            StoredText::Insert { replica, counter, after, ch, .. } => Some(TextOp::Insert {
+                id: ElementId { replica: ReplicaId(*replica), counter: *counter },
+                after: after.map(|(replica, counter)| ElementId { replica: ReplicaId(replica), counter }),
+                text: *ch,
+            }),
+            StoredText::Delete { replica, counter, .. } => Some(TextOp::Delete { id: ElementId { replica: ReplicaId(*replica), counter: *counter } }),
+        }
+    }
+
+    fn from_op(text: &str, op: &TextOp) -> StoredText {
+        match op {
+            TextOp::Insert { id, after, text: ch } => StoredText::Insert {
+                text: text.to_owned(),
+                replica: id.replica.0,
+                counter: id.counter,
+                after: after.map(|after| (after.replica.0, after.counter)),
+                ch: *ch,
+            },
+            TextOp::Delete { id } => StoredText::Delete { text: text.to_owned(), replica: id.replica.0, counter: id.counter },
+        }
+    }
+}
+
+/// The finished submissions a room remembers, bounded to the retry window. A name is the client's
+/// content-addressed label for a chunked set; a retry under the same cabinet session and name is
+/// answered with the version the set landed on instead of authoring it again. The table is durable
+/// because a retry can arrive after the host restarted and the client's old session is gone.
+const KEPT_NAMES: usize = 64;
 
 struct JournalEntry {
     version: u64,
@@ -101,6 +167,12 @@ struct State {
     /// The lock-free text surface: one opaque engine state per text id, never part of a version.
     engine: RgaEngine,
     texts: BTreeMap<TextId, TextState>,
+    /// The text records as the log holds them. Compaction rewrites them, and a restore replays
+    /// them in order, so the room reads back the same strings it merged before the restart.
+    text_log: Vec<StoredText>,
+    /// Finished chunked submissions, keyed by the cabinet session and the client's name, at the
+    /// version each landed on. Durable, so a retry after a restart does not apply the set twice.
+    names: BTreeMap<(String, String), u64>,
     journal: VecDeque<JournalEntry>,
     /// The bytes the retained journal encodes to. Compaction subtracts what it evicts, so the
     /// health surface reports the tail's size without walking the queue.
@@ -142,6 +214,8 @@ impl State {
             conversations: BTreeMap::new(),
             engine: RgaEngine,
             texts: BTreeMap::new(),
+            text_log: Vec::new(),
+            names: BTreeMap::new(),
             journal: VecDeque::new(),
             journal_bytes: 0,
             durable_version: 0,
@@ -156,7 +230,7 @@ impl State {
     /// a hole is refused rather than served, because a room that cannot prove its sequence would
     /// hand a joiner a tail with a gap.
     fn restore(&mut self, restored: Restored) -> Result<(), String> {
-        let Restored { snapshot, entries, torn_tail } = restored;
+        let Restored { snapshot, entries, texts, names, torn_tail } = restored;
         if let Some((base, bytes)) = snapshot {
             let snapshot = Snapshot::decode(&bytes).ok_or_else(|| "the stored snapshot does not decode".to_owned())?;
             if snapshot.image.version != base {
@@ -189,6 +263,82 @@ impl State {
         // replayed.
         self.durable_version = self.head;
         self.torn_tail = torn_tail;
+        // Text records and finished names are independent of the version chain: replaying the
+        // operations through the engine rebuilds the same strings, and a name is remembered at
+        // the version its set took, so a retry that arrives after the restart is a no-op.
+        for record in texts {
+            let stored: StoredText = serde_json::from_slice(&record).map_err(|error| format!("a stored text record does not decode: {error}"))?;
+            self.replay_text(&stored).map_err(|why| format!("a stored text record does not apply: {why}"))?;
+            self.text_log.push(stored);
+        }
+        for (key, sequence) in names {
+            self.remember_name(key, sequence);
+        }
+        Ok(())
+    }
+
+    /// Rebuild one text from a record: the creation makes the text exist, an operation merges into
+    /// the engine state the records before it produced. An operation before its creation means the
+    /// log cannot describe the room it came from, so the room refuses to open on it.
+    fn replay_text(&mut self, record: &StoredText) -> Result<(), String> {
+        let text = TextId::new(record.text().to_owned());
+        match record.op() {
+            None => {
+                let empty = self.engine.empty();
+                self.texts.entry(text).or_insert(empty);
+            }
+            Some(op) => {
+                let current = self.texts.get(&text).cloned().ok_or_else(|| format!("`{text}` has an operation before its creation"))?;
+                let next = self.engine.apply(&current, &op);
+                self.texts.insert(text, next);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remember one finished submission at the version it landed on, bounded to the retry window:
+    /// when the table is full the oldest version is the one whose retry window has passed.
+    fn remember_name(&mut self, key: (String, String), sequence: u64) {
+        self.names.insert(key, sequence);
+        while self.names.len() > KEPT_NAMES {
+            let Some(oldest) = self.names.iter().min_by_key(|(_, sequence)| **sequence).map(|(key, _)| key.clone()) else {
+                break;
+            };
+            self.names.remove(&oldest);
+        }
+    }
+
+    /// The version a finished submission under this session and name landed on, if the room still
+    /// remembers it. The transport asks before it buffers a part, so a retry costs no assembly.
+    fn landed_name(&self, sid: &str, name: &str) -> Option<u64> {
+        self.names.get(&(sid.to_owned(), name.to_owned())).copied()
+    }
+
+    /// Whether the log still takes writes. A room whose log refused a record refuses every later
+    /// write with its name rather than advancing a state a restart would not find.
+    fn writable(&self) -> Result<(), String> {
+        match &self.store {
+            Some(durable) if durable.broken.is_some() => {
+                let message = durable.broken.as_deref().unwrap_or("the journal is not writable");
+                Err(format!("the journal is not writable ({message}); restart the room to recover the last stored version"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Append one text record before the state it produces is visible. A failed append poisons the
+    /// room exactly as a failed set does: a restart would not replay a merge the host answered.
+    fn append_text(&mut self, record: &StoredText) -> Result<(), String> {
+        self.writable()?;
+        let bytes = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+        if let Some(durable) = &mut self.store {
+            if let Err(error) = durable.store.append_text(&bytes) {
+                durable.broken = Some(error.to_string());
+                return Err(format!("the text record was not stored: {error}"));
+            }
+            self.counters.appends = self.counters.appends.saturating_add(1);
+        }
+        self.text_log.push(record.clone());
         Ok(())
     }
 
@@ -358,6 +508,13 @@ impl LiveRelay {
         self.lock().sessions.get(session).map(|admitted| admitted.peer.display.clone())
     }
 
+    /// The version a finished chunked submission under this cabinet session and name landed on, if
+    /// the room still remembers it. A retry — including one after a restart, when the client's old
+    /// session is gone — is answered with this version instead of applying the set a second time.
+    pub fn landed(&self, sid: &str, name: &str) -> Option<u64> {
+        self.lock().landed_name(sid, name)
+    }
+
     pub fn bind(&self, session: &SessionId, sid: &str) {
         if let Some(admitted) = self.lock().sessions.get_mut(session) {
             admitted.sid = sid.to_owned();
@@ -393,6 +550,7 @@ impl LiveRelay {
             contract: crate::health::CONTRACT_VERSION,
             rooms: 1,
             clients: state.sessions.len(),
+            texts: state.texts.len(),
             journal: JournalHealth { head: state.head, base: state.base, entries: state.journal.len(), bytes: state.journal_bytes },
             store,
             counters: state.counters,
@@ -409,6 +567,120 @@ impl LiveRelay {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Submit one change set, optionally under the client's name for it. A named retry — the same
+    /// cabinet session and the same content-addressed name — answers the version the set already
+    /// landed on and applies nothing, whether the first attempt happened before or after the last
+    /// restart. The name is stored in the set's own record, so the flush that made the version
+    /// durable is the one that made the retry recognisable.
+    pub fn submit_named(&self, document: &DocumentId, session: &SessionId, body: Body, name: Option<&str>) -> Result<Sequence, SessionError> {
+        let mut state = self.lock();
+        state.same_document(document)?;
+        let admitted = state.admitted(session)?;
+        if admitted.peer.role != Role::Edit {
+            return Err(SessionError::ReadOnly);
+        }
+        let sid = admitted.sid;
+        let name = name.map(|name| (sid.clone(), name.to_owned()));
+        if let Some(sequence) = name.as_ref().and_then(|key| state.landed_name(&key.0, &key.1)) {
+            return Ok(Sequence(sequence));
+        }
+        let (scope, payload) = match &body {
+            Body::Command { scope, payload } if scope.as_str() == gridcraft_collab_adapter::CHANGE_SCOPE => (scope.clone(), payload),
+            Body::Command { .. } => return Err(SessionError::Invalid("the command is not in the change scope".to_owned())),
+            Body::Crdt { .. } => return Err(SessionError::Invalid("this relay sequences change sets only; the text path is absent".to_owned())),
+            Body::Frame(_) => return Err(SessionError::Invalid("a client submits commands, not relay frames".to_owned())),
+        };
+        let proposal: Proposal =
+            serde_json::from_slice(payload).map_err(|error| SessionError::Invalid(format!("the change set does not decode: {error}")))?;
+        state.purge_locks();
+        match state.locks.get(&scope) {
+            Some(held) if held.session == *session => {}
+            Some(held) => return Err(SessionError::Locked { scope, holder: PeerId::new(held.session.as_str()) }),
+            None => return Err(SessionError::LockRequired(scope)),
+        }
+        // A room whose log stopped taking writes refuses before it authors anything: the replica
+        // must not run ahead of the last stored version, or a restart would replay to a position
+        // the acknowledged sequence never reached.
+        state.writable().map_err(SessionError::Invalid)?;
+        // The relay is the document's version authority: the next ordered position is its own
+        // counter, never the replica's guess, and the set is authored at exactly that version.
+        let version = state.head.saturating_add(1);
+        let change = state.replica.author_at(session.as_str(), proposal.ops, version).map_err(|error| match error {
+            EditError::Viewer => SessionError::ReadOnly,
+            EditError::Apply(ApplyError::VersionGap { current, got }) => {
+                SessionError::Invalid(format!("the relay's version {got} is not the replica's next position after {current}"))
+            }
+            other => SessionError::Invalid(other.to_string()),
+        })?;
+        // A sequenced set is durable before the caller hears its version: the record is flushed
+        // first, so a restart replays exactly what was acknowledged and never a set it missed.
+        let encoded = serde_json::to_vec(&change).map_err(|error| SessionError::Invalid(format!("version {version} does not encode: {error}")))?;
+        if let Some(durable) = &mut state.store {
+            let stored = match &name {
+                Some((sid, name)) => durable.store.append_named(version, sid, name, &encoded),
+                None => durable.store.append(version, &encoded),
+            };
+            if let Err(error) = stored {
+                durable.broken = Some(error.to_string());
+                return Err(SessionError::Invalid(format!("version {version} was not stored: {error}")));
+            }
+            state.counters.appends = state.counters.appends.saturating_add(1);
+            state.durable_version = version;
+        }
+        if let Some(key) = name {
+            state.remember_name(key, version);
+        }
+        let bytes = encoded.len() as u64;
+        state.journal.push_back(JournalEntry { version, change, bytes });
+        state.journal_bytes = state.journal_bytes.saturating_add(bytes);
+        state.counters.completions = state.counters.completions.saturating_add(1);
+        // Compact from the front: apply each evicted set to the base replica so the relay keeps a
+        // snapshot of the compacted state, and advance the base to that set's version. The base
+        // replica moves one set at a time, so a snapshot's document and its version agree.
+        let mut compacted = false;
+        while state.journal.len() > state.max_journal {
+            let Some(evicted) = state.journal.pop_front() else {
+                break;
+            };
+            state.journal_bytes = state.journal_bytes.saturating_sub(evicted.bytes);
+            state
+                .base_replica
+                .apply_remote(&evicted.change)
+                .map_err(|error| SessionError::Invalid(format!("the relay could not compact version {}: {error}", evicted.version)))?;
+            state.base = evicted.version;
+            compacted = true;
+        }
+        state.head = version;
+        if compacted {
+            state.counters.compactions = state.counters.compactions.saturating_add(1);
+            // The stored snapshot stays paired with its version and the retained journal follows
+            // it. A rewrite that fails leaves the previous log in place: every set after it was
+            // appended and still replays, so the compaction is an optimisation, not a promise, and
+            // the next compaction tries again.
+            let snapshot = Snapshot::new(state.base_replica.document().image())
+                .encode()
+                .map_err(|error| SessionError::Invalid(format!("the compaction snapshot does not encode: {error}")))?;
+            let entries = state
+                .journal
+                .iter()
+                .map(|entry| Ok((entry.version, serde_json::to_vec(&entry.change).map_err(|error| SessionError::Invalid(error.to_string()))?)))
+                .collect::<Result<Vec<_>, SessionError>>()?;
+            // The text state and the finished names the contract does not version keep their own
+            // records through the rewrite: a compaction must not lose a text or forget a retry.
+            let texts = state
+                .text_log
+                .iter()
+                .map(|record| serde_json::to_vec(record).map_err(|error| SessionError::Invalid(error.to_string())))
+                .collect::<Result<Vec<_>, SessionError>>()?;
+            let names: Vec<((String, String), u64)> = state.names.iter().map(|(key, sequence)| (key.clone(), *sequence)).collect();
+            let base = state.base;
+            if let Some(durable) = &mut state.store {
+                let _ = durable.store.rewrite(Some((base, snapshot.as_slice())), &entries, &texts, &names);
+            }
+        }
+        Ok(Sequence(version))
     }
 }
 
@@ -498,98 +770,7 @@ impl Session for LiveRelay {
     }
 
     fn submit(&self, document: &DocumentId, session: &SessionId, body: Body) -> Result<Sequence, SessionError> {
-        let mut state = self.lock();
-        state.same_document(document)?;
-        let admitted = state.admitted(session)?;
-        if admitted.peer.role != Role::Edit {
-            return Err(SessionError::ReadOnly);
-        }
-        let (scope, payload) = match &body {
-            Body::Command { scope, payload } if scope.as_str() == gridcraft_collab_adapter::CHANGE_SCOPE => (scope.clone(), payload),
-            Body::Command { .. } => return Err(SessionError::Invalid("the command is not in the change scope".to_owned())),
-            Body::Crdt { .. } => return Err(SessionError::Invalid("this relay sequences change sets only; the text path is absent".to_owned())),
-            Body::Frame(_) => return Err(SessionError::Invalid("a client submits commands, not relay frames".to_owned())),
-        };
-        let proposal: Proposal =
-            serde_json::from_slice(payload).map_err(|error| SessionError::Invalid(format!("the change set does not decode: {error}")))?;
-        state.purge_locks();
-        match state.locks.get(&scope) {
-            Some(held) if held.session == *session => {}
-            Some(held) => return Err(SessionError::Locked { scope, holder: PeerId::new(held.session.as_str()) }),
-            None => return Err(SessionError::LockRequired(scope)),
-        }
-        // A room whose log stopped taking writes refuses before it authors anything: the replica
-        // must not run ahead of the last stored version, or a restart would replay to a position
-        // the acknowledged sequence never reached.
-        if let Some(durable) = &state.store
-            && let Some(message) = &durable.broken
-        {
-            return Err(SessionError::Invalid(format!(
-                "the journal is not writable ({message}); restart the room to recover the last stored version"
-            )));
-        }
-        // The relay is the document's version authority: the next ordered position is its own
-        // counter, never the replica's guess, and the set is authored at exactly that version.
-        let version = state.head.saturating_add(1);
-        let change = state.replica.author_at(session.as_str(), proposal.ops, version).map_err(|error| match error {
-            EditError::Viewer => SessionError::ReadOnly,
-            EditError::Apply(ApplyError::VersionGap { current, got }) => {
-                SessionError::Invalid(format!("the relay's version {got} is not the replica's next position after {current}"))
-            }
-            other => SessionError::Invalid(other.to_string()),
-        })?;
-        // A sequenced set is durable before the caller hears its version: the record is flushed
-        // first, so a restart replays exactly what was acknowledged and never a set it missed.
-        let encoded = serde_json::to_vec(&change).map_err(|error| SessionError::Invalid(format!("version {version} does not encode: {error}")))?;
-        if let Some(durable) = &mut state.store {
-            if let Err(error) = durable.store.append(version, &encoded) {
-                durable.broken = Some(error.to_string());
-                return Err(SessionError::Invalid(format!("version {version} was not stored: {error}")));
-            }
-            state.counters.appends = state.counters.appends.saturating_add(1);
-            state.durable_version = version;
-        }
-        let bytes = encoded.len() as u64;
-        state.journal.push_back(JournalEntry { version, change, bytes });
-        state.journal_bytes = state.journal_bytes.saturating_add(bytes);
-        state.counters.completions = state.counters.completions.saturating_add(1);
-        // Compact from the front: apply each evicted set to the base replica so the relay keeps a
-        // snapshot of the compacted state, and advance the base to that set's version. The base
-        // replica moves one set at a time, so a snapshot's document and its version agree.
-        let mut compacted = false;
-        while state.journal.len() > state.max_journal {
-            let Some(evicted) = state.journal.pop_front() else {
-                break;
-            };
-            state.journal_bytes = state.journal_bytes.saturating_sub(evicted.bytes);
-            state
-                .base_replica
-                .apply_remote(&evicted.change)
-                .map_err(|error| SessionError::Invalid(format!("the relay could not compact version {}: {error}", evicted.version)))?;
-            state.base = evicted.version;
-            compacted = true;
-        }
-        state.head = version;
-        if compacted {
-            state.counters.compactions = state.counters.compactions.saturating_add(1);
-            // The stored snapshot stays paired with its version and the retained journal follows
-            // it. A rewrite that fails leaves the previous log in place: every set after it was
-            // appended and still replays, so the compaction is an optimisation, not a promise, and
-            // the next compaction tries again.
-            let snapshot = Snapshot::new(state.base_replica.document().image())
-                .encode()
-                .map_err(|error| SessionError::Invalid(format!("the compaction snapshot does not encode: {error}")))?;
-            let entries = state
-                .journal
-                .iter()
-                .map(|entry| Ok((entry.version, serde_json::to_vec(&entry.change).map_err(|error| SessionError::Invalid(error.to_string()))?)))
-                .collect::<Result<Vec<_>, SessionError>>()?;
-            let base = state.base;
-            if let Some(durable) = &mut state.store {
-                let _ = durable.store.rewrite(Some((base, snapshot.as_slice())), &entries);
-            }
-        }
-        Ok(Sequence(version))
+        self.submit_named(document, session, body, None)
     }
 
     fn leave(&self, document: &DocumentId, session: &SessionId) -> Result<(), SessionError> {
@@ -782,15 +963,23 @@ impl Conversations for LiveRelay {
 /// The lock-free text surface. A text is created before it is used, and an operation merges with
 /// the engine's own rule, so the relay stores no order and moves no version. The contract carries
 /// no session: the transport checks the role and admits the connection, exactly as it does for a
-/// change set.
+/// change set. Each creation and each merged operation is one durable record, written before the
+/// state it produces is visible, so a room reopened on its log reads the same strings back at the
+/// same version.
 impl Texts for LiveRelay {
     fn create(&self, document: &DocumentId, text: &TextId) -> Result<TextState, TextError> {
         let mut state = self.lock();
         if document != &state.document {
             return Err(TextError::Unknown);
         }
+        if let Some(existing) = state.texts.get(text) {
+            return Ok(existing.clone());
+        }
+        let record = StoredText::Create { text: text.as_str().to_owned() };
+        state.append_text(&record).map_err(|_| TextError::Invalid)?;
         let empty = state.engine.empty();
-        Ok(state.texts.entry(text.clone()).or_insert(empty).clone())
+        state.texts.insert(text.clone(), empty.clone());
+        Ok(empty)
     }
 
     fn apply(&self, document: &DocumentId, text: &TextId, op: &TextOp) -> Result<TextState, TextError> {
@@ -799,6 +988,8 @@ impl Texts for LiveRelay {
             return Err(TextError::Unknown);
         }
         let current = state.texts.get(text).cloned().ok_or(TextError::Unknown)?;
+        let record = StoredText::from_op(text.as_str(), op);
+        state.append_text(&record).map_err(|_| TextError::Invalid)?;
         let next = state.engine.apply(&current, op);
         state.texts.insert(text.clone(), next.clone());
         Ok(next)

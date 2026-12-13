@@ -14,6 +14,11 @@
 //! frame and verify, reports how many bytes it ignored, and the log is rewritten without them. A
 //! record is acknowledged only after its bytes are flushed, so an ignored tail is never a version
 //! a client was told about.
+//!
+//! Two surfaces move no version, and their records are independent of the change-set chain: a text
+//! operation (`T`, version `0`) and a finished submission's name (`N`, the version its set took).
+//! A chunked set that a client named is written as one `F` record carrying the name and the set,
+//! so the flush that acknowledged the version is also the one that makes a retry recognisable.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -30,6 +35,14 @@ const DIGEST: usize = 32;
 
 const SNAPSHOT: u8 = b'S';
 const CHANGE: u8 = b'E';
+/// A change set a client named when it submitted it. The name rides in the set's own record, so a
+/// retry that lands after a crash is recognised from the same flush that made the version durable.
+const NAMED_CHANGE: u8 = b'F';
+/// One lock-free text record: a text's creation or one operation the relay merged into it.
+const TEXT: u8 = b'T';
+/// A finished submission's name paired with the version it landed on, carried by a compaction
+/// that evicted the set the name belonged to.
+const NAME: u8 = b'N';
 
 /// Why a relay log could not be opened or written.
 #[derive(Debug, Error)]
@@ -76,10 +89,18 @@ impl StoreError {
 
 /// What a log held when it was opened: the newest snapshot and the change sets after it, oldest
 /// first. The snapshot's version and the first entry's version are `base` and `base + 1`, so a
-/// restored room continues the same sequence the last host acknowledged.
+/// restored room continues the same sequence the last host acknowledged. The text records and the
+/// finished submission names are independent of that sequence: a text op moves no version, and a
+/// name is remembered at the version its set landed on.
 pub(crate) struct Restored {
     pub(crate) snapshot: Option<(u64, Vec<u8>)>,
     pub(crate) entries: Vec<(u64, Vec<u8>)>,
+    /// Text records in the order the relay wrote them, so replaying them through the engine gives
+    /// the same state the last host held.
+    pub(crate) texts: Vec<Vec<u8>>,
+    /// Finished submissions as `((sid, name), version)`, from the named records and the name
+    /// records a compaction wrote for the sets it evicted.
+    pub(crate) names: Vec<((String, String), u64)>,
     /// Bytes at the end of the file that did not form a complete, verified record. They were
     /// never acknowledged, so the room drops them; the number is kept for the health surface.
     pub(crate) torn_tail: u64,
@@ -113,7 +134,7 @@ impl Store {
             write_header(&mut store.file, &document).map_err(|source| StoreError::io(path, source))?;
             store.file.sync_all().map_err(|source| StoreError::io(path, source))?;
             store.len = record_header(&document);
-            return Ok((store, Restored { snapshot: None, entries: Vec::new(), torn_tail: 0 }));
+            return Ok((store, Restored { snapshot: None, entries: Vec::new(), texts: Vec::new(), names: Vec::new(), torn_tail: 0 }));
         }
         let read = read_log(path, &bytes, &document)?;
         if read.ignored_tail > 0 {
@@ -121,11 +142,14 @@ impl Store {
             // for the next reader, and the version it carried was never acknowledged. The rewrite
             // also fixes the length the relay tracks, so the first append compares against the
             // log the reader actually kept.
-            store.rewrite(read.snapshot.as_ref().map(|(version, bytes)| (*version, bytes.as_slice())), &read.entries)?;
+            store.rewrite(read.snapshot.as_ref().map(|(version, bytes)| (*version, bytes.as_slice())), &read.entries, &read.texts, &read.names)?;
         } else {
             store.len = bytes.len() as u64;
         }
-        Ok((store, Restored { snapshot: read.snapshot, entries: read.entries, torn_tail: read.ignored_tail as u64 }))
+        Ok((
+            store,
+            Restored { snapshot: read.snapshot, entries: read.entries, texts: read.texts, names: read.names, torn_tail: read.ignored_tail as u64 },
+        ))
     }
 
     /// How many bytes the log holds, header and records together. The health surface reports it.
@@ -138,19 +162,44 @@ impl Store {
     /// length is not the one the relay wrote is refused before the write: appending after foreign
     /// bytes would leave the record behind a torn tail, so the room must restart instead.
     pub(crate) fn append(&mut self, version: u64, payload: &[u8]) -> Result<(), StoreError> {
+        self.append_frame(CHANGE, version, payload)
+    }
+
+    /// Append one sequenced change set together with the name its client submitted it under. The
+    /// name and the set share one record and one flush, so a retry the client sends after a crash
+    /// is recognised from the same bytes that made the version durable.
+    pub(crate) fn append_named(&mut self, version: u64, sid: &str, name: &str, payload: &[u8]) -> Result<(), StoreError> {
+        self.append_frame(NAMED_CHANGE, version, &named_payload(sid, name, payload))
+    }
+
+    /// Append one lock-free text record. It carries no version — the text surface moves none — so
+    /// the record is ordered by its place in the file, which is the order the relay merged it in.
+    pub(crate) fn append_text(&mut self, payload: &[u8]) -> Result<(), StoreError> {
+        self.append_frame(TEXT, 0, payload)
+    }
+
+    fn append_frame(&mut self, tag: u8, version: u64, payload: &[u8]) -> Result<(), StoreError> {
         let actual = std::fs::metadata(&self.path).map_err(|source| StoreError::io(&self.path, source))?.len();
         if actual != self.len {
             return Err(StoreError::Changed { path: self.path.display().to_string(), expected: self.len, actual });
         }
-        write_frame(&mut self.file, CHANGE, version, payload).map_err(|source| StoreError::io(&self.path, source))?;
+        write_frame(&mut self.file, tag, version, payload).map_err(|source| StoreError::io(&self.path, source))?;
         self.file.sync_data().map_err(|source| StoreError::io(&self.path, source))?;
         self.len = self.len.saturating_add(record_body(payload));
         Ok(())
     }
 
-    /// Replace the log with a snapshot at `base` and the retained sets after it. The journal calls
-    /// this when it compacts, so the file stays bounded by one snapshot and the retained tail.
-    pub(crate) fn rewrite(&mut self, snapshot: Option<(u64, &[u8])>, entries: &[(u64, Vec<u8>)]) -> Result<(), StoreError> {
+    /// Replace the log with a snapshot at `base`, the retained sets after it, every text record and
+    /// the finished submission names. The journal calls this when it compacts, so the file stays
+    /// bounded by one snapshot and the retained tail while the text state and the name table the
+    /// contract does not version keep their own records across the rewrite.
+    pub(crate) fn rewrite(
+        &mut self,
+        snapshot: Option<(u64, &[u8])>,
+        entries: &[(u64, Vec<u8>)],
+        texts: &[Vec<u8>],
+        names: &[((String, String), u64)],
+    ) -> Result<(), StoreError> {
         let temporary = self.path.with_extension("tmp");
         let mut out =
             OpenOptions::new().write(true).create(true).truncate(true).open(&temporary).map_err(|source| StoreError::io(&temporary, source))?;
@@ -164,6 +213,15 @@ impl Store {
             write_frame(&mut out, CHANGE, *version, payload).map_err(|source| StoreError::io(&temporary, source))?;
             len = len.saturating_add(record_body(payload));
         }
+        for payload in texts {
+            write_frame(&mut out, TEXT, 0, payload).map_err(|source| StoreError::io(&temporary, source))?;
+            len = len.saturating_add(record_body(payload));
+        }
+        for ((sid, name), sequence) in names {
+            let payload = name_payload(sid, name);
+            write_frame(&mut out, NAME, *sequence, &payload).map_err(|source| StoreError::io(&temporary, source))?;
+            len = len.saturating_add(record_body(&payload));
+        }
         out.sync_all().map_err(|source| StoreError::io(&temporary, source))?;
         drop(out);
         std::fs::rename(&temporary, &self.path).map_err(|source| StoreError::io(&self.path, source))?;
@@ -171,6 +229,38 @@ impl Store {
         self.len = len;
         Ok(())
     }
+}
+
+/// A named record's payload: the cabinet session and the submission name, length-prefixed, then
+/// the change set itself.
+fn named_payload(sid: &str, name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = name_payload(sid, name);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The `(sid, name)` prefix both a named change set and a name record carry.
+fn name_payload(sid: &str, name: &str) -> Vec<u8> {
+    let sid = &sid.as_bytes()[..sid.len().min(usize::from(u16::MAX))];
+    let name = &name.as_bytes()[..name.len().min(usize::from(u16::MAX))];
+    let mut out = Vec::with_capacity(4 + sid.len() + name.len());
+    out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
+    out.extend_from_slice(sid);
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(name);
+    out
+}
+
+/// Split a name prefix off a payload, leaving whatever follows it.
+fn split_name(payload: &[u8]) -> Option<((String, String), &[u8])> {
+    let sid_len = usize::from(u16::from_le_bytes(payload.get(..2)?.try_into().ok()?));
+    let sid_at = 2usize;
+    let sid = payload.get(sid_at..sid_at.checked_add(sid_len)?)?;
+    let name_at = sid_at + sid_len;
+    let name_len = usize::from(u16::from_le_bytes(payload.get(name_at..name_at.checked_add(2)?)?.try_into().ok()?));
+    let rest_at = name_at + 2;
+    let name = payload.get(rest_at..rest_at.checked_add(name_len)?)?;
+    Some(((String::from_utf8_lossy(sid).into_owned(), String::from_utf8_lossy(name).into_owned()), payload.get(rest_at + name_len..)?))
 }
 
 /// The header's byte length: magic, format, the document id length and the id itself.
@@ -207,11 +297,14 @@ fn digest(tag: u8, version: u64, payload: &[u8]) -> [u8; DIGEST] {
     hasher.finalize().into()
 }
 
-/// What the reader made of a log: the newest snapshot, the sets after it and the number of bytes
-/// at the end that did not form a complete, verified record.
+/// What the reader made of a log: the newest snapshot, the sets after it, the text records, the
+/// finished submission names and the number of bytes at the end that did not form a complete,
+/// verified record.
 struct Parsed {
     snapshot: Option<(u64, Vec<u8>)>,
     entries: Vec<(u64, Vec<u8>)>,
+    texts: Vec<Vec<u8>>,
+    names: Vec<((String, String), u64)>,
     ignored_tail: usize,
 }
 
@@ -233,10 +326,12 @@ fn read_log(path: &Path, bytes: &[u8], document: &[u8]) -> Result<Parsed, StoreE
     let mut at = HEADER_FIXED + len;
     let mut snapshot = None;
     let mut entries = Vec::new();
+    let mut texts = Vec::new();
+    let mut names = Vec::new();
     let mut expected = 1;
     while at < bytes.len() {
         let Some((tag, version, payload)) = frame(bytes, at) else {
-            return Ok(Parsed { snapshot, entries, ignored_tail: bytes.len() - at });
+            return Ok(Parsed { snapshot, entries, texts, names, ignored_tail: bytes.len() - at });
         };
         at += FRAME_FIXED + payload.len() + DIGEST;
         match tag {
@@ -252,10 +347,34 @@ fn read_log(path: &Path, bytes: &[u8], document: &[u8]) -> Result<Parsed, StoreE
                 entries.push((version, payload.to_vec()));
                 expected = version.saturating_add(1);
             }
+            NAMED_CHANGE => {
+                if version != expected {
+                    return Err(StoreError::format(path, format!("version {version} does not follow {} in the log", expected - 1)));
+                }
+                let Some((key, change)) = split_name(payload) else {
+                    return Err(StoreError::format(path, format!("the named set at version {version} has no readable name")));
+                };
+                entries.push((version, change.to_vec()));
+                names.push((key, version));
+                expected = version.saturating_add(1);
+            }
+            // A text record and a name record are independent of the version chain: the text
+            // surface moves no version, and a name is only a memory of one, so neither advances
+            // what the next set must follow.
+            TEXT => texts.push(payload.to_vec()),
+            NAME => {
+                let Some((key, rest)) = split_name(payload) else {
+                    return Err(StoreError::format(path, format!("the name record at version {version} does not decode")));
+                };
+                if !rest.is_empty() {
+                    return Err(StoreError::format(path, format!("the name record at version {version} carries trailing bytes")));
+                }
+                names.push((key, version));
+            }
             other => return Err(StoreError::format(path, format!("record tag {other} is not one this code reads"))),
         }
     }
-    Ok(Parsed { snapshot, entries, ignored_tail: 0 })
+    Ok(Parsed { snapshot, entries, texts, names, ignored_tail: 0 })
 }
 
 /// One frame's tag, version and payload, or `None` when the bytes are short or fail the digest: a
@@ -299,7 +418,7 @@ mod tests {
         let path = scratch("snapshot");
         let (mut store, _) = Store::open(&path, "book").expect("a fresh log opens");
         store.append(1, b"one").expect("a record appends");
-        store.rewrite(Some((1, b"image")), &[(2, b"two".to_vec())]).expect("compaction rewrites the log");
+        store.rewrite(Some((1, b"image")), &[(2, b"two".to_vec())], &[], &[]).expect("compaction rewrites the log");
         let (_, restored) = Store::open(&path, "book").expect("the compacted log reopens");
         assert_eq!(restored.snapshot, Some((1, b"image".to_vec())));
         assert_eq!(restored.entries, vec![(2, b"two".to_vec())]);
@@ -334,8 +453,37 @@ mod tests {
         assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "the header is the whole file");
         store.append(1, b"one").expect("a record appends");
         assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "an append moves the length by its record");
-        store.rewrite(Some((1, b"image")), &[(2, b"two".to_vec())]).expect("compaction rewrites the log");
+        store.rewrite(Some((1, b"image")), &[(2, b"two".to_vec())], &[], &[]).expect("compaction rewrites the log");
         assert_eq!(store.len(), std::fs::metadata(&path).expect("the log exists").len(), "a rewrite reports the new file");
+    }
+
+    #[test]
+    fn text_records_and_finished_names_round_trip_around_a_version_chain() {
+        let path = scratch("texts");
+        let (mut store, _) = Store::open(&path, "book").expect("a fresh log opens");
+        store.append(1, b"one").expect("a record appends");
+        store.append_text(b"{\"Create\":{\"text\":\"gridcraft:cell/0/A1\"}}").expect("a text record appends");
+        store.append_named(2, "sid-ann", "1-abc", b"two").expect("a named set appends");
+        store.append_text(b"{\"Delete\":{\"text\":\"gridcraft:cell/0/A1\",\"replica\":1,\"counter\":0}}").expect("a second text record appends");
+        let (_, restored) = Store::open(&path, "book").expect("the log reopens");
+        assert_eq!(restored.entries, vec![(1, b"one".to_vec()), (2, b"two".to_vec())], "a named set reads as its change bytes");
+        assert_eq!(restored.texts.len(), 2, "both text records come back in order");
+        assert_eq!(restored.names, vec![(("sid-ann".to_owned(), "1-abc".to_owned()), 2)], "the name keeps the version it landed on");
+    }
+
+    #[test]
+    fn a_compacted_log_keeps_the_texts_and_the_evicted_names() {
+        let path = scratch("compact-texts");
+        let (mut store, _) = Store::open(&path, "book").expect("a fresh log opens");
+        store.append_named(1, "sid-ann", "1-abc", b"one").expect("a named set appends");
+        store.append_text(b"create").expect("a text record appends");
+        let names = vec![(("sid-ann".to_owned(), "1-abc".to_owned()), 1)];
+        store.rewrite(Some((1, b"image")), &[], &[b"create".to_vec()], &names).expect("compaction rewrites the log");
+        let (_, restored) = Store::open(&path, "book").expect("the compacted log reopens");
+        assert_eq!(restored.snapshot, Some((1, b"image".to_vec())));
+        assert!(restored.entries.is_empty(), "the set the compaction evicted is not retained");
+        assert_eq!(restored.texts, vec![b"create".to_vec()], "the text state survives the rewrite");
+        assert_eq!(restored.names, names, "the finished name survives the set it named");
     }
 
     #[test]

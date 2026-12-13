@@ -19,6 +19,7 @@
 //!     contract: "1",
 //!     rooms: 1,
 //!     clients: 2,
+//!     texts: 3,
 //!     journal: JournalHealth { head: 7, base: 6, entries: 1, bytes: 480 },
 //!     store: StoreHealth { state: StoreState::Ok, last_durable_version: 7, bytes: 1_024, torn_tail_bytes: 0, reason: None },
 //!     counters: Counters { appends: 7, completions: 7, snapshots: 0, compactions: 1, refusals: 0 },
@@ -136,6 +137,10 @@ pub struct Health {
     /// How many sessions are admitted: a closed socket keeps its session, so this counts peers
     /// that may resume, not open sockets.
     pub clients: usize,
+    /// How many texts the lock-free surface holds. They move no version, so they are the one part
+    /// of the room the journal position does not describe; a restart reads the same count back
+    /// from the log.
+    pub texts: usize,
     /// The journal's position and retained size.
     pub journal: JournalHealth,
     /// The log behind it.
@@ -171,6 +176,7 @@ impl Health {
             "contract": self.contract,
             "rooms": self.rooms,
             "clients": self.clients,
+            "texts": self.texts,
             "journal": {
                 "head": self.journal.head,
                 "base": self.journal.base,
@@ -210,6 +216,8 @@ impl Health {
         let _ = writeln!(out, "gridcraft_relay_rooms {}", self.rooms);
         let _ = writeln!(out, "# TYPE gridcraft_relay_clients gauge");
         let _ = writeln!(out, "gridcraft_relay_clients {}", self.clients);
+        let _ = writeln!(out, "# TYPE gridcraft_relay_texts gauge");
+        let _ = writeln!(out, "gridcraft_relay_texts {}", self.texts);
         let _ = writeln!(out, "# TYPE gridcraft_relay_head_version gauge");
         let _ = writeln!(out, "gridcraft_relay_head_version {}", self.journal.head);
         let _ = writeln!(out, "# TYPE gridcraft_relay_base_version gauge");
@@ -309,6 +317,7 @@ mod tests {
             contract: CONTRACT_VERSION,
             rooms: 1,
             clients: 3,
+            texts: 2,
             journal: JournalHealth { head: 9, base: 7, entries: 2, bytes: 640 },
             store: StoreHealth {
                 state,
@@ -332,6 +341,7 @@ mod tests {
         assert_eq!(body["contract"], "1");
         assert_eq!(body["rooms"], 1);
         assert_eq!(body["clients"], 3);
+        assert_eq!(body["texts"], 2);
         assert_eq!(body["journal"]["head"], 9);
         assert_eq!(body["journal"]["base"], 7);
         assert_eq!(body["journal"]["entries"], 2);
@@ -366,6 +376,7 @@ mod tests {
             "gridcraft_relay_up 1",
             "gridcraft_relay_rooms 1",
             "gridcraft_relay_clients 3",
+            "gridcraft_relay_texts 2",
             "gridcraft_relay_head_version 9",
             "gridcraft_relay_base_version 7",
             "gridcraft_relay_journal_entries 2",
