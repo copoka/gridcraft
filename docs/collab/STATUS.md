@@ -1337,3 +1337,34 @@ Pushed to fork `collab/integration`; `#5230` (`c67cb589`), `#5216`, `.github` an
 untouched; main still `607466fa`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
+
+## 83. The invite transport's one hole: a revoked grant stops admitting (2026-12-13)
+
+The slice named for this line — the invite calls over the WebSocket with the guest path — is
+increment 19 (§65, 2026-12-12): `Call::{Mint, Arrive, Open, Revoke, RevokeGrant}`, a guest dialling
+with the key instead of a token, the transport-side editor check on mint, and
+`already_redeemed`/`revoked`/`expired`/`unknown` as named codes. This pass checked that wiring
+against the acceptance list and closed the one place where it did not match the contract.
+
+- **Hole.** `revoke_grant` removed the grant from the relay, but the transport's admission set was
+  keyed only by `(room, sid)`, so a guest whose grant was revoked could still start a fresh session
+  and resume the old one under the same key.
+- **Admissions.** `crates/collab-server/src/server.rs` remembers the grant each guest sid redeemed
+  (`admit` on a redemption, `revoke` when that grant ends). A revoked grant drops every admission
+  it backed: `join` and `resume` answer `revoked` rather than `forbidden`, session-bound calls on
+  the guest's live socket are refused the same way, and `leave` stays open. Revoking the invite
+  itself still leaves a redeemed grant alone — the separate call ends it.
+- **Boundaries.** No wire change and no contract change; `craft-live`/`craft-crdt` stay pinned at
+  `269f4327` and `#5230`/`#5216`/`.github` are untouched. The key still reaches no log, error or
+  refusal body, and grant ids restart per room, so the transport keeps the room in its key. The
+  app's sharing surface is §65's and was not part of this pass.
+- **Tests.** Server integration 53 (51 at §82): a spent invite is revoked, the guest keeps writing
+  and a reconnect resumes; the grant is then revoked and the live socket, a resume and a fresh join
+  are refused while the link still previews. A key minted in one room is refused at the handshake
+  of its neighbour on the same listener. Crate unit 27 (26): admissions are per room, and a fresh
+  redemption clears an older refusal.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5796 tests, 0 failed,
+5 skipped, parity 282/296. Pushed to fork `collab/integration`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
