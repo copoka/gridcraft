@@ -1368,3 +1368,35 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 579
 5 skipped, parity 282/296. Pushed to fork `collab/integration`.
 
 Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the next RFC-0020 slice.
+
+## 84. The share panel bounds a link's life and can end it (2026-12-13)
+
+The drift named for this pass was re-measured rather than assumed: `origin/main` is still `607466fa`,
+the commit `d412ba74` already carried into the line, and the fork's `collab/integration` is at
+`202e47a7` — the ref the fork holds. `git rev-list --left-right --count origin/main...HEAD` reports
+1834/118 only because the fork rule leaves the line without a merge parent (merge-base `640fbf22`);
+`git diff origin/main HEAD` touches nothing outside the collab perimeter and `.github`, so no content
+commit was due. `#8139` and `#8201` are still open (measured through the API), so the re-pin stays
+external; `#5230`, `#5216`, `.github` and the pin `269f4327` are untouched.
+
+The slice itself is the sharing surface's remaining half: a minted link had no deadline and could not
+be called back, because the panel always passed `None` and the shell dropped the invite at the mint.
+
+- **Lifetime.** `collab::Expiry` (never / an hour / a day) is the panel's choice;
+  `Expiry::at(now_ms)` turns it into an absolute deadline (saturating, so a host clock below the
+  epoch mints an expired link rather than one that never ends) and the shell mints with it.
+- **Ending.** `LiveRoom::share` returns the `Invite` beside the key, so the shell keeps the id and
+  the panel's "End the link" asks for `Invites::revoke` through a new `Relay::revoke_invite` and
+  `LiveRoom::end_invite`. An unopened key stops admitting at once; a grant already handed out
+  outlives the invite, as the contract says. A viewer is refused before the call, as on mint.
+- **Panel.** The link shows its access and two controls; once ended it disappears and the panel says
+  "The link is ended." instead of offering the dead string again.
+- **Tests.** UI `it/collab_presence` 6 (one new), lib `collab` 6 (one new: deadlines saturate), app
+  bin `live` 19 (one new: the expiry travels, ending refuses a redemption, a viewer cannot end).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`): 10/10 steps, 5796 tests, 0 failed,
+5 skipped, parity 282/296. With the `collab` feature the UI runs 1893 (all pass) and the app bin 90,
+all green with the pins; `clippy -D warnings` is clean for both. Pushed to fork `collab/integration`.
+
+Queue: (a) re-pin on #8139/#8201 merge; (b) `#5230` manual merge; (c) the guest side of the link —
+parse `gridcraft://live/…`, dial `RemoteSession::connect_guest`, `Invites::open`, join.
