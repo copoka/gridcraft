@@ -507,6 +507,7 @@ struct Paid {
     plan: Duration,
     rewrite: Duration,
     cells: Duration,
+    resolve: Duration,
 }
 
 fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
@@ -523,11 +524,19 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         };
         gridcraft_model::reset_rewrite_formulas_read();
         gridcraft_model::reset_rewrite_formulas_in_place();
+        gridcraft_model::reset_rewrite_formulas_deferred();
+        gridcraft_model::reset_hinted_rewrite_cells();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
         let read = gridcraft_model::rewrite_formulas_read();
         if matches!(kind, Structural::MoveColumns) {
-            assert_eq!(gridcraft_model::rewrite_formulas_in_place(), read, "the column move's rewrite adjusts every formula it reads in place");
+            assert_eq!(
+                gridcraft_model::rewrite_formulas_in_place(),
+                read,
+                "the column move's rewrite takes every formula it reads through the structural pass"
+            );
+            assert_eq!(gridcraft_model::rewrite_formulas_deferred(), read, "and defers each changed tree to its first read");
+            assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
             assert!(read > 0, "the column move reaches formulas");
         }
         let d = s.doc().expect("a document");
@@ -560,8 +569,8 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     let wholesale = before();
     // The column move's remaining edit terms, each timed on its own: the graph's plan over the
     // editable workbook, and the narrowed rewrite on the moved cells with that plan.
-    let (plan, rewrite, cells) = match kind {
-        Structural::Areas => (Duration::ZERO, Duration::ZERO, Duration::ZERO),
+    let (plan, rewrite, cells, resolve) = match kind {
+        Structural::Areas => (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO),
         Structural::MoveColumns => {
             let mut calc = Calc::new();
             calc.recalc_all(&mut workbook.clone());
@@ -583,13 +592,40 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 let mut wb = moved();
                 let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
                 gridcraft_model::reset_rewrite_formulas_read();
+                gridcraft_model::reset_rewrite_formulas_deferred();
+                gridcraft_model::reset_hinted_rewrite_cells();
+                gridcraft_model::reset_cell_update_calls();
                 let started = Instant::now();
                 wb.rewrite_refs_many_visiting("Data", std::slice::from_ref(&edit), &hints).expect("the planned rewrite");
-                (started.elapsed(), gridcraft_model::rewrite_formulas_read())
+                (
+                    started.elapsed(),
+                    gridcraft_model::rewrite_formulas_read(),
+                    gridcraft_model::rewrite_formulas_deferred(),
+                    gridcraft_model::hinted_rewrite_cells(),
+                    gridcraft_model::cell_update_calls(),
+                )
             };
             time_rewrite();
-            let (rewrite, read) = time_rewrite();
+            let (rewrite, read, deferred, batched, updates) = time_rewrite();
             assert_eq!(read, hints[0].len(), "the rewrite reads the formulas the plan names");
+            assert_eq!(deferred, read, "and defers every changed tree to its first read");
+            assert_eq!(batched, read, "storing them through the store's one-walk batch");
+            assert_eq!(updates, 0, "with no per-cell update call");
+            // What the first read of the rewritten formulas pays: the deferred tree adjustment
+            // (built once and kept; printing the pending text is §96's deferred cost, not this one).
+            let resolve = || {
+                let mut wb = moved();
+                let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
+                wb.rewrite_refs_many_visiting("Data", std::slice::from_ref(&edit), &hints).expect("the planned rewrite");
+                let formulas: Vec<_> =
+                    wb.sheet(0).map(|sheet| hints[0].iter().filter_map(|&c| sheet.cell(c)?.formula.clone()).collect()).unwrap_or_default();
+                let started = Instant::now();
+                let resolved = formulas.iter().filter(|f| f.expr_arc().is_some()).count();
+                (started.elapsed(), resolved)
+            };
+            resolve();
+            let (resolve, resolved) = resolve();
+            assert_eq!(resolved, hints[0].len(), "every rewritten formula resolves its tree on first read");
             // The cell window alone: the permutation of the block and the columns it displaces
             // (`CellStore::move_cols`), on a shared clone as the command runs it.
             let time_cells = || {
@@ -602,10 +638,10 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             };
             time_cells();
             let cells = time_cells();
-            (plan, rewrite, cells)
+            (plan, rewrite, cells, resolve)
         }
     };
-    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite, cells }
+    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite, cells, resolve }
 }
 
 #[test]
@@ -622,7 +658,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
             eprintln!(
                 "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
                  wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
-                 evaluated, the rewrite read {} formulas; plan {:.1} ms, cell window {:.1} ms, rewrite {:.1} ms)",
+                 evaluated, the rewrite read {} formulas; plan {:.1} ms, cell window {:.1} ms, rewrite {:.1} ms, first read {:.1} ms)",
                 rows,
                 total,
                 kind.name(),
@@ -635,6 +671,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 ms(p.plan),
                 ms(p.cells),
                 ms(p.rewrite),
+                ms(p.resolve),
             );
             // Both structural commands rewrite only the formulas they reach now.
             assert!(

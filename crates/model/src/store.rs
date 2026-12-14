@@ -11,7 +11,7 @@ use std::sync::Arc;
 use gridcraft_core::{CellRef, RangeRef};
 use serde::{Deserialize, Serialize};
 
-use crate::cell::Cell;
+use crate::cell::{Cell, Formula};
 
 const BAND: u32 = 64;
 
@@ -22,6 +22,48 @@ const BAND: u32 = 64;
 thread_local! {
     static ROWS_TAKEN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROWS_PUT_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELL_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_REWRITE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_cell_update() {
+    CELL_UPDATES.with(|count| count.set(count.get().saturating_add(1)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_cell_update() {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_hinted_rewrite(n: usize) {
+    HINTED_REWRITE_CELLS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_rewrite(_: usize) {}
+
+/// Single-cell [`CellStore::update`] calls on this thread since the last reset: a batched hinted
+/// formula rewrite leaves it at zero. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn cell_update_calls() -> usize {
+    CELL_UPDATES.with(std::cell::Cell::get)
+}
+
+/// Starts [`cell_update_calls`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_cell_update_calls() {
+    CELL_UPDATES.with(|count| count.set(0));
+}
+
+/// Formulas replaced through the batched hinted walk ([`CellStore::rewrite_formulas_hinted`]) on
+/// this thread since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_rewrite_cells() -> usize {
+    HINTED_REWRITE_CELLS.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_rewrite_cells`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_rewrite_cells() {
+    HINTED_REWRITE_CELLS.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -59,6 +101,43 @@ pub fn rows_put_cells() -> usize {
 
 fn has_value(cell: &Cell) -> bool {
     cell.has_content()
+}
+
+/// [`CellStore::rewrite_formulas_hinted`] over one owned band: the hints are sorted, so each
+/// row's column map is looked up once and each hinted cell once.
+fn rewrite_band_hints(
+    band: &mut Band,
+    hints: &[CellRef],
+    f: &mut impl FnMut(CellRef, &Formula) -> Option<Formula>,
+    replaced: &mut usize,
+    array_delta: &mut i64,
+) {
+    let mut h = 0;
+    while h < hints.len() {
+        let row_key = hints[h].row;
+        let mut he = h + 1;
+        while he < hints.len() && hints[he].row == row_key {
+            he += 1;
+        }
+        if let Some(cols) = band.rows.get_mut(&row_key) {
+            for &hint in &hints[h..he] {
+                let Some(cell) = cols.get_mut(&hint.col) else { continue };
+                let old_array = match cell.formula.as_ref() {
+                    Some(formula) => formula.array.is_some(),
+                    None => continue,
+                };
+                let next = cell.formula.as_ref().and_then(|formula| f(hint, formula));
+                let Some(new) = next else { continue };
+                let new_array = new.array.is_some();
+                if old_array != new_array {
+                    *array_delta += if new_array { 1 } else { -1 };
+                }
+                cell.formula = Some(Arc::new(new));
+                *replaced += 1;
+            }
+        }
+        h = he;
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -169,6 +248,7 @@ impl CellStore {
     /// cell was and what `f` left: a rewrite that keeps the formula, its array flag or the Python
     /// code in place does not throw the counts away. `false` when the cell is not stored.
     pub fn update(&mut self, c: CellRef, f: impl FnOnce(&mut Cell)) -> bool {
+        record_cell_update();
         let Some(cell) = self.cell_mut(c) else { return false };
         let old = cell_counts(cell);
         f(cell);
@@ -176,6 +256,72 @@ impl CellStore {
         self.shift_counts(Some(old), false);
         self.shift_counts(Some(new), true);
         true
+    }
+    /// [`CellStore::update`] for the hinted formulas of a reference rewrite: `hints` is sorted
+    /// by cell, holds no duplicates and names the cells whose formula the edits can change; `f`
+    /// gets each stored formula and answers its replacement, or `None` to keep it. The store is
+    /// walked once over its bands and rows instead of looking each cell up on its own, a band is
+    /// copied only when a hinted formula in it changes, and the cell's value, style and Python
+    /// code stay untouched. The formula stays present, so the remembered counts move only when a
+    /// replacement changes the array flag. Returns how many formulas were replaced.
+    pub fn rewrite_formulas_hinted(&mut self, hints: &[CellRef], mut f: impl FnMut(CellRef, &Formula) -> Option<Formula>) -> usize {
+        debug_assert!(hints.windows(2).all(|w| w[0] < w[1]), "its hints are sorted and unique");
+        let mut replaced = 0usize;
+        let mut array_delta: i64 = 0;
+        let mut i = 0;
+        while i < hints.len() {
+            let band_key = hints[i].row / BAND;
+            let mut j = i + 1;
+            while j < hints.len() && hints[j].row / BAND == band_key {
+                j += 1;
+            }
+            let Some(slot) = self.bands.get_mut(&band_key) else {
+                i = j;
+                continue;
+            };
+            if Arc::strong_count(slot) == 1 {
+                if let Some(band) = Arc::get_mut(slot) {
+                    rewrite_band_hints(band, &hints[i..j], &mut f, &mut replaced, &mut array_delta);
+                }
+            } else {
+                // Probe the shared band without copying it; only the first change copies it.
+                let mut found = None;
+                {
+                    let band: &Band = slot;
+                    for (k, &hint) in hints[i..j].iter().enumerate() {
+                        let Some(cell) = band.rows.get(&hint.row).and_then(|cols| cols.get(&hint.col)) else { continue };
+                        let Some(formula) = cell.formula.as_ref() else { continue };
+                        if let Some(new) = f(hint, formula) {
+                            found = Some((k, hint, new));
+                            break;
+                        }
+                    }
+                }
+                if let Some((k, hint, new)) = found {
+                    let band = Arc::make_mut(slot);
+                    if let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) {
+                        let old_array = cell.formula.as_ref().is_some_and(|formula| formula.array.is_some());
+                        let new_array = new.array.is_some();
+                        if old_array != new_array {
+                            array_delta += if new_array { 1 } else { -1 };
+                        }
+                        cell.formula = Some(Arc::new(new));
+                        replaced += 1;
+                    }
+                    rewrite_band_hints(band, &hints[i + k + 1..j], &mut f, &mut replaced, &mut array_delta);
+                }
+            }
+            i = j;
+        }
+        if array_delta != 0
+            && let Some(n) = self.arrays
+        {
+            self.arrays = Some((n as i64 + array_delta).max(0) as usize);
+        }
+        if replaced > 0 {
+            record_hinted_rewrite(replaced);
+        }
+        replaced
     }
     /// The stored cell's mutable slot, copying the band when it is shared.
     fn cell_mut(&mut self, c: CellRef) -> Option<&mut Cell> {

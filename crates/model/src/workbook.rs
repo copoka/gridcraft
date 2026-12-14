@@ -24,6 +24,7 @@ pub const EQUATION_BUDGET_MESSAGE: &str = "This workbook has more equations than
 thread_local! {
     static REWRITE_FORMULAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REWRITE_FORMULAS_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REWRITE_FORMULAS_DEFERRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many cell formulas the reference rewrites on this thread rewrote in place through the
@@ -42,6 +43,24 @@ pub fn reset_rewrite_formulas_in_place() {
 fn counted_in_place() {
     #[cfg(any(test, feature = "test-support"))]
     REWRITE_FORMULAS_IN_PLACE.with(|count| count.set(count.get() + 1));
+}
+
+fn counted_deferred() {
+    #[cfg(any(test, feature = "test-support"))]
+    REWRITE_FORMULAS_DEFERRED.with(|count| count.set(count.get() + 1));
+}
+
+/// How many cell formulas on this thread a narrowed structural rewrite marked with a pending
+/// adjustment (the tree is adjusted on its first read) since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewrite_formulas_deferred() -> usize {
+    REWRITE_FORMULAS_DEFERRED.with(std::cell::Cell::get)
+}
+
+/// Starts the deferred count again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_rewrite_formulas_deferred() {
+    REWRITE_FORMULAS_DEFERRED.with(|count| count.set(0));
 }
 
 /// How many cell formulas the reference rewrites on this thread have read since the last
@@ -614,21 +633,32 @@ impl Workbook {
             let host = RefHost { sheet: Some(si), name: &host_name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
+            // A narrowed rewrite (a line or column command's plan) marks each formula it moves
+            // with a shared pending adjustment instead of rebuilding its tree now: the formula
+            // keeps its old tree, shared with the snapshot, and adjusts a copy on its first read.
+            // The wholesale walk still adjusts eagerly.
+            let pending: Option<(Arc<crate::cell::PendingAdjust>, &str, &[gridcraft_formula::adjust::Edit])> = match (within.is_some(), edits) {
+                (true, Some((target, edits))) => Some((Arc::new(crate::cell::PendingAdjust::new(&host_name, target, edits)), target, edits)),
+                _ => None,
+            };
             // A formula the edits change, rewritten from its old one: the structural edits adjust
             // a single owned copy in place, every other edit picks its closure.
             let rewrite_cell = |old: &Formula| -> Option<Formula> {
                 counted(1);
+                if let Some((adjust, target, edit_list)) = &pending {
+                    counted_in_place();
+                    let moved = old.with_expr(|e| gridcraft_formula::adjust::changes_many(e, &host_name, target, edit_list))?;
+                    if !moved {
+                        return None;
+                    }
+                    counted_deferred();
+                    let tree = old.expr_arc()?;
+                    return Some(Formula::with_pending_adjust(tree, Arc::clone(adjust), old.array, old.dynamic));
+                }
                 let new = match edits {
                     Some((target, edits)) => {
                         counted_in_place();
-                        old.with_expr(|e| {
-                            let mut copy = e.clone();
-                            let mut changed = false;
-                            for edit in edits {
-                                changed |= gridcraft_formula::adjust::adjust_in_place(&mut copy, &host_name, target, edit);
-                            }
-                            changed.then_some(copy)
-                        })?
+                        old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edits))?
                     }
                     // Trees are compared, not printed text: a formula the edit leaves alone keeps
                     // its stored text, even text that isn't canonical, and isn't printed.
@@ -742,20 +772,16 @@ impl Workbook {
                         break;
                     }
                 }
-                if let Some((i, c, formula)) = first {
+                if let Some((i, _c, formula)) = first {
                     let sh = Arc::make_mut(shared);
-                    sh.cells.update(c, |cell| cell.formula = Some(Arc::new(formula)));
-                    for &c in &hinted[i + 1..] {
-                        sh.cells.update(c, |cell| {
-                            let next = {
-                                let Some(old) = cell.formula.as_ref() else { return };
-                                rewrite_cell(old)
-                            };
-                            if let Some(formula) = next {
-                                cell.formula = Some(Arc::new(formula));
-                            }
-                        });
-                    }
+                    // The changed formula found by the probe is stored as found (it was counted
+                    // there); the rest of the hints go through the store's one-walk batch, which
+                    // looks each hinted cell once and keeps the derived counts exact.
+                    let mut probe = Some(formula);
+                    sh.cells.rewrite_formulas_hinted(&hinted[i..], |_, old| match probe.take() {
+                        Some(formula) => Some(formula),
+                        None => rewrite_cell(old),
+                    });
                     copied = Some(sh);
                 }
             } else if !cells.is_empty() {
@@ -1099,6 +1125,7 @@ fn spell_calls(e: Expr, lambdas: &[String]) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gridcraft_formula::adjust::{Axis, Edit};
 
     #[test]
     fn phonetics_are_additive_in_json() -> Result<(), Box<dyn std::error::Error>> {
@@ -1178,6 +1205,81 @@ mod tests {
         assert!(!Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "a moved formula copies the sheet");
         let text = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(0, 2))).and_then(|c| c.formula.clone()).ok_or("formula")?;
         assert_eq!(text.text.as_str(), "A2");
+        Ok(())
+    }
+
+    /// The hinted formulas go through the store's one-walk batch: each changed formula is stored
+    /// without a per-cell `update` call, and a hint the edit leaves alone keeps the sheet shared.
+    #[test]
+    fn hinted_rewrite_stores_the_changed_formulas_in_one_store_walk() -> Result<(), Box<dyn std::error::Error>> {
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for (a1, text) in [("A1", "=Z1"), ("A2", "=Z2"), ("A3", "=Z3"), ("A4", "=Z4")] {
+                let at = gridcraft_core::CellRef::parse(a1).ok_or("a cell")?;
+                sheet.set_cell(
+                    at,
+                    crate::Cell { value: gridcraft_core::Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() },
+                );
+            }
+        }
+        let snapshot = wb.clone();
+        let at =
+            |a1: &str| -> Result<gridcraft_core::CellRef, Box<dyn std::error::Error>> { Ok(gridcraft_core::CellRef::parse(a1).ok_or("a cell")?) };
+        // The cells move first (row 1..4 → 2..5), then the rewrite adjusts their references.
+        wb.sheet_mut(0).ok_or("a sheet")?.cells.shift_rows(0, 1);
+        let hints = vec![vec![at("A2")?, at("A3")?, at("A4")?, at("A5")?]];
+        let edit = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_in_place();
+        reset_rewrite_formulas_deferred();
+        crate::store::reset_cell_update_calls();
+        crate::store::reset_hinted_rewrite_cells();
+        wb.rewrite_refs_many_visiting("Data", &[edit], &hints)?;
+        assert_eq!(rewrite_formulas_read(), 4, "every hinted formula was read");
+        assert_eq!(rewrite_formulas_in_place(), 4, "and adjusted by the structural pass");
+        assert_eq!(rewrite_formulas_deferred(), 4, "each tree waits for its first read");
+        assert_eq!(crate::store::hinted_rewrite_cells(), 4, "the store's batched hinted walk replaced all four");
+        assert_eq!(crate::store::cell_update_calls(), 0, "without a per-cell update");
+        assert!(!Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "a changed sheet is copied");
+        for (row, want) in [(1u32, "Z2"), (2, "Z3"), (3, "Z4"), (4, "Z5")] {
+            let f = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
+            assert!(f.text.is_pending(), "row {row}: the text is still to print");
+            assert_eq!(f.text.as_str(), want, "row {row}");
+        }
+        Ok(())
+    }
+
+    /// A hint the edit leaves alone keeps its band shared and the sheet copied only on a change;
+    /// the batched walk still reads each hinted formula exactly once.
+    #[test]
+    fn hinted_rewrite_batch_leaves_untouched_bands_shared() -> Result<(), Box<dyn std::error::Error>> {
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for (a1, text) in [("C1", "=A1"), ("C2", "=A2")] {
+                let at = gridcraft_core::CellRef::parse(a1).ok_or("a cell")?;
+                sheet.set_cell(
+                    at,
+                    crate::Cell { value: gridcraft_core::Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() },
+                );
+            }
+        }
+        let snapshot = wb.clone();
+        let at =
+            |a1: &str| -> Result<gridcraft_core::CellRef, Box<dyn std::error::Error>> { Ok(gridcraft_core::CellRef::parse(a1).ok_or("a cell")?) };
+        let hints = vec![vec![at("C1")?, at("C2")?]];
+        let below = Edit::Insert { axis: Axis::Rows, at: 4, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_deferred();
+        crate::store::reset_hinted_rewrite_cells();
+        wb.rewrite_refs_many_visiting("Data", &[below], &hints)?;
+        assert_eq!(rewrite_formulas_read(), 2, "both hints were probed once");
+        assert_eq!(rewrite_formulas_deferred(), 0, "nothing changed, nothing deferred");
+        assert_eq!(crate::store::hinted_rewrite_cells(), 0, "nothing changed, nothing stored");
+        assert!(Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "the sheet stays shared");
         Ok(())
     }
 

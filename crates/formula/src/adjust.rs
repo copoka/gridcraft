@@ -3,7 +3,7 @@
 
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 
-use crate::ast::{Anchor, Expr, RefKind, Reference, SheetSel, clamp_anchor};
+use crate::ast::{Anchor, BinOp, Expr, RefKind, Reference, SheetSel, clamp_anchor};
 
 /// Copy/fill: relative parts move by `(dr, dc)`. References pushed off the sheet become `#REF!`.
 pub fn shift_relative(e: Expr, dr: i64, dc: i64) -> Expr {
@@ -193,6 +193,87 @@ fn changes(e: &Expr, host: &str, target: &str, edit: &Edit) -> bool {
     changed
 }
 
+/// Whether the edits apply in order to a reference would move it, as [`changes`] asks for one
+/// edit and [`adjust_clone_many`] moves the tree: a reference an earlier edit carried to another
+/// sheet is not reached by the later edits, and a deleted one counts as changed. Borrows the
+/// tree without allocating.
+pub fn changes_many(e: &Expr, host: &str, target: &str, edits: &[Edit]) -> bool {
+    if edits.is_empty() {
+        return false;
+    }
+    let same_host = host.eq_ignore_ascii_case(target);
+    changes_any(e, target, same_host, edits)
+}
+
+/// Whether a reference held on a sheet can be reached by an edit of `target`: the same sheet for
+/// an unqualified reference (`same_host` is worked out once for the whole formula).
+fn reached(r: &Reference, target: &str, same_host: bool) -> bool {
+    match &r.sheet {
+        SheetSel::Current => same_host,
+        SheetSel::Named(n) => n.eq_ignore_ascii_case(target),
+        SheetSel::Span(..) => false,
+    }
+}
+
+fn ref_moves(r: &Reference, target: &str, same_host: bool, edits: &[Edit]) -> bool {
+    if !reached(r, target, same_host) {
+        return false;
+    }
+    if let [edit] = edits {
+        if let Edit::MoveColumns { from, count, before } = edit
+            && *count != 0
+            && let RefKind::Cell(a) = &r.kind
+            && a.row < MAX_ROWS
+        {
+            return move_columns_col(a.col, *from, *count, *before) != Some(a.col);
+        }
+        return match adjust_ref(r.clone(), edit) {
+            Some(next) => next != *r,
+            None => true,
+        };
+    }
+    let mut cur = r.clone();
+    for edit in edits {
+        if !reached(&cur, target, same_host) {
+            continue;
+        }
+        let before = cur.clone();
+        match adjust_ref(cur, edit) {
+            Some(next) => {
+                if next != before {
+                    return true;
+                }
+                cur = next;
+            }
+            None => return true,
+        }
+    }
+    false
+}
+
+fn changes_any(e: &Expr, target: &str, same_host: bool, edits: &[Edit]) -> bool {
+    // A long left spine of operators is followed in a loop, as `adjust_in_place` does.
+    let mut node = e;
+    loop {
+        match node {
+            Expr::Binary(_, a, b) => {
+                if changes_any(b, target, same_host, edits) {
+                    return true;
+                }
+                node = a;
+            }
+            Expr::Unary(_, inner) | Expr::Paren(inner) => node = inner,
+            Expr::Array(rows) => return rows.iter().flatten().any(|x| changes_any(x, target, same_host, edits)),
+            Expr::Call(_, args) => return args.iter().any(|x| changes_any(x, target, same_host, edits)),
+            Expr::Invoke(callee, args) => {
+                return changes_any(callee, target, same_host, edits) || args.iter().any(|x| changes_any(x, target, same_host, edits));
+            }
+            Expr::Ref(r) => return ref_moves(r, target, same_host, edits),
+            _ => return false,
+        }
+    }
+}
+
 /// Adjusts a formula living on sheet `host` after `edit` on sheet `target`.
 pub fn adjust(e: Expr, host: &str, target: &str, edit: &Edit) -> Expr {
     e.map(&mut |x| match x {
@@ -270,6 +351,110 @@ pub fn adjust_in_place(e: &mut Expr, host: &str, target: &str, edit: &Edit) -> b
     }
 }
 
+/// [`adjust_in_place`] on a borrowed tree: builds the adjusted owned tree in one walk of `e`,
+/// none of the intermediate clone-then-adjust passes. Returns `None` when the edits leave every
+/// reference exactly as it is. Several edits are applied in order to each reference, the way
+/// [`adjust_in_place`] applies them to a tree.
+pub fn adjust_clone_many(e: &Expr, host: &str, target: &str, edits: &[Edit]) -> Option<Expr> {
+    let mut changed = false;
+    let out = clone_adjusted(e, host, target, edits, &mut changed);
+    changed.then_some(out)
+}
+
+/// [`adjust_clone_many`] for one edit.
+pub fn adjust_clone(e: &Expr, host: &str, target: &str, edit: &Edit) -> Option<Expr> {
+    adjust_clone_many(e, host, target, std::slice::from_ref(edit))
+}
+
+/// The owned tree [`adjust_clone_many`] answers, with `changed` recording whether any reference
+/// moved. A long left spine of operators is followed in a loop, as [`adjust_in_place`] does.
+fn clone_adjusted(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut bool) -> Expr {
+    if let Expr::Binary(op, a, b) = e
+        && !matches!(**a, Expr::Binary(..))
+    {
+        let a = clone_adjusted(a, host, target, edits, changed);
+        let b = clone_adjusted(b, host, target, edits, changed);
+        return Expr::Binary(*op, Box::new(a), Box::new(b));
+    }
+    let mut spine: Vec<(BinOp, Expr)> = Vec::new();
+    let mut node = e;
+    while let Expr::Binary(op, a, b) = node {
+        spine.push((*op, clone_adjusted(b, host, target, edits, changed)));
+        node = a;
+    }
+    let mut acc = clone_leaf(node, host, target, edits, changed);
+    while let Some((op, b)) = spine.pop() {
+        acc = Expr::Binary(op, Box::new(acc), Box::new(b));
+    }
+    acc
+}
+
+fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut bool) -> Expr {
+    match e {
+        Expr::Number(n) => Expr::Number(*n),
+        Expr::Text(t) => Expr::Text(t.clone()),
+        Expr::Bool(b) => Expr::Bool(*b),
+        Expr::Error(e) => Expr::Error(*e),
+        Expr::Missing => Expr::Missing,
+        Expr::Name(n) => Expr::Name(n.clone()),
+        Expr::Struct(s) => Expr::Struct(s.clone()),
+        Expr::Ref(r) => {
+            if !on_target(r, host, target) {
+                return Expr::Ref(r.clone());
+            }
+            if let [edit] = edits {
+                return match adjust_ref(r.clone(), edit) {
+                    Some(next) => {
+                        *changed |= next != *r;
+                        Expr::Ref(next)
+                    }
+                    None => {
+                        *changed = true;
+                        Expr::Error(CellError::Ref)
+                    }
+                };
+            }
+            let mut cur = r.clone();
+            let mut moved = false;
+            for edit in edits {
+                // An earlier edit can have carried the reference to another sheet; the later ones
+                // only adjust references their own sheet holds, as a whole-tree pass would.
+                if !on_target(&cur, host, target) {
+                    continue;
+                }
+                let before = cur.clone();
+                match adjust_ref(cur, edit) {
+                    Some(next) => {
+                        moved |= next != before;
+                        cur = next;
+                    }
+                    None => {
+                        *changed = true;
+                        return Expr::Error(CellError::Ref);
+                    }
+                }
+            }
+            *changed |= moved;
+            Expr::Ref(cur)
+        }
+        Expr::Array(rows) => {
+            Expr::Array(rows.iter().map(|row| row.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect()).collect())
+        }
+        Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(clone_adjusted(inner, host, target, edits, changed))),
+        Expr::Paren(inner) => Expr::Paren(Box::new(clone_adjusted(inner, host, target, edits, changed))),
+        Expr::Call(name, args) => Expr::Call(name.clone(), args.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect()),
+        Expr::Invoke(callee, args) => Expr::Invoke(
+            Box::new(clone_adjusted(callee, host, target, edits, changed)),
+            args.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect(),
+        ),
+        Expr::Binary(op, a, b) => {
+            let a = clone_adjusted(a, host, target, edits, changed);
+            let b = clone_adjusted(b, host, target, edits, changed);
+            Expr::Binary(*op, Box::new(a), Box::new(b))
+        }
+    }
+}
+
 /// New position of an index after an insert (`None` never) or delete (`None` = deleted).
 ///
 /// Public so that a dependency graph can follow the same edit as the formulas: a graph that maps
@@ -325,6 +510,26 @@ pub fn map_span(lo: u32, hi: u32, at: u32, count: u32, insert: bool, max: u32) -
         };
         Some((lo2, hi2.max(lo2)))
     }
+}
+
+/// Where a single column goes under [`Edit::MoveColumns`]: the three steps the general path
+/// applies to a reference (make room at `before`, move the block from `from` before `before`,
+/// close the hole) net out to this scalar mapping. `None` when the column is pushed off the
+/// sheet or deleted (a `#REF!` result).
+fn move_columns_col(c: u32, from: u32, count: u32, before: u32) -> Option<u32> {
+    let inserted = map_index(c, before, count, true, MAX_COLS)?;
+    let moved_from = if before <= from { from.saturating_add(count) } else { from };
+    let end = moved_from.saturating_add(count).saturating_sub(1);
+    let moved = if inserted >= moved_from && inserted <= end {
+        let to = before as i64 + (inserted as i64 - moved_from as i64);
+        if !(0..MAX_COLS as i64).contains(&to) {
+            return None;
+        }
+        to as u32
+    } else {
+        inserted
+    };
+    map_index(moved, moved_from, count, false, MAX_COLS)
 }
 
 fn adjust_ref(r: Reference, edit: &Edit) -> Option<Reference> {
@@ -405,6 +610,14 @@ fn adjust_ref(r: Reference, edit: &Edit) -> Option<Reference> {
         Edit::MoveColumns { from, count, before } => {
             if *count == 0 {
                 return Some(r);
+            }
+            // A single-cell reference moves by the column the three steps put it at; the scalar
+            // path skips the intermediate references and ranges the general one builds.
+            if let RefKind::Cell(a) = &r.kind
+                && a.row < MAX_ROWS
+            {
+                let col = move_columns_col(a.col, *from, *count, *before)?;
+                return Some(if col == a.col { r } else { Reference { sheet: r.sheet, kind: RefKind::Cell(Anchor { col, ..*a }) } });
             }
             // The command makes room at `before`, moves the block standing at `from` into it and
             // closes the hole it left; references follow the same three steps, in that order.

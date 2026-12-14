@@ -4,7 +4,9 @@
 //! "unchanged" exactly when the old code returned the formula as it was.
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
-use gridcraft_formula::adjust::{Axis, Edit, adjust, adjust_if_changed, shift_relative};
+use gridcraft_formula::adjust::{
+    Axis, Edit, adjust, adjust_clone, adjust_clone_many, adjust_if_changed, adjust_in_place, changes_many, shift_relative,
+};
 use gridcraft_formula::{Expr, parse, print};
 
 /// The implementation before the borrowed check, kept as the test oracle.
@@ -349,6 +351,18 @@ fn check(src: &str, edits: &[Edit]) -> usize {
                     assert!(x == want, "{src} on {host} after {edit:?}: {} vs {}", print(&x), print(&want));
                 }
             }
+            match adjust_clone(&e, host, "S", edit) {
+                None => assert!(want == e, "{src} on {host} after {edit:?}: the one-pass clone reports unchanged, old gives {}", print(&want)),
+                Some(x) => {
+                    assert!(want != e, "{src} on {host} after {edit:?}: the one-pass clone reports changed but the old code keeps it");
+                    assert!(x == want, "{src} on {host} after {edit:?}: {} vs {}", print(&x), print(&want));
+                }
+            }
+            assert_eq!(
+                changes_many(&e, host, "S", std::slice::from_ref(edit)),
+                want != e,
+                "{src} on {host} after {edit:?}: the borrowed check disagrees with the adjustment"
+            );
             n += 1;
         }
     }
@@ -510,4 +524,41 @@ fn unaffected_formula_is_returned_as_is() {
     // A cut that moves a block onto the same place still qualifies its references with the sheet.
     let same_place = Edit::MoveToSheet { from: range(0, 0, 2, 0), to_sheet: "S".into(), to_row: 0, to_col: 0 };
     assert_eq!(adjust_if_changed(&e, "S", "S", &same_place).map(|x| print(&x)).as_deref(), Some("Other!B2+SUM(S!A1:A3)"));
+}
+
+/// Several edits in one pass (the structural rewrite hands a multi-step command its edits in the
+/// order it applies them): `adjust_clone_many` gives the tree `adjust_in_place` leaves when each
+/// edit runs in turn, and reports "changed" exactly when one of them moved a reference.
+#[test]
+fn adjust_clone_many_matches_each_edit_in_turn() {
+    let edits = edits();
+    let mut rng = Rng(0xc10e);
+    let mut cases = 0;
+    let sources: Vec<String> = FORMULAS.iter().map(|s| (*s).to_string()).chain((0..24).map(|i| mix(i, (i * 7) as u32 + 1))).collect();
+    for src in &sources {
+        let Ok(e) = parse(src) else { continue };
+        for _ in 0..40 {
+            let host = ["S", "Other"][rng.below(2) as usize];
+            let pair = [edits[rng.below(edits.len() as u64) as usize].clone(), edits[rng.below(edits.len() as u64) as usize].clone()];
+            let mut want = e.clone();
+            let mut moved = false;
+            for edit in &pair {
+                moved |= adjust_in_place(&mut want, host, "S", edit);
+            }
+            assert_eq!(
+                changes_many(&e, host, "S", &pair),
+                moved,
+                "{src} on {host} after {pair:?}: the borrowed check disagrees with the in-place pass"
+            );
+            match adjust_clone_many(&e, host, "S", &pair) {
+                None => assert!(!moved, "{src} on {host} after {pair:?}: the one-pass clone reports unchanged, in place moved"),
+                Some(x) => {
+                    assert!(moved, "{src} on {host} after {pair:?}: the one-pass clone reports changed, in place kept it");
+                    assert!(x == want, "{src} on {host} after {pair:?}: {} vs {}", print(&x), print(&want));
+                }
+            }
+            cases += 1;
+        }
+    }
+    assert!(cases > 1000, "{cases}");
 }
