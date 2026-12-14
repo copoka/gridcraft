@@ -514,9 +514,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
 /// `false` — and [`Calc::recalc_all`] stays the safety net — for everything the patch does not
 /// cover: a commit that recorded no edit or several (a delete of areas, a copied block), an edit of
 /// another kind (a cut-move, an insert or delete of cells), a sheet the workbook no longer holds,
-/// and a sheet whose spill areas a line edit moved. `Calc::restructure` itself refuses that last
-/// case, and a `false` after a patched edit rebuilds the graph from the workbook, so a half-applied
-/// patch costs correctness nothing.
+/// and a sheet whose spill areas a line edit moved. `Calc::restructure` refuses that last case
+/// before it touches the graph, so a `false` leaves the graph as it was and the rebuild that
+/// follows costs correctness nothing.
 fn restructure_lines(calc: &mut Calc, wb: &mut Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
     let [only] = edits else { return false };
     let (target, edit) = only;
