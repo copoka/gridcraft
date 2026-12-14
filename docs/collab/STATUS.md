@@ -2077,7 +2077,7 @@ the relay and `.github` untouched.
   external item is still the re-pin on the merged `craft-libs` (#8139/#8201 open).
 
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
-**5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+**5875 tests run, 5875 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
 
 ## 108. The acceptance list is mapped to evidence, with the uncovered gaps named (2026-12-14)
@@ -2126,5 +2126,5 @@ map in place, unchanged-key nodes that read the edited sheet map their areas in 
   and the plan (24.1 ms); the external item stays the re-pin on the merged `craft-libs`.
 
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
-**5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+**5875 tests run, 5875 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
