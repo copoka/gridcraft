@@ -496,8 +496,8 @@ impl Structural {
 
 /// What one structural command pays: the command end to end, the same edit through the wholesale
 /// walk and a whole recalculation, the whole recalculation alone (the term the command no longer
-/// pays), the formulas the command's recalculation evaluated, and — for a column move — the two
-/// phases left in the command's edit: the graph's plan and the narrowed rewrite.
+/// pays), the formulas the command's recalculation evaluated, and — for a column move — the
+/// phases left in the command's edit: the graph's plan, the cell window and the narrowed rewrite.
 struct Paid {
     command: Duration,
     wholesale: Duration,
@@ -506,6 +506,7 @@ struct Paid {
     read: usize,
     plan: Duration,
     rewrite: Duration,
+    cells: Duration,
 }
 
 fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
@@ -559,8 +560,8 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     let wholesale = before();
     // The column move's remaining edit terms, each timed on its own: the graph's plan over the
     // editable workbook, and the narrowed rewrite on the moved cells with that plan.
-    let (plan, rewrite) = match kind {
-        Structural::Areas => (Duration::ZERO, Duration::ZERO),
+    let (plan, rewrite, cells) = match kind {
+        Structural::Areas => (Duration::ZERO, Duration::ZERO, Duration::ZERO),
         Structural::MoveColumns => {
             let mut calc = Calc::new();
             calc.recalc_all(&mut workbook.clone());
@@ -589,10 +590,22 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             time_rewrite();
             let (rewrite, read) = time_rewrite();
             assert_eq!(read, hints[0].len(), "the rewrite reads the formulas the plan names");
-            (plan, rewrite)
+            // The cell window alone: the permutation of the block and the columns it displaces
+            // (`CellStore::move_cols`), on a shared clone as the command runs it.
+            let time_cells = || {
+                let mut wb = workbook.clone();
+                let started = Instant::now();
+                if let Some(sheet) = wb.sheet_mut(0) {
+                    sheet.cells.move_cols(1, 2, 6);
+                }
+                started.elapsed()
+            };
+            time_cells();
+            let cells = time_cells();
+            (plan, rewrite, cells)
         }
     };
-    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite }
+    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite, cells }
 }
 
 #[test]
@@ -609,7 +622,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
             eprintln!(
                 "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
                  wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
-                 evaluated, the rewrite read {} formulas; plan {:.1} ms, rewrite {:.1} ms)",
+                 evaluated, the rewrite read {} formulas; plan {:.1} ms, cell window {:.1} ms, rewrite {:.1} ms)",
                 rows,
                 total,
                 kind.name(),
@@ -620,6 +633,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 total,
                 p.read,
                 ms(p.plan),
+                ms(p.cells),
                 ms(p.rewrite),
             );
             // Both structural commands rewrite only the formulas they reach now.

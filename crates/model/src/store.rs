@@ -15,6 +15,48 @@ use crate::cell::Cell;
 
 const BAND: u32 = 64;
 
+// Cells the store takes out through `take_rows` and puts back through `put_rows` on this thread
+// since the last reset. A column move that permutes each row's columns in place leaves both at
+// zero; the counter only exists for this crate's tests and the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ROWS_TAKEN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROWS_PUT_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_rows_taken(n: usize) {
+    ROWS_TAKEN_CELLS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_rows_taken(_: usize) {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_rows_put(n: usize) {
+    ROWS_PUT_CELLS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_rows_put(_: usize) {}
+
+/// Starts the taken/put cell counters again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_rows_moved() {
+    ROWS_TAKEN_CELLS.with(|count| count.set(0));
+    ROWS_PUT_CELLS.with(|count| count.set(0));
+}
+
+/// Cells `take_rows` removed from the store on this thread since the last reset.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rows_taken_cells() -> usize {
+    ROWS_TAKEN_CELLS.with(std::cell::Cell::get)
+}
+
+/// Cells `put_rows` stored back on this thread since the last reset.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rows_put_cells() -> usize {
+    ROWS_PUT_CELLS.with(std::cell::Cell::get)
+}
+
 fn has_value(cell: &Cell) -> bool {
     cell.has_content()
 }
@@ -407,21 +449,37 @@ impl CellStore {
         if count == 0 || from == to || far > gridcraft_core::MAX_COLS {
             return Vec::new();
         }
-        // The window the permutation touches: the block and the columns it displaces. A cell
-        // outside it keeps its column, so it is neither taken out nor put back.
-        let moved = self.take_rows(0..=u32::MAX, from.min(to)..=far - 1);
+        // The window the permutation touches: the block and the columns it displaces. Every cell
+        // in it keeps its row and band, so each touched row's column map is permuted in place:
+        // the cells never leave the store (`len` and the derived counts do not move) and a band
+        // with nothing in the window stays shared with a snapshot.
+        let (c0, c1) = (from.min(to), far - 1);
+        let keys: Vec<u32> =
+            self.bands.iter().filter(|(_, band)| band.rows.values().any(|cols| cols.range(c0..=c1).next().is_some())).map(|(key, _)| *key).collect();
         let mut pairs = Vec::new();
-        self.put_rows(moved.into_iter().map(|(row, cols)| {
-            let mut out = BTreeMap::new();
-            for (col, cell) in cols {
-                let to_col = block_col(col, from, end, count, to);
-                if to_col != col {
-                    pairs.push((CellRef::new(row, col), CellRef::new(row, to_col)));
+        let mut scratch: Vec<(u32, Cell)> = Vec::new();
+        for key in keys {
+            let Some(band) = self.bands.get_mut(&key) else { continue };
+            let band = Arc::make_mut(band);
+            for (row, cols) in band.rows.iter_mut() {
+                if cols.range(c0..=c1).next().is_none() {
+                    continue;
                 }
-                out.insert(to_col, cell);
+                scratch.extend(cols.extract_if(c0..=c1, |_, _| true));
+                for (col, cell) in scratch.drain(..) {
+                    let to_col = block_col(col, from, end, count, to);
+                    if to_col != col {
+                        pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
+                    }
+                    // As `put_rows` did: a blank cell clears its destination instead of landing.
+                    if cell.is_blank() {
+                        self.len -= 1;
+                        continue;
+                    }
+                    cols.insert(to_col, cell);
+                }
             }
-            (row, out)
-        }));
+        }
         pairs
     }
     /// Deletes the rows in `spans` (`(first, count)`, ascending and disjoint) and closes the gaps
@@ -507,6 +565,7 @@ impl CellStore {
                     for cell in taken.values() {
                         self.shift_counts(Some(cell_counts(cell)), false);
                     }
+                    record_rows_taken(taken.len());
                     out.push((row, taken));
                 }
                 continue;
@@ -537,6 +596,7 @@ impl CellStore {
                 if !taken.is_empty() {
                     self.len -= taken.len();
                     lost.extend(taken.values().map(cell_counts));
+                    record_rows_taken(taken.len());
                     out.push((row, taken));
                 }
             }
@@ -576,6 +636,7 @@ impl CellStore {
             let mut lost: Vec<Counts> = Vec::new();
             let mut gained: Vec<Counts> = Vec::new();
             for (row, mut cols) in group.drain(..) {
+                record_rows_put(cols.len());
                 match band.rows.entry(row) {
                     Entry::Vacant(slot) => {
                         if cols.values().any(Cell::is_blank) {
@@ -1000,6 +1061,30 @@ mod tests {
             three_steps::move_cols(&mut old, from, count, to);
             assert_eq!(s, old, "move {from}:{count} before {to}");
         }
+    }
+
+    /// A column move permutes each touched row's columns in place: the window's cells are not
+    /// taken out of the store and put back (`take_rows`/`put_rows` stay at zero), and a band with
+    /// nothing in the window stays shared with a snapshot.
+    #[test]
+    fn a_column_move_permutes_each_row_in_place() {
+        let mut s = CellStore::new();
+        for row in 0..64 {
+            for col in 0..12 {
+                s.set(c(row, col), Cell::value((col as f64).into()));
+            }
+        }
+        s.set(c(300, 0), Cell::value(1.0.into()));
+        s.set(c(300, 10), Cell::value(2.0.into()));
+        let snap = s.clone();
+        reset_rows_moved();
+        let pairs = s.move_cols(1, 2, 6);
+        assert_eq!((rows_taken_cells(), rows_put_cells()), (0, 0), "a column move keeps every cell in its row");
+        assert_eq!(pairs.len(), 64 * 7);
+        assert!(!Arc::ptr_eq(&s.bands[&0], &snap.bands[&0]), "the band the window moved is the edited one");
+        assert!(Arc::ptr_eq(&s.bands[&4], &snap.bands[&4]), "a band with nothing in the window stays shared");
+        assert_eq!(s.get(c(300, 0)).map(|x| x.value.clone()), Some(Value::Number(1.0)));
+        assert_eq!(s.get(c(300, 10)).map(|x| x.value.clone()), Some(Value::Number(2.0)));
     }
 
     #[test]

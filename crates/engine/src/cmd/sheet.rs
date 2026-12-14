@@ -347,10 +347,14 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
             // The cells of the whole window move once, as the permutation the three steps make:
             // the block to its new place, the columns it displaces the other way, and nothing
             // outside the window. Marking each moved cell is what the command did for the block.
+            let tc = prof.then(super::wall_clock);
             for (cell, dest) in sh.cells.move_cols(from, count, final_start) {
                 if block.contains(cell) {
                     touched.extend([cell, dest]);
                 }
+            }
+            if let Some(tc) = tc {
+                eprintln!("moveColumns: cell window {:.1} ms", super::wall_clock().saturating_sub(tc).as_secs_f64() * 1000.0);
             }
             for (cell, picture) in pictures {
                 let dest = CellRef::new(cell.row, destination + (cell.col - moved_from));
