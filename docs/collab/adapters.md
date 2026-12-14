@@ -745,3 +745,32 @@ unknown key/id refusal.
 - **Next.** The reprint itself (~0.85 µs a moved formula here): printing only the references the
   edit changes, or keeping a moved formula's text pending until it is read, is the term left; then
   the rest of `TASK.md`'s acceptance gaps.
+
+## 2026-12-14 — the app's line commands take the same plan as the room
+
+- **The gap the last two sections left.** Narrowing a line set reached the room and not the app:
+  `home.insertRows`/`home.deleteRows` and their column pair ran `Workbook::rewrite_refs_many`
+  over every formula in the workbook.
+- **The fix.** `Calc::line_rewrite_plan(wb, sheet, axis, lines)` is the plan both callers take: the
+  reach is `Calc::formulas_reading_from` at the highest line the edits name — an edit moves nothing
+  above it — and each key is carried through the edits in order with `adjust::map_index`, so a
+  cell one of them deletes leaves the list. A single edit and a multi-area delete both fit:
+  `Workbook::rewrite_refs_many_visiting` takes the list for several edits, and
+  `rewrite_refs_visiting` stays the one-edit form. The engine asks the session's graph before it
+  shifts the cells (`cmd/sheet.rs`'s `line_plan`) and keeps the wholesale walk when the session
+  holds no document; the adapter's `line_rewrite_plan` is now a call to the same method.
+- **Measured** (`crates/engine/tests/it/app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, 10 000 / 20 000 /
+  40 000 / 80 000 formulas): the app's rewrite phase is **8.2 / 17.6 / 36.3 / 75.3 ms** mid-line
+  against 9.7 / 20.0 / 40.2 / 87.8 wholesale, reading 5 004 / 10 004 / 20 004 / 40 004 formulas
+  instead of every one; a line below the data costs 1.9 / 6.0 / 11.8 / 24.3 ms and reads no cell
+  formula. The whole command is 45.8 / 101.6 / 226.8 / 626 ms; a mid-line edit really moves half
+  the formulas, so the small mid-line gain is the honest one.
+- **Correctness.** A `calc` case pins the plan; an engine case runs six commands against the same
+  edit through the wholesale walk and a whole recalculation, compares every cell of every sheet
+  (text, cached value, array range), reads the `.xlsx` commit back as a third opinion, and counts
+  the formulas the rewrite read.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+- **Next.** The app's structural recalculation: the command spends ~300 of its 626 ms at 80 000
+  formulas in `Calc::recalc_all` after a line edit, where the adapter patches the graph
+  (`Calc::restructure`, §94–§95). That is the largest term left on the app's path; then the rest of
+  `TASK.md`'s acceptance gaps.

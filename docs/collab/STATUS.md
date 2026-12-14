@@ -1797,3 +1797,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`): 10/10 steps, **5814 test
 load flake under load 61–177 (`gridcraft-math::gate` 72–79 s, `macro_editor` 17.7 s); both passed
 alone (28.1 s and 3.1 s), and the clean run came at load 15. Pushed to `fork:collab/integration`;
 contract, pin, relay and `.github` untouched.
+
+## 98. The app's line commands narrow their rewrite too: one plan for the room and the app (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 153 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The gap.** §96–§97 narrowed the room's line sets, but the app's own `home.insertRows`/
+  `home.deleteRows` and their column pair still ran `Workbook::rewrite_refs_many`, parsing and
+  adjusting every formula in the workbook for one inserted line.
+- **The fix.** The plan moved into the calculation: `Calc::line_rewrite_plan` (the reach at the
+  highest named line, each key carried through the edits in order, a cell an edit deletes dropped)
+  and `Workbook::rewrite_refs_many_visiting` for several areas. The engine asks the session's graph
+  before it shifts the cells (`line_plan`) and keeps the wholesale walk when it holds no document;
+  the adapter's plan is now a call to the same method, so one implementation serves both.
+- **Measured** (`crates/engine/tests/it/app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; the app path lives
+  in the engine, which the adapter crate cannot depend on; 10 000 / 20 000 / 40 000 / 80 000
+  formulas): the rewrite phase is **8.2 / 17.6 / 36.3 / 75.3 ms** mid-line against
+  9.7 / 20.0 / 40.2 / 87.8 wholesale, reading 5 004 / 10 004 / 20 004 / 40 004 formulas instead of
+  all of them (half the sheet genuinely moves, so the mid-line win is small); a line below the data
+  costs **1.9 / 6.0 / 11.8 / 24.3 ms** and reads no cell formula. The command end to end is
+  45.8 / 101.6 / 226.8 / 626 ms: the structural `recalc_all` is its largest term now.
+- **Tests.** A `calc` case pins the plan (carried keys, a deleted line dropped, nothing below the
+  data); an engine case runs six commands (rows and columns, one area and several, `#REF!`, an
+  `INDIRECT`, a cross-sheet reader, a dynamic array) against the same edit through the wholesale
+  walk and a whole recalculation, compares every cell of every sheet, reads the `.xlsx` commit back
+  as a third opinion, and counts the formulas read (a thread-local counter behind the model's
+  `test-support`); a second case holds a line below the data at exactly the dynamic formula, and
+  `structural_recalc.rs` takes its plan from the shared method.
+- **Next.** The app's structural recalculation (`Calc::restructure`, §94–§95) is the term left on
+  the app path: ~300 ms of the 626 ms command at 80 000 formulas, and the adapter already patches
+  the graph there; then the rest of `TASK.md`'s acceptance gaps.
