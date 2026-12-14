@@ -2118,29 +2118,11 @@ fn rewrite_attached(wb: &mut Workbook, target: &str, edit: &adjust::Edit, within
 /// line, which is exactly what the graph names. The rewrite therefore does not fall back to the
 /// wholesale walk for a line over most of the sheet; it adjusts the reached formulas and prints
 /// none of them (the model renders the text on first read).
+///
+/// [`Calc::line_rewrite_plan`] holds the answer, so the app's own line commands and this adapter
+/// narrow through one implementation.
 fn line_rewrite_plan(calc: &Calc, wb: &Workbook, index: usize, axis: adjust::Axis, at: u32, count: u32, insert: bool) -> Vec<Vec<CellRef>> {
-    let mut plan = vec![Vec::new(); wb.sheets.len()];
-    for (si, cell) in calc.formulas_reading_from(index, axis, at) {
-        let moved = if si == index {
-            let mapped = match axis {
-                adjust::Axis::Rows => adjust::map_index(cell.row, at, count, insert, MAX_ROWS).map(|row| CellRef { row, ..cell }),
-                adjust::Axis::Cols => adjust::map_index(cell.col, at, count, insert, MAX_COLS).map(|col| CellRef { col, ..cell }),
-            };
-            let Some(moved) = mapped else { continue };
-            moved
-        } else {
-            cell
-        };
-        if let Some(list) = plan.get_mut(si) {
-            list.push(moved);
-        }
-    }
-    // The model walks the store in cell order and takes each hint as it meets it.
-    for list in &mut plan {
-        list.sort_unstable();
-        list.dedup();
-    }
-    plan
+    calc.line_rewrite_plan(wb, index, axis, &[gridcraft_calc::LineEdit { at, count, insert }])
 }
 
 /// Retargets a PivotChart's `Sheet!PivotTable` link when it names `old`. A link that names another

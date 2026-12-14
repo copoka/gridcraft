@@ -86,8 +86,26 @@ pub(super) fn rewrite(cx: &mut Ctx, target: &str, e: &Edit) -> Result<()> {
 
 /// [`rewrite`] for several edits applied in order.
 fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
+    rewrite_narrowed(cx, target, edits, None)
+}
+
+/// [`rewrite_many`] narrowed to the cell formulas `plan` names — the graph's answer for these
+/// edits ([`gridcraft_calc::Calc::line_rewrite_plan`]) — or the wholesale walk when the caller has
+/// no answer. Names, rules, charts, sparklines, pivot sources, control links, legacy arrays and
+/// Python literals are visited either way; only the cell formulas are narrowed.
+fn rewrite_narrowed(cx: &mut Ctx, target: &str, edits: &[Edit], plan: Option<&[Vec<CellRef>]>) -> Result<()> {
     cx.edits.extend(edits.iter().map(|e| (target.to_string(), e.clone())));
-    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
+    super::edit::rewrite_all_formulas_many_within(&mut cx.wb, target, edits, plan)
+}
+
+/// The formulas the session's graph says a line command on `sheet` can change, or `None` when it
+/// holds no answer and the wholesale rewrite is the only safe one. The edits are the ones the
+/// command applies, in the order it applies them (a delete names its areas from the last line to
+/// the first).
+fn line_plan(s: &Session, sheet: usize, axis: Axis, areas: &[(u32, u32)], insert: bool) -> Option<Vec<Vec<CellRef>>> {
+    let d = s.doc().ok()?;
+    let lines: Vec<gridcraft_calc::LineEdit> = areas.iter().map(|&(at, count)| gridcraft_calc::LineEdit { at, count, insert }).collect();
+    Some(d.calc.line_rewrite_plan(&d.wb, sheet, axis, &lines))
 }
 
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
@@ -119,6 +137,8 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     check_lines_protection(s, p, axis, at, count, true)?;
     let sheet = target_sheet(s, p)?;
     check_push_off_sheet(s, sheet, axis, at, count, limit)?;
+    // The graph names the formulas the line can change; without it the rewrite walks the workbook.
+    let plan = line_plan(s, sheet, axis, &[(at, count)], true);
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
@@ -142,7 +162,7 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             sh.insert_lines(axis, at, count);
             gridcraft_xlsx::shift_kept_drawings(sh, kept, axis, at, count, true).map_err(|error| EngineError::Other(error.to_string()))?;
         }
-        rewrite(cx, &name, &Edit::Insert { axis, at, count })?;
+        rewrite_narrowed(cx, &name, std::slice::from_ref(&Edit::Insert { axis, at, count }), plan.as_deref())?;
         cx.structural = true;
         Ok(Json::Null)
     })?;
@@ -199,6 +219,9 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             check_table_shift(sh, &Edit::DeleteCells { axis, range })?;
         }
     }
+    // The graph names the formulas the deleted lines can change, with the keys carried through the
+    // areas in the order they are applied; without it the rewrite walks the workbook.
+    let plan = line_plan(s, sheet, axis, &areas, false);
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
@@ -223,7 +246,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             }
         }
         let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
-        rewrite_many(cx, &name, &edits)?;
+        rewrite_narrowed(cx, &name, &edits, plan.as_deref())?;
         cx.structural = true;
         Ok(Json::Null)
     })?;

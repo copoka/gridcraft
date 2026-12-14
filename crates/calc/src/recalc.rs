@@ -58,6 +58,16 @@ pub enum Edit {
     SheetMoved { from: usize, to: usize },
 }
 
+/// One line edit as [`Calc::line_rewrite_plan`] reads it: `count` lines of one axis inserted
+/// before `at`, or deleted from it. Several are applied in the order they are listed — the same
+/// order [`Workbook::rewrite_refs_many`] applies them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEdit {
+    pub at: u32,
+    pub count: u32,
+    pub insert: bool,
+}
+
 /// Where sheet `i` sits after the sheet at `from` moved to `to`.
 fn sheet_after_move(i: usize, from: usize, to: usize) -> usize {
     if i == from {
@@ -80,6 +90,24 @@ fn node_at(wb: &Workbook, (si, c): Key) -> Option<Node> {
         return Some(Node { areas, dynamic });
     }
     cell.py.is_some().then_some(Node { areas: Vec::new(), dynamic: false })
+}
+
+/// `cell` as `lines` carry a cell of the edited sheet: each edit moves the index on `axis`, and a
+/// cell one of them deletes has no place left.
+fn carry(cell: CellRef, axis: Axis, lines: &[LineEdit], max: u32) -> Option<CellRef> {
+    let mut at = cell;
+    for line in lines {
+        let index = match axis {
+            Axis::Rows => at.row,
+            Axis::Cols => at.col,
+        };
+        let moved = gridcraft_formula::adjust::map_index(index, line.at, line.count, line.insert, max)?;
+        at = match axis {
+            Axis::Rows => CellRef { row: moved, ..at },
+            Axis::Cols => CellRef { col: moved, ..at },
+        };
+    }
+    Some(at)
 }
 
 /// Calculation state kept beside a workbook.
@@ -563,6 +591,41 @@ impl Calc {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The cell formulas a set of line edits on `sheet` can change, one sorted list per sheet: what
+    /// [`Calc::formulas_reading_from`] answers at the highest line the edits name, with the edited
+    /// sheet's keys carried to where the edits land. This is the plan
+    /// [`gridcraft_model::Workbook::rewrite_refs_visiting`] and `rewrite_refs_many_visiting` take,
+    /// and it is the same answer for the room and for the app's own line commands.
+    ///
+    /// An edit moves nothing above the line it names, so the reach is the graph's answer at the
+    /// highest line; each key is then mapped through the edits in order, and a cell one of them
+    /// deletes has no place left and leaves the list. Edits below every formula give empty lists:
+    /// the rewrite then reads no cell formula at all.
+    pub fn line_rewrite_plan(&self, wb: &Workbook, sheet: usize, axis: Axis, lines: &[LineEdit]) -> Vec<Vec<CellRef>> {
+        let mut plan = vec![Vec::new(); wb.sheets.len()];
+        let Some(first) = lines.iter().map(|line| line.at).min() else {
+            return plan;
+        };
+        let max = match axis {
+            Axis::Rows => gridcraft_core::MAX_ROWS,
+            Axis::Cols => gridcraft_core::MAX_COLS,
+        };
+        for (si, cell) in self.formulas_reading_from(sheet, axis, first) {
+            let carried = if si == sheet { carry(cell, axis, lines, max) } else { Some(cell) };
+            if let Some(cell) = carried
+                && let Some(list) = plan.get_mut(si)
+            {
+                list.push(cell);
+            }
+        }
+        // The model walks the store in cell order and takes each hint as it meets it.
+        for list in &mut plan {
+            list.sort_unstable();
+            list.dedup();
+        }
+        plan
     }
 
     /// Follows a structural edit the workbook has already taken instead of rebuilding the graph
@@ -1164,6 +1227,46 @@ pub(crate) mod tests {
         // Below every reference, only the dynamic formula stays (its references are only known
         // while evaluating).
         assert_eq!(calc.formulas_reading_from(0, Axis::Rows, 7), vec![(0, at("F1"))]);
+    }
+
+    /// The plan a line rewrite takes: the formulas the edit reaches, carried to where the line
+    /// moves them on the edited sheet, another sheet's readers left at their keys, and nothing a
+    /// line deletes. Several edits carry a key through each of them in order; a line below every
+    /// formula plans nothing at all.
+    #[test]
+    fn a_line_rewrite_plan_carries_the_reached_formulas_to_their_new_cells() {
+        use super::LineEdit;
+        use gridcraft_formula::adjust::Axis;
+        use gridcraft_model::Sheet;
+        let mut wb = Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new(Sheet::new("Data"));
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.set(at("A2"), Cell::value(Value::Number(1.0)));
+            sheet.cells.set(at("A9"), Cell::value(Value::Number(2.0)));
+            sheet.cells.set(at("B1"), Cell::formula(Formula::new("=A2")));
+            sheet.cells.set(at("C7"), Cell::formula(Formula::new("=A9")));
+            sheet.cells.set(at("D7"), Cell::formula(Formula::new("=SUM(A2:A9)")));
+            sheet.cells.set(at("D1"), Cell::formula(Formula::new("=SUM(A2:A9)")));
+        }
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Totals")));
+        if let Some(sheet) = wb.sheet_mut(1) {
+            sheet.cells.set(at("A1"), Cell::formula(Formula::new("=Data!A9")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+        // A row inserted before row 5: C7 and D7 (they read A9) and D1 (its range spans the line)
+        // move down one row; B1 reads a cell above the line and stays, so it is not planned.
+        let plan = calc.line_rewrite_plan(&wb, 0, Axis::Rows, &[LineEdit { at: 4, count: 1, insert: true }]);
+        assert_eq!(plan[0], vec![at("D1"), at("C8"), at("D8")]);
+        assert_eq!(plan[1], vec![at("A1")], "a reader of another sheet keeps its key");
+        // Two deletes in the order a line command applies them (the last area first): a key moves
+        // through both, and one whose line a delete takes has no place left.
+        let deletes = [LineEdit { at: 7, count: 1, insert: false }, LineEdit { at: 5, count: 1, insert: false }];
+        assert_eq!(calc.line_rewrite_plan(&wb, 0, Axis::Rows, &deletes)[0], vec![at("D1"), at("C6"), at("D6")]);
+        // Below every formula there is nothing to plan: the rewrite then reads no cell formula.
+        let plan = calc.line_rewrite_plan(&wb, 0, Axis::Rows, &[LineEdit { at: 20, count: 1, insert: true }]);
+        assert!(plan.iter().all(Vec::is_empty), "a line below the data plans nothing");
     }
 
     /// A structural edit moves the graph with the cells instead of rebuilding it, and it leaves the

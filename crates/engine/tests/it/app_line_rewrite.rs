@@ -1,0 +1,346 @@
+//! The app's own line commands narrow the reference rewrite the way the room does.
+//!
+//! `home.insertRows`/`home.deleteRows` used to run `Workbook::rewrite_refs`, which parses and
+//! adjusts every formula in the workbook; they now take the graph's answer
+//! (`Calc::line_rewrite_plan`) and adjust only the formulas the line can change, the path the
+//! collaboration adapter took in increments 47–48. This case holds both halves:
+//!
+//! - **conformance**: a command and the same edit through the wholesale walk plus a whole
+//!   recalculation leave the same document, cell for cell (a formula reading one cell, a range
+//!   spanning the line, `#REF!`, an `INDIRECT`, a cross-sheet reader and a dynamic array, on rows
+//!   and columns, one area and several), and the `.xlsx` commit carries those same references;
+//!   the rewrite reads only the formulas it names (`rewrite_formulas_read`);
+//! - **measurement** (`CRAFT_BIG_APP=1`): the command end to end, its rewrite phase against the
+//!   wholesale walk, and the formulas each reads, on 10 000–80 000 formulas.
+
+#![allow(clippy::disallowed_methods)] // a native-only measurement: the clock is read off wasm
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gridcraft_calc::Calc;
+use gridcraft_core::{CellRef, Value};
+use gridcraft_engine::{DocState, Session, Trust};
+use gridcraft_formula::adjust::{Axis, Edit as Rewrite};
+use gridcraft_model::{Cell, Formula, Sheet, Workbook};
+
+fn session(workbook: &Workbook) -> Session {
+    let mut s = Session::new();
+    s.add_document(DocState::new(workbook.clone(), None, "book".into(), Trust::Local));
+    s
+}
+
+/// Every cell of every sheet as (sheet, cell, formula text, cached value and array range): what two
+/// documents must agree on after the same edit.
+fn cells(wb: &Workbook) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    for sheet in &wb.sheets {
+        for (at, cell) in sheet.cells.iter() {
+            let formula = cell.formula.as_ref();
+            let text = formula.map(|f| f.text.to_string()).unwrap_or_default();
+            let array = formula.and_then(|f| f.array).map(|array| array.a1()).unwrap_or_default();
+            out.push((sheet.name.clone(), at.a1(), text, format!("{:?}|{array}", cell.value)));
+        }
+    }
+    out
+}
+
+fn formula(sheet: &mut Sheet, at: &str, text: &str) {
+    let at = CellRef::parse(at).expect("a cell");
+    sheet.set_cell(at, Cell { value: Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() });
+}
+
+/// Two sheets, twelve rows of numbers, and formulas on both sides of any line this case moves: one
+/// cell, a range that spans it, `#REF!` once its cell is deleted, an `INDIRECT`, a cross-sheet
+/// reader and a dynamic array.
+fn workbook() -> Workbook {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = Arc::new(Sheet::new("Data"));
+    wb.sheets.push(Arc::new(Sheet::new("Report")));
+    let sheet = wb.sheet_mut(0).expect("Data");
+    for row in 1..=12u32 {
+        sheet.cells.set(CellRef::new(row - 1, 0), Cell::value(Value::Number(f64::from(row))));
+        sheet.cells.set(CellRef::new(row - 1, 2), Cell::value(Value::text(format!("row-{row}"))));
+    }
+    formula(sheet, "B1", "=SUM(A1:A12)");
+    formula(sheet, "B2", "=A3");
+    formula(sheet, "B3", "=A10");
+    formula(sheet, "B4", "=INDIRECT(\"A11\")");
+    formula(sheet, "B5", "=Report!A2");
+    formula(sheet, "D1", "=A10:A12");
+    let sheet = wb.sheet_mut(1).expect("Report");
+    formula(sheet, "A1", "=Data!A3");
+    formula(sheet, "A2", "=SUM(Data!A1:A12)");
+    wb
+}
+
+/// The same edit through the wholesale walk and a whole recalculation: the path the command took
+/// before it narrowed, and the second voice this case compares with.
+fn wholesale(wb: &Workbook, sheet: usize, axis: Axis, areas: &[(u32, u32)], insert: bool) -> Workbook {
+    let mut wb = wb.clone();
+    let name = wb.sheet(sheet).expect("a sheet").name.clone();
+    let edits: Vec<Rewrite> =
+        areas.iter().map(|&(at, count)| if insert { Rewrite::Insert { axis, at, count } } else { Rewrite::Delete { axis, at, count } }).collect();
+    {
+        let sh = wb.sheet_mut(sheet).expect("a sheet");
+        if insert {
+            let (at, count) = areas[0];
+            match axis {
+                Axis::Rows => sh.cells.shift_rows(at, i64::from(count)),
+                Axis::Cols => sh.cells.shift_cols(at, i64::from(count)),
+            }
+            sh.insert_lines(axis, at, count);
+        } else {
+            // Cells move once, then the features of each area from the last one back.
+            let ascending: Vec<(u32, u32)> = areas.iter().rev().copied().collect();
+            match axis {
+                Axis::Rows => sh.cells.delete_rows(&ascending),
+                Axis::Cols => sh.cells.delete_cols(&ascending),
+            }
+            for &(at, count) in areas {
+                sh.shift_features(axis, at, count, false);
+            }
+        }
+    }
+    wb.rewrite_refs_many(&name, &edits).expect("the wholesale rewrite");
+    Calc::new().recalc_all(&mut wb);
+    wb
+}
+
+/// One line command through a session, and how many cell formulas its rewrite read.
+fn app(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
+    let mut s = session(wb);
+    let key = if command.ends_with("Columns") { "cols" } else { "rows" };
+    gridcraft_model::reset_rewrite_formulas_read();
+    s.execute(command, serde_json::json!({ key: lines })).expect("the line command");
+    let read = gridcraft_model::rewrite_formulas_read();
+    let wb = (*s.doc().expect("a document").wb).clone();
+    (wb, read)
+}
+
+/// A cell's formula text in a document, or an empty string.
+fn text(wb: &Workbook, sheet: usize, at: &str) -> String {
+    let at = CellRef::parse(at).expect("a cell");
+    wb.sheet(sheet).and_then(|sh| sh.cell(at)).and_then(|cell| cell.formula.as_ref()).map(|f| f.text.to_string()).unwrap_or_default()
+}
+
+/// The formulas a workbook holds, on every sheet.
+fn formulas(wb: &Workbook) -> usize {
+    wb.sheets.iter().map(|sheet| sheet.cells.iter().filter(|(_, cell)| cell.formula.is_some()).count()).sum()
+}
+
+/// One line edit as a case names it: the command that runs it, the lines it names, and the same
+/// edit as the wholesale path and the graph take it.
+struct Case {
+    name: &'static str,
+    command: &'static str,
+    lines: &'static str,
+    axis: Axis,
+    areas: Vec<(u32, u32)>,
+    insert: bool,
+}
+
+/// One edit: the command, the wholesale path, the commit and the narrowing.
+fn case(wb: &Workbook, sheet: usize, edit: &Case) {
+    let (narrowed, read) = app(wb, edit.command, edit.lines);
+    let whole = wholesale(wb, sheet, edit.axis, &edit.areas, edit.insert);
+    let name = edit.name;
+    assert_eq!(cells(&narrowed), cells(&whole), "{name}: the app's narrowed rewrite leaves the document the wholesale walk does");
+    // The commit is a third opinion: the file carries the same references the document does.
+    let bytes = gridcraft_xlsx::write_xlsx(&narrowed).expect("the file");
+    let (back, warnings) = gridcraft_xlsx::read_xlsx(&bytes).expect("the file reads back");
+    assert!(warnings.warnings.is_empty(), "{name}: the file writes back without warnings: {warnings:?}");
+    assert_eq!(cells(&back), cells(&narrowed), "{name}: the commit carries the same cells");
+    // The rewrite read only the formulas the graph named, not the whole workbook.
+    assert!(read < formulas(wb), "{name}: the rewrite read {read} of {} formulas", formulas(wb));
+}
+
+#[test]
+fn a_line_command_rewrites_only_what_the_line_reaches() {
+    let wb = workbook();
+    let rows = Axis::Rows;
+    let cases = [
+        Case { name: "insert two rows mid-line", command: "home.insertRows", lines: "5:6", axis: rows, areas: vec![(4, 2)], insert: true },
+        Case { name: "insert a row on the first line", command: "home.insertRows", lines: "1:1", axis: rows, areas: vec![(0, 1)], insert: true },
+        Case { name: "delete a row through a range", command: "home.deleteRows", lines: "6:6", axis: rows, areas: vec![(5, 1)], insert: false },
+        Case { name: "delete several areas", command: "home.deleteRows", lines: "3:3,7:8", axis: rows, areas: vec![(6, 2), (2, 1)], insert: false },
+        Case { name: "insert a column", command: "home.insertColumns", lines: "C:C", axis: Axis::Cols, areas: vec![(2, 1)], insert: true },
+        Case { name: "delete a column", command: "home.deleteColumns", lines: "C:C", axis: Axis::Cols, areas: vec![(2, 1)], insert: false },
+    ];
+    for edit in &cases {
+        case(&wb, 0, edit);
+    }
+    // Deleting the line `=A10` reads leaves `#REF!`, on the same path.
+    let deleted = app(&wb, "home.deleteRows", "10:10").0;
+    assert_eq!(text(&deleted, 0, "B3"), "#REF!");
+    assert_eq!(text(&wholesale(&wb, 0, rows, &[(9, 1)], false), 0, "B3"), "#REF!");
+}
+
+/// A line below every formula plans nothing: the rewrite reads no cell formula but the dynamic one,
+/// and the document is still the wholesale walk's.
+#[test]
+fn a_line_below_the_data_reads_no_cell_formula() {
+    let wb = workbook();
+    let (narrowed, read) = app(&wb, "home.insertRows", "14:14");
+    let whole = wholesale(&wb, 0, Axis::Rows, &[(13, 1)], true);
+    assert_eq!(cells(&narrowed), cells(&whole));
+    assert_eq!(read, 1, "only the dynamic formula, whose references are known while evaluating");
+}
+
+/// [`Instant`] as milliseconds, for the measurement's report.
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// One sheet of `rows` × 10 with four formulas a row: the shape TASK §8's `Data` sheet has and the
+/// one the room's measurements use.
+fn big(rows: u32) -> Workbook {
+    let mut wb = Workbook::new();
+    wb.sheets[0] = Arc::new(Sheet::new("Data"));
+    let sheet = wb.sheet_mut(0).expect("Data");
+    for (col, name) in ["id", "amount", "gross", "label", "delta", "factor", "double", "tag", "weight", "next"].iter().enumerate() {
+        sheet.cells.set(CellRef::new(0, col as u32), Cell::value(Value::text(*name)));
+    }
+    for row in 1..=rows {
+        let at = row + 1;
+        sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(row as f64)));
+        sheet.cells.set(CellRef::new(row, 1), Cell::value(Value::Number((row * 37 % 1000 + 1) as f64)));
+        formula(sheet, &format!("C{at}"), &format!("=B{at}*1.1"));
+        sheet.cells.set(CellRef::new(row, 3), Cell::value(Value::text(format!("item-{row}"))));
+        formula(sheet, &format!("E{at}"), &format!("=C{at}-B{at}"));
+        sheet.cells.set(CellRef::new(row, 5), Cell::value(Value::Number((row % 97) as f64)));
+        formula(sheet, &format!("G{at}"), &format!("=F{at}*2"));
+        sheet.cells.set(CellRef::new(row, 7), Cell::value(Value::text(format!("cat-{}", row % 23))));
+        sheet.cells.set(CellRef::new(row, 8), Cell::value(Value::Number(row as f64 * 0.5)));
+        formula(sheet, &format!("J{at}"), &format!("=I{at}+1"));
+    }
+    wb
+}
+
+/// What one size pays: the command end to end, its rewrite phase narrowed and wholesale, and the
+/// formulas each of them reads.
+struct Profile {
+    rows: u32,
+    formulas: usize,
+    command: Duration,
+    rewrite_narrowed: Duration,
+    rewrite_wholesale: Duration,
+    rewrite_below: Duration,
+    read_narrowed: usize,
+    read_wholesale: usize,
+    read_below: usize,
+}
+
+fn profile(rows: u32) -> Profile {
+    let workbook = big(rows);
+    let middle = rows / 2;
+    let total = formulas(&workbook);
+    let edit = Rewrite::Insert { axis: Axis::Rows, at: middle, count: 1 };
+
+    // The command end to end: the shift, the features, the rewrite and the structural
+    // recalculation. Timed twice on fresh sessions and the second reported, so the number is the
+    // work and not the first-touch pages.
+    let run = || {
+        let mut s = session(&workbook);
+        let started = Instant::now();
+        s.execute("home.insertRows", serde_json::json!({"rows": format!("{}:{}", middle + 1, middle + 1)})).expect("the command");
+        started.elapsed()
+    };
+    run();
+    let command = run();
+
+    // The rewrite phase alone, on the same shifted workbook: what the command reads now, against
+    // the walk over every formula it used to run.
+    let shifted = || {
+        let mut wb = workbook.clone();
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.shift_rows(middle, 1);
+            sheet.insert_lines(Axis::Rows, middle, 1);
+        }
+        wb
+    };
+    let narrowed = || {
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut workbook.clone());
+        let mut wb = shifted();
+        gridcraft_model::reset_rewrite_formulas_read();
+        let started = Instant::now();
+        let plan = calc.line_rewrite_plan(&workbook, 0, Axis::Rows, &[gridcraft_calc::LineEdit { at: middle, count: 1, insert: true }]);
+        wb.rewrite_refs_many_visiting("Data", std::slice::from_ref(&edit), &plan).expect("the planned rewrite");
+        (started.elapsed(), gridcraft_model::rewrite_formulas_read())
+    };
+    let whole = || {
+        let mut wb = shifted();
+        gridcraft_model::reset_rewrite_formulas_read();
+        let started = Instant::now();
+        wb.rewrite_refs_many("Data", std::slice::from_ref(&edit)).expect("the whole rewrite");
+        (started.elapsed(), gridcraft_model::rewrite_formulas_read())
+    };
+    narrowed();
+    let (rewrite_narrowed, read_narrowed) = narrowed();
+    whole();
+    let (rewrite_wholesale, read_wholesale) = whole();
+
+    // A line below the data reaches no formula: the plan is empty and the rewrite reads nothing.
+    let mut calc = Calc::new();
+    calc.recalc_all(&mut workbook.clone());
+    let below = |calc: &Calc| {
+        let mut wb = workbook.clone();
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.shift_rows(rows + 1, 1);
+            sheet.insert_lines(Axis::Rows, rows + 1, 1);
+        }
+        let line = Rewrite::Insert { axis: Axis::Rows, at: rows + 1, count: 1 };
+        gridcraft_model::reset_rewrite_formulas_read();
+        let started = Instant::now();
+        let plan = calc.line_rewrite_plan(&workbook, 0, Axis::Rows, &[gridcraft_calc::LineEdit { at: rows + 1, count: 1, insert: true }]);
+        wb.rewrite_refs_many_visiting("Data", std::slice::from_ref(&line), &plan).expect("the planned rewrite");
+        (started.elapsed(), gridcraft_model::rewrite_formulas_read())
+    };
+    below(&calc);
+    let (rewrite_below, read_below) = below(&calc);
+
+    Profile { rows, formulas: total, command, rewrite_narrowed, rewrite_wholesale, rewrite_below, read_narrowed, read_wholesale, read_below }
+}
+
+#[test]
+fn the_app_line_command_pays_the_line_and_not_the_workbook() {
+    if std::env::var("CRAFT_BIG_APP").as_deref() != Ok("1") {
+        eprintln!("skipped the app-line measurement; set CRAFT_BIG_APP=1 to run it");
+        return;
+    }
+    let mut profiles = Vec::new();
+    for rows in [2_500, 5_000, 10_000, 20_000] {
+        let p = profile(rows);
+        eprintln!(
+            "app_line_rewrite: {:>6} rows, {:>6} formulas: the command {:.1} ms; the rewrite {:.1} ms mid-line \
+             ({:.1} ms wholesale, {} of {} formulas read), {:.1} ms below the data ({} read)",
+            p.rows,
+            p.formulas,
+            ms(p.command),
+            ms(p.rewrite_narrowed),
+            ms(p.rewrite_wholesale),
+            p.read_narrowed,
+            p.read_wholesale,
+            ms(p.rewrite_below),
+            p.read_below,
+        );
+        profiles.push(p);
+    }
+    for p in &profiles {
+        assert_eq!(p.read_wholesale, p.formulas, "{} rows: the wholesale rewrite reads every formula", p.rows);
+        // A line through the middle reaches the formulas below it and the ones that span it, never
+        // the whole workbook.
+        assert!(p.read_narrowed < p.formulas, "{} rows: the plan read {} of {} formulas", p.rows, p.read_narrowed, p.formulas);
+        // A line below the data reaches nothing: the rewrite is the empty plan and two passes over
+        // cells that hold neither a formula nor Python code, a fraction of the walk.
+        assert_eq!(p.read_below, 0, "{} rows: a line below the data reads no formula", p.rows);
+        assert!(
+            ms(p.rewrite_below) * 2.0 < ms(p.rewrite_wholesale),
+            "{} rows: the rewrite below the data costs {:.1} ms against {:.1} ms wholesale",
+            p.rows,
+            ms(p.rewrite_below),
+            ms(p.rewrite_wholesale)
+        );
+    }
+}

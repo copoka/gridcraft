@@ -107,25 +107,10 @@ fn with_lines(workbook: &Workbook, at: u32, count: u32, insert: bool) -> Workboo
 }
 
 /// What the adapter's `line_rewrite_plan` builds for a line edit: the formulas the graph says the
-/// edit reaches, with the edited sheet's keys carried to where the cells land.
+/// edit reaches, with the edited sheet's keys carried to where the cells land. It is
+/// [`Calc::line_rewrite_plan`], the same answer the app's own line commands take.
 fn rewrite_plan(calc: &Calc, wb: &Workbook, at: u32, count: u32, insert: bool) -> Vec<Vec<CellRef>> {
-    let mut plan = vec![Vec::new(); wb.sheets.len()];
-    for (si, cell) in calc.formulas_reading_from(0, gridcraft_formula::adjust::Axis::Rows, at) {
-        let moved = if si == 0 {
-            let Some(row) = gridcraft_formula::adjust::map_index(cell.row, at, count, insert, gridcraft_core::MAX_ROWS) else { continue };
-            CellRef { row, ..cell }
-        } else {
-            cell
-        };
-        if let Some(list) = plan.get_mut(si) {
-            list.push(moved);
-        }
-    }
-    for list in &mut plan {
-        list.sort_unstable();
-        list.dedup();
-    }
-    plan
+    calc.line_rewrite_plan(wb, 0, gridcraft_formula::adjust::Axis::Rows, &[gridcraft_calc::LineEdit { at, count, insert }])
 }
 
 /// One line edit through the adapter's rewrite: the plan and the rewrite itself, as `apply_ops`

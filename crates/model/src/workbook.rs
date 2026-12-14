@@ -18,6 +18,36 @@ pub const MAX_EQUATION_LAYOUT_BYTES: usize = 128 * 1024;
 /// Why an equation past [`MAX_EQUATION_LAYOUT_BYTES`] has no layout.
 pub const EQUATION_BUDGET_MESSAGE: &str = "This workbook has more equations than are laid out at once; edit this equation to lay it out.";
 
+// The cell formulas the reference rewrites on this thread have read since the last reset, so tests
+// running in parallel do not see each other's rewrites. `rewrite_formulas_read` below documents it.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REWRITE_FORMULAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many cell formulas the reference rewrites on this thread have read since the last
+/// [`reset_rewrite_formulas_read`]: a narrowed rewrite (see [`Workbook::rewrite_refs_visiting`])
+/// reads only the formulas its plan names. Compiled only for this crate's tests and the
+/// `test-support` feature, so a release build carries no counter.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewrite_formulas_read() -> usize {
+    REWRITE_FORMULAS_READ.with(std::cell::Cell::get)
+}
+
+/// Starts counting again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_rewrite_formulas_read() {
+    REWRITE_FORMULAS_READ.with(|read| read.set(0));
+}
+
+/// Records that a reference rewrite read `n` cell formulas.
+fn counted(n: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    REWRITE_FORMULAS_READ.with(|read| read.set(read.get().saturating_add(n)));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = n;
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CalcMode {
     #[default]
@@ -555,6 +585,7 @@ impl Workbook {
                         // Trees are compared, not printed text: a formula the edit leaves alone keeps
                         // its stored text, even text that isn't canonical, and isn't printed.
                         let old = cell.formula.as_ref()?;
+                        counted(1);
                         let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
                         Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
                     })
@@ -578,6 +609,7 @@ impl Workbook {
                                 continue;
                             }
                             let Some(old) = cell.formula.as_ref() else { continue };
+                            counted(1);
                             let Some(new) = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e)).flatten() else { continue };
                             cells.push((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }));
                         }

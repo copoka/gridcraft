@@ -488,6 +488,13 @@ impl Workbook {
         self.rewrite_refs_many_within(target, std::slice::from_ref(edit), Some(cells))
     }
 
+    /// [`Workbook::rewrite_refs_visiting`] for several edits applied in order: `cells` is one list
+    /// per sheet, sorted by cell, of the formulas the edits can change. A line command that
+    /// removes several separate areas reaches the same way a single one does.
+    pub fn rewrite_refs_many_visiting(&mut self, target: &str, edits: &[Edit], cells: &[Vec<CellRef>]) -> Result<(), RewriteError> {
+        self.rewrite_refs_many_within(target, edits, Some(cells))
+    }
+
     /// [`Workbook::rewrite_refs`] for several edits applied in order, visiting each reference
     /// once: a line command that removes many separate areas stays linear in the workbook.
     pub fn rewrite_refs_many(&mut self, target: &str, edits: &[Edit]) -> Result<(), RewriteError> {

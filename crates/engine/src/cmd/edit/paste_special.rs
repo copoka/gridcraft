@@ -710,6 +710,25 @@ pub(crate) fn rewrite_all_formulas_many(wb: &mut gridcraft_model::Workbook, targ
     wb.rewrite_refs_many(target, edits).map_err(|error| EngineError::Other(error.to_string()))
 }
 
+/// [`rewrite_all_formulas_many`] narrowed to the cell formulas `plan` names — what a dependency
+/// graph that followed these edits answers ([`gridcraft_calc::Calc::line_rewrite_plan`]) — or the
+/// wholesale walk when the caller passes `None`. Every other holder of a reference is visited
+/// either way.
+///
+/// [`Workbook::rewrite_refs_many_visiting`]: gridcraft_model::Workbook::rewrite_refs_many_visiting
+pub(crate) fn rewrite_all_formulas_many_within(
+    wb: &mut gridcraft_model::Workbook,
+    target: &str,
+    edits: &[gridcraft_formula::adjust::Edit],
+    plan: Option<&[Vec<CellRef>]>,
+) -> Result<()> {
+    let rewritten = match plan {
+        Some(cells) => wb.rewrite_refs_many_visiting(target, edits, cells),
+        None => wb.rewrite_refs_many(target, edits),
+    };
+    rewritten.map_err(|error| EngineError::Other(error.to_string()))
+}
+
 /// Rewrites the `xl("…")` literals in every Python cell with `f`, which maps a reference held on
 /// sheet `host` to its new form. Every reference-moving edit (insert and delete of lines or cells,
 /// cut-move, sheet rename and delete) runs it, as it adjusts formulas. A literal is only replaced

@@ -37,6 +37,9 @@ pub use workbook::{
     PhoneticRun, PhoneticString, RefHost, ScriptDefault, ShowObjects, TextDefaults, Workbook, WorkbookView, WriteReservation,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+pub use workbook::{reset_rewrite_formulas_read, rewrite_formulas_read};
+
 /// Font used for new workbooks. Only a name: renderers substitute an available open font
 /// (e.g. the metric-compatible Carlito) when it isn't installed.
 pub const DEFAULT_FONT: &str = "Calibri";
