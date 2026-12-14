@@ -2050,3 +2050,32 @@ and `.github` untouched.
   282/296. Pushed to `fork:collab/integration`.
 - **Next.** The app-path term of the queue (`sheet.moveColumns` 336.2 ms, §102); the external item
   is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
+## 107. A column move's cells move once, not three times (2026-12-14)
+
+`origin/main` moved `472236f8 → 0a714912` (PR #5273: the control channel scrolls the viewport
+without moving the selection; `control.rs` +25, `control_scroll.rs` +109) and is merged into the
+line; `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); the pin `83724dbd`,
+the relay and `.github` untouched.
+
+- **The cost §103 left.** `sheet.moveColumns` cost 336.2 ms at 80 000 formulas — as much as the
+  whole recalculation it no longer runs. The cells alone were 96.6 ms: the command made room, took
+  the block out, laid it down and closed the hole, taking the window's cells out and putting them
+  back three times, before the rewrite (58.1 ms), the graph patch (78.5 ms) and the plan (24.1 ms).
+- **The fix.** `CellStore::move_cols(from, count, to)` takes the window (the block and the columns
+  it displaces) once, lays every cell where the permutation sends it and returns the cells whose
+  column changed; the command uses it for the cells and keeps the three steps for the features
+  (line info, rules, pictures, anchors, tables). A cell outside the window keeps its column, where
+  the three steps re-stored every cell right of it and dropped the blank ones there.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; the command end to end, one session back
+  to back against the three steps): **264.1 / 315.7 ms against 331.8 / 378.0 ms** at 80 000 formulas
+  (−20 / −16%), the cell pass alone **96.6 → 42.2 ms**; the command costs **26.5 / 57.5 / 123.7 /
+  279.9 ms** at 10 000–80 000 formulas and still evaluates no formula of the sheet.
+- **Correctness.** The store's randomized oracle (`three_steps::move_cols` against `move_cols`, both
+  directions, blank and off-grid cells named) holds the permutation; the engine conformance case
+  (`sheet.moveColumns B:C before 4` against the wholesale triple and the `.xlsx` commit) is green.
+- **Next.** The graph patch a column move pays (`Shift::Block`, 78.5 ms) is the largest term; the
+  external item is still the re-pin on the merged `craft-libs` (#8139/#8201 open).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
