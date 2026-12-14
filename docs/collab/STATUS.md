@@ -2219,3 +2219,34 @@ precedent end is kept as one maximum pair per edited sheet. `origin/main` `0a714
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5877 tests run, 5877 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 113. A column move's rewrite marks its formulas pending and walks the store once (2026-12-14)
+
+A column move rebuilt every reached formula tree inside the command (60 000 clones, adjustments and
+`Arc<Formula>` trees, 51–52 ms). The narrowed structural rewrite now marks a changed formula with one
+shared `PendingAdjust` per edited sheet: `FormulaText` keeps the pre-edit tree (shared with the
+snapshot) and resolves a copy on the first read of its text or tree (`Formula::expr`/`expr_arc`/
+`with_expr` and `as_str` share the cached tree; `Formula` equality compares text, array and dynamic
+mark, not the derived tree). The check is borrowed (`adjust::changes_many`), the tree is built in one
+walk (`adjust::adjust_clone_many`), and `Edit::MoveColumns` maps a single-cell column directly.
+Hinted formulas are stored through `CellStore::rewrite_formulas_hinted`, one walk over bands and rows
+with the derived counts exact; the wholesale walk still adjusts eagerly. `origin/main` `0a714912`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after on one
+  host, 20 000 rows / 80 000 formulas, 60 000 formulas read): the rewrite phase **51.8–52.2 ->
+  27.7–30.3 ms**; the first read that resolves the deferred trees adds **32.5–34.3 ms** (what the
+  eager rewrite paid inside the command; §96's deferred print is separate); the command **175–188 ->
+  152–160 ms** against 611–623 -> 757–792 ms wholesale; plan and cell window unchanged within load.
+- **Correctness.** The model case asserts `rewrite_formulas_deferred() == read`, batched replacements
+  == read and `cell_update_calls() == 0`, and an unchanged hinted sheet stays shared (the old path
+  leaves the deferred count at 0 and updates per cell); the oracle holds `changes_many`/
+  `adjust_clone_many` (including `MoveColumns`) against the in-place path; calc/adapter conformance,
+  `.xlsx` commit and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the graph patch (~42–44 ms, §112), the pending rewrite
+  (~28–30 ms) with its first read (~33 ms), and the cell window (~29 ms); the external item stays the
+  re-pin on the merged `craft-libs`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5880 tests run, 5880 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
