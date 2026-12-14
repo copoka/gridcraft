@@ -386,6 +386,36 @@ impl CellStore {
         let moved = self.take_rows(0..=u32::MAX, from..=u32::MAX);
         self.put_rows(moved.into_iter().map(|(row, cols)| (row, shift_keys(cols, delta))));
     }
+    /// Lays the `count` columns standing at `from` down at `to` and moves the columns they
+    /// displace the other way, in one pass over the window: the permutation a column move makes
+    /// of the sheet, where the command's three steps (make room, move the block, close the hole)
+    /// take the cells out and put them back three times. Every cell whose column changes is
+    /// returned as `(from, to)`, row-major. A cell whose column does not change stays where it
+    /// is, blank or not: the three steps re-stored every cell right of the window, which dropped
+    /// the blank ones there.
+    pub fn move_cols(&mut self, from: u32, count: u32, to: u32) -> Vec<(CellRef, CellRef)> {
+        let end = from.saturating_add(count);
+        let far = from.max(to).saturating_add(count);
+        if count == 0 || from == to || far > gridcraft_core::MAX_COLS {
+            return Vec::new();
+        }
+        // The window the permutation touches: the block and the columns it displaces. A cell
+        // outside it keeps its column, so it is neither taken out nor put back.
+        let moved = self.take_rows(0..=u32::MAX, from.min(to)..=far - 1);
+        let mut pairs = Vec::new();
+        self.put_rows(moved.into_iter().map(|(row, cols)| {
+            let mut out = BTreeMap::new();
+            for (col, cell) in cols {
+                let to_col = block_col(col, from, end, count, to);
+                if to_col != col {
+                    pairs.push((CellRef::new(row, col), CellRef::new(row, to_col)));
+                }
+                out.insert(to_col, cell);
+            }
+            (row, out)
+        }));
+        pairs
+    }
     /// Deletes the rows in `spans` (`(first, count)`, ascending and disjoint) and closes the gaps
     /// in one pass: each later cell moves up once by the number of deleted rows above it.
     pub fn delete_rows(&mut self, spans: &[(u32, u32)]) {
@@ -601,6 +631,20 @@ fn shift_keys(cols: BTreeMap<u32, Cell>, delta: i64) -> BTreeMap<u32, Cell> {
         }
     }
     out
+}
+
+/// Where a column of the sheet lands when the `count` columns standing at `from` (ending at
+/// `end`) are laid down at `to`; every other column of the window moves the other way.
+fn block_col(v: u32, from: u32, end: u32, count: u32, to: u32) -> u32 {
+    if v >= from && v < end {
+        to + (v - from)
+    } else if to > from && v >= end && v < to.saturating_add(count) {
+        v - count
+    } else if to < from && v >= to && v < from {
+        v + count
+    } else {
+        v
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +941,107 @@ mod tests {
         assert!(s.get(c(3, 0)).is_none());
         assert_eq!(s.get(c(3, 1)).map(|x| x.value.clone()), Some(Value::Number(3.0)));
         assert_eq!(s.len(), 1);
+    }
+
+    /// The three steps a column move took before the store moved its window in one pass: make room
+    /// at `before`, take the block out and lay it down there, close the hole it left.
+    mod three_steps {
+        use super::*;
+
+        pub fn move_cols(s: &mut CellStore, from: u32, count: u32, to: u32) {
+            let before = if to >= from { to + count } else { to };
+            let moved_from = if before <= from { from + count } else { from };
+            per_cell::shift_cols(s, before, i64::from(count));
+            let moved = per_cell::take_range(s, RangeRef::cols(moved_from, moved_from + count - 1));
+            for (at, cell) in moved {
+                s.set(CellRef::new(at.row, before + (at.col - moved_from)), cell);
+            }
+            per_cell::shift_cols(s, moved_from + count, -i64::from(count));
+        }
+    }
+
+    #[test]
+    fn a_column_move_lands_where_its_three_steps_do() {
+        // The app's `sheet.moveColumns B:C before I`: the block ends at G:H, the columns between
+        // move two to the left and the columns right of the window stay.
+        let mut s = CellStore::new();
+        for col in 0..12 {
+            s.set(c(1, col), Cell::value((col as f64).into()));
+            s.set(c(300, col), Cell::value((col as f64 + 100.0).into()));
+        }
+        let mut old = s.clone();
+        let pairs = s.move_cols(1, 2, 6);
+        three_steps::move_cols(&mut old, 1, 2, 6);
+        assert_eq!(s, old);
+        assert_eq!(s.len(), 24, "a permutation keeps every cell");
+        // The window's cells were named, the columns outside it were not.
+        assert_eq!(pairs.len(), 2 * 7);
+        assert!(pairs.iter().all(|(at, _)| at.row == 1 || at.row == 300));
+        // B:C landed at G:H and D:H moved two left.
+        for (from, to) in [(1, 6), (2, 7), (3, 1), (4, 2), (5, 3), (6, 4), (7, 5)] {
+            assert_eq!(s.get(c(1, to)).map(|x| x.value.clone()), Some(Value::Number(from as f64)), "column {from}");
+        }
+        // A move the other way, and one that only touches one side.
+        for (from, count, to) in [(3, 2, 1), (0, 1, 4), (6, 3, 0), (2, 1, 11)] {
+            let mut s = CellStore::new();
+            for col in 0..12 {
+                s.set(c(0, col), Cell::value((col as f64).into()));
+            }
+            let mut old = s.clone();
+            s.move_cols(from, count, to);
+            three_steps::move_cols(&mut old, from, count, to);
+            assert_eq!(s, old, "move {from}:{count} before {to}");
+        }
+    }
+
+    #[test]
+    fn a_column_move_matches_its_three_steps_on_random_stores() {
+        let mut rng = Lcg(5502);
+        for trial in 0..2000 {
+            let mut base = random_store(&mut rng, 640, 30);
+            // A truly blank cell is invisible content, and the three steps re-stored every cell
+            // right of the window, which dropped the blanks there; the one-pass move leaves a
+            // cell whose column does not change where it is. Comparing cells means no blanks.
+            let blanks: Vec<CellRef> = base.iter().filter(|(_, cell)| cell.is_blank()).map(|(at, _)| at).collect();
+            for at in blanks {
+                base.remove(at);
+            }
+            // The window is inside the sheet, and the store holds no cell off the grid: the three
+            // steps drop one the per-cell `set` sees (the command refuses such a move anyway),
+            // and the one-pass move leaves it where it is.
+            let off: Vec<CellRef> = base.iter().filter(|(at, _)| !at.is_valid()).map(|(at, _)| at).collect();
+            for at in off {
+                base.remove(at);
+            }
+            let from = rng.below(28) as u32;
+            let count = 1 + rng.below(4.min(30 - from as u64)) as u32;
+            let to = rng.below(30 - count as u64 + 1) as u32;
+            if from == to {
+                continue;
+            }
+            let snapshot = base.clone();
+            let (mut new, mut old) = (base.clone(), base.clone());
+            let pairs = new.move_cols(from, count, to);
+            three_steps::move_cols(&mut old, from, count, to);
+            let what = format!("trial {trial}: move {from}:{count} before {to}");
+            // Name the first cell that differs, not two whole stores: the message is the case.
+            let differs = |at: CellRef| new.get(at).cloned() != old.get(at).cloned();
+            let named = new.iter().map(|(at, _)| at).chain(old.iter().map(|(at, _)| at));
+            if let Some(at) = named.into_iter().find(|at| differs(*at)) {
+                panic!("{what}: {at:?} is {:?} but the three steps leave {:?}", new.get(at), old.get(at));
+            }
+            assert_same(&new, &old, &base, &snapshot, &what);
+            // Every named cell is one the move moved, and every moved cell is named once.
+            let mut named = pairs.clone();
+            named.sort_unstable();
+            named.dedup();
+            assert_eq!(named, pairs, "{what}: named twice");
+            for (at, to) in &pairs {
+                assert_eq!(snapshot.get(*at).map(|x| x.value.clone()), new.get(*to).map(|x| x.value.clone()), "{what}: {at:?} lands on {to:?}");
+            }
+            let moved = snapshot.iter().filter(|(at, _)| block_col(at.col, from, from + count, count, to) != at.col).count();
+            assert_eq!(pairs.len(), moved, "{what}: named cells");
+        }
     }
 
     #[test]

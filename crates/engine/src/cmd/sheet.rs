@@ -315,7 +315,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
 
         {
             let sh = cx.sheet_mut(sheet)?;
-            sh.cells.shift_cols(before, count as i64);
             sh.shift_features(Axis::Cols, before, count, true);
         }
 
@@ -325,7 +324,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
             let sh = cx.sheet_mut(sheet)?;
             let pictures: Vec<_> =
                 sh.cell_pictures.iter().filter(|(cell, _)| source.contains(**cell)).map(|(cell, picture)| (*cell, picture.clone())).collect();
-            let cells = sh.take_cells(source);
             let moved_lines: Vec<_> = (0..count).filter_map(|offset| sh.cols.remove(&(moved_from + offset)).map(|info| (offset, info))).collect();
             let movement = Edit::Move { from: source, to_row: 0, to_col: destination };
             // (Its conditional formats and validation no longer touch the moved columns.)
@@ -341,10 +339,13 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                     object.cell.col = destination + (object.cell.col - moved_from);
                 }
             }
-            for (cell, value) in cells {
-                let dest = CellRef::new(cell.row, destination + (cell.col - moved_from));
-                sh.cells.set(dest, value);
-                touched.extend([cell, dest]);
+            // The cells of the whole window move once, as the permutation the three steps make:
+            // the block to its new place, the columns it displaces the other way, and nothing
+            // outside the window. Marking each moved cell is what the command did for the block.
+            for (cell, dest) in sh.cells.move_cols(from, count, final_start) {
+                if block.contains(cell) {
+                    touched.extend([cell, dest]);
+                }
             }
             for (cell, picture) in pictures {
                 let dest = CellRef::new(cell.row, destination + (cell.col - moved_from));
@@ -360,7 +361,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
 
         {
             let sh = cx.sheet_mut(sheet)?;
-            sh.cells.shift_cols(delete_at + count, -(count as i64));
             sh.shift_features(Axis::Cols, delete_at, count, false);
         }
         // One pass adjusts every reference for the make-room, move and close steps at once; the
