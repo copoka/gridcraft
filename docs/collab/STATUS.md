@@ -1886,3 +1886,37 @@ changed; pushed to `fork:collab/integration`; contract, pin, relay and `.github`
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5819 tests run, 5819 passed, 0 failed, 5 skipped**, parity 282/296; `app_line_rewrite` 4/4.
 Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 101. The app's multi-area delete and column move follow the graph too (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 159 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The terms §100 left.** A commit recording several line edits (a multi-area delete) or
+  `sheet.moveColumns`' three steps kept `Calc::recalc_all`: the patch took one edit and said so.
+- **The fix.** `Edit` grew `LineAreas` (the areas in the order the command applied them, each read
+  in the coordinates the area before it left) and `MoveColumns` (a block laid down at `to`: the
+  permutation the triple nets out to). `Shift::Lines` carries the area list through the same
+  `map_index`/`map_span` the references moved with; `Shift::Block` maps keys by the permutation and
+  an area only where it sits wholly inside the block, the columns it displaced or outside the
+  window — one crossing an edge is resolved again from the workbook. `cmd::calc_edit` recognises
+  the recorded edits (one insert, any deletes on one sheet and axis, or the triple); everything
+  else keeps the wholesale pass, still the safety net.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; 10 000 / 20 000 / 40 000 / 80 000
+  formulas, command end to end against the wholesale walk and a whole recalculation): the
+  multi-area delete **25.3 / 49.1 / 106.4 / 209.3 ms** against 48.3 / 105.6 / 260.5 / 498.6 (the
+  whole recalculation alone 32.5 / 70.3 / 152.1 / 317.4); the column move
+  **48.4 / 103.5 / 214.6 / 430.2 ms** against 60.9 / 128.0 / 309.5 / 592.7 (recalculation alone
+  31.6 / 69.4 / 169.6 / 332.3). Neither evaluates one formula on that sheet (0 of its formulas).
+- **Correctness.** A `calc` case moves the graph through two deleted areas and a column block and
+  agrees with a whole recalculation; an engine case runs `home.deleteRows "3:3,7:8"` and
+  `sheet.moveColumns B:C before 4` against the wholesale path cell for cell, reads the `.xlsx`
+  commit back as a third opinion and counts fewer formulas evaluated. The §94 conformance case and
+  the sequence fuzz stay green.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. The column
+  move's rewrite still walks every formula three times, one per step: its own next term.
+- **Next.** The column move's narrowed rewrite; then the rest of `TASK.md`'s acceptance gaps.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5822 tests run, 5822 passed, 0 failed, 5 skipped**, parity 282/296; `app_line_rewrite` 7/7.
+Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.

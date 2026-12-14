@@ -812,3 +812,33 @@ unknown key/id refusal.
   next step there if the measurements ask for it.
 - **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
   `craft-libs` (#8139/#8201 still open).
+
+## 2026-12-14 — a multi-area delete and a column move follow the graph
+
+- **The gap the last section named.** A commit that recorded several line edits (a multi-area
+  delete) or `sheet.moveColumns`' three steps kept `Calc::recalc_all`: the patch took one edit.
+- **The fix.** `Edit` grew `LineAreas` (the areas in the order the command applied them, each read
+  in the coordinates the area before it left) and `MoveColumns` (a block of columns laid down at
+  `to`, the permutation the insert-move-delete triple nets out to). The graph's `Shift::Lines`
+  carries the area list through the same `map_index`/`map_span` `adjust` rewrites references with;
+  `Shift::Block` maps keys by the permutation and an area only where it sits wholly inside the
+  block, the columns the block displaced, or outside the window — one crossing an edge is resolved
+  again from the workbook. The engine recognises the recorded edits (`cmd::calc_edit`): one insert,
+  any set of deletes on one sheet and axis, or the triple. Everything else keeps the wholesale
+  pass, which is still the safety net.
+- **Measured** (`crates/engine/tests/it/app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; 10 000 / 20 000 /
+  40 000 / 80 000 formulas, command end to end against the wholesale walk and a whole
+  recalculation): the multi-area delete is **25.3 / 49.1 / 106.4 / 209.3 ms** against
+  48.3 / 105.6 / 260.5 / 498.6 (the whole recalculation alone 32.5 / 70.3 / 152.1 / 317.4); the
+  column move is **48.4 / 103.5 / 214.6 / 430.2 ms** against 60.9 / 128.0 / 309.5 / 592.7 (the
+  recalculation alone 31.6 / 69.4 / 169.6 / 332.3). Neither evaluates one formula on that sheet
+  (0 of its formulas): every reference follows its data.
+- **Correctness.** A `calc` case moves the graph through two deleted areas and a column block and
+  agrees with a whole recalculation; an engine case runs `home.deleteRows "3:3,7:8"` and
+  `sheet.moveColumns B:C before 4` against the wholesale path cell for cell, reads the `.xlsx`
+  commit back as a third opinion and counts fewer formulas evaluated than the sheet holds. The §94
+  conformance case and the sequence fuzz stay green.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. The column
+  move's own rewrite still walks every formula three times, one per step: that is its next term.
+- **Next.** The column move's narrowed rewrite; then the rest of `TASK.md`'s acceptance gaps; the
+  external item is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
