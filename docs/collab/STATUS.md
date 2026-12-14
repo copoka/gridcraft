@@ -2190,3 +2190,32 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 
 - **Next.** Remaining at 80 000 formulas: the graph patch (~47 ms, §110) and the rewrite (~41–53 ms),
   the cell window now ~29 ms; the external item stays the re-pin on the merged `craft-libs`.
+
+## 112. A column move carries the graph's precedent columns whole (2026-12-14)
+
+`Graph::restructure` took the single-cell precedent index apart and, for every column a move
+touched, rebuilt its row map row by row (a new set and BTreeMap node per row), while lifting nodes
+one key at a time and pushing every mapped area into an ends list. A column move and a column line
+edit leave every row where it is: `restructure_cell_deps` now lifts only the columns whose key
+changes and carries each column's row map whole under its new key, remapping the dependent sets in
+place; row edits keep the per-row path. Moving nodes leave through `extract_if`, and the furthest
+precedent end is kept as one maximum pair per edited sheet. `origin/main` `0a714912` (0 behind);
+`#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
+`.github` untouched.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, one run before and
+  one after on the same host, 10k–80k formulas): the graph patch alone **63–64 -> 42–44 ms** at 80k
+  (10k: 31 -> 23; 5k: 16 -> 11–13; 2.5k: 7–8 -> 5), the command **201.3 -> 179.0 ms** at 80k against
+  **631.3 -> 609.3 ms** through the wholesale walk and a whole recalculation; the rewrite (52–54 ->
+  51–55 ms), the cell window (30.7 -> 29.4 ms) and the plan (16.8 -> 15.8 ms) did not move beyond
+  the host's noise.
+- **Correctness.** The calc column-move case asserts the patch maps no precedent row one by one
+  (`take_cell_rows_mapped() == 0`, while the multi-area delete path is > 0); the conformance case
+  (`sheet.moveColumns B:C before 4` against the triple and the `.xlsx` commit) and 171 calc tests
+  are green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~51–55 ms), the graph patch (~42–44 ms) and
+  the cell window (~29 ms); the external item stays the re-pin on the merged `craft-libs`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5877 tests run, 5877 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
