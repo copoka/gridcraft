@@ -1641,10 +1641,13 @@ pub(crate) mod tests {
         }
         let edits: Vec<Rewrite> = areas.iter().map(|&(line, count)| Rewrite::Delete { axis: Axis::Rows, at: line, count }).collect();
         edited.rewrite_refs_many("Data", &edits).expect("the rewrite");
+        super::graph::take_cell_rows_mapped();
         assert!(
             calc.restructure(&mut edited, Edit::LineAreas { sheet: 0, axis: Axis::Rows, areas: areas.to_vec(), insert: false }),
             "the graph follows a multi-area delete"
         );
+        // Rows moved, so the row maps were rebuilt row by row: the counter sees that path.
+        assert!(super::graph::take_cell_rows_mapped() > 0, "a row delete maps the precedent rows one by one");
         let mut whole = edited.clone();
         Calc::new().recalc_all(&mut whole);
         assert_eq!(all_values(&edited), all_values(&whole), "the multi-area delete leaves what a whole recalculation gives");
@@ -1692,7 +1695,13 @@ pub(crate) mod tests {
             Rewrite::Delete { axis: Axis::Cols, at: moved_from, count },
         ];
         moved.rewrite_refs_many("Data", &edits).expect("the rewrite");
+        super::graph::take_cell_rows_mapped();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
+        assert_eq!(
+            super::graph::take_cell_rows_mapped(),
+            0,
+            "a column move carries each precedent column's row map whole instead of mapping its rows"
+        );
         let mut whole = moved.clone();
         Calc::new().recalc_all(&mut whole);
         assert_eq!(all_values(&moved), all_values(&whole), "the column move leaves what a whole recalculation gives");

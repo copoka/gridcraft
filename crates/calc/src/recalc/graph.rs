@@ -40,6 +40,7 @@ pub type Key = (usize, CellRef);
 #[cfg(test)]
 thread_local! {
     static RANGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELL_ROWS_MAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -50,6 +51,18 @@ pub(super) fn take_range_entries() -> usize {
 fn note_entry() {
     #[cfg(test)]
     RANGE_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+}
+
+/// Counts the precedent rows `restructure` maps one by one and re-inserts into a rebuilt row map:
+/// a column move and a column line edit carry each column's row map whole instead.
+#[cfg(test)]
+pub(super) fn take_cell_rows_mapped() -> usize {
+    CELL_ROWS_MAPPED.with(|rows| rows.replace(0))
+}
+
+#[cfg(test)]
+fn note_cell_row() {
+    CELL_ROWS_MAPPED.with(|rows| rows.set(rows.get() + 1));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -784,7 +797,11 @@ impl Graph {
         let mut dropped: HashSet<Key> = HashSet::default();
 
         // The furthest precedent ends the patch leaves behind, applied once both node loops are done.
+        // A line or column edit leaves every other sheet's areas where they were, so only the
+        // edited sheet's highest new end is kept (`edited_end`); a sheet map re-indexes them all.
+        let sheets_shift = matches!(shift, Shift::Sheets(_));
         let mut ends: Vec<(usize, RangeRef)> = Vec::new();
+        let mut edited_end: Option<(u32, u32)> = None;
         let edited = match shift {
             Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => Some(*sheet),
             Shift::Sheets(_) => None,
@@ -793,7 +810,7 @@ impl Graph {
         // edit does not move stays where it is (its areas are mapped below if it reads the edited
         // sheet); only the keys the edit snaps to a new seat are taken out.
         let moving: Vec<(Key, Node)> = match shift {
-            Shift::Lines { .. } | Shift::Block { .. } => take_where(&mut self.nodes, |k| key_changes(shift, *k)),
+            Shift::Lines { .. } | Shift::Block { .. } => self.nodes.extract_if(|k, _| key_changes(shift, *k)).collect(),
             Shift::Sheets(_) => std::mem::take(&mut self.nodes).into_iter().collect(),
         };
         // The moved nodes wait out the second loop so their new keys are not mapped twice.
@@ -813,7 +830,13 @@ impl Graph {
             let mut eval = false;
             node.areas.retain_mut(|area| match map_area(shift, *area) {
                 Some((mapped, changed)) => {
-                    ends.push((mapped.sheet, mapped.range));
+                    if sheets_shift {
+                        ends.push((mapped.sheet, mapped.range));
+                    } else if Some(mapped.sheet) == edited {
+                        let slot = edited_end.get_or_insert((0, 0));
+                        slot.0 = slot.0.max(mapped.range.end.row);
+                        slot.1 = slot.1.max(mapped.range.end.col);
+                    }
                     *area = mapped;
                     eval |= changed;
                     true
@@ -855,7 +878,13 @@ impl Graph {
                         continue;
                     }
                     if let Some((mapped, changed)) = map_area(shift, *area) {
-                        ends.push((mapped.sheet, mapped.range));
+                        if sheets_shift {
+                            ends.push((mapped.sheet, mapped.range));
+                        } else if mapped.sheet == edited {
+                            let slot = edited_end.get_or_insert((0, 0));
+                            slot.0 = slot.0.max(mapped.range.end.row);
+                            slot.1 = slot.1.max(mapped.range.end.col);
+                        }
                         *area = mapped;
                         eval |= changed;
                     }
@@ -872,7 +901,13 @@ impl Graph {
         for (key, node) in remapped {
             self.nodes.insert(key, node);
         }
-        self.apply_ends(shift, ends);
+        if sheets_shift {
+            self.apply_ends(shift, ends);
+        } else if let (Some(sheet), Some((row, col))) = (edited, edited_end) {
+            let slot = self.ends.entry(sheet).or_insert((0, 0));
+            slot.0 = slot.0.max(row);
+            slot.1 = slot.1.max(col);
+        }
 
         // Cell precedents: the column and row keys move with their cell, the dependent keys with
         // their formulas.
@@ -964,6 +999,32 @@ impl Graph {
     /// Moves the single-cell precedent index for `shift`: each column's row map is carried whole,
     /// and an entry whose column and row keep their seat only has its dependent sets remapped.
     fn restructure_cell_deps(&mut self, shift: &Shift, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+        // A column move or a column line edit leaves every row where it is: a precedent column's
+        // row map moves whole under its new column key and only the dependent keys inside its sets
+        // move, so no row is mapped or re-inserted into a rebuilt map. The columns whose key changes
+        // are taken out first, so the permutation cannot collide with one not yet moved.
+        if matches!(shift, Shift::Lines { axis: Axis::Cols, .. } | Shift::Block { .. }) {
+            let moving = take_where(&mut self.cell_deps, |&(sheet, col)| {
+                map_sheet(shift, sheet).is_none() || map_col(shift, sheet, col).is_none_or(|moved| moved != col)
+            });
+            for rows in self.cell_deps.values_mut() {
+                rows.retain(|_, set| {
+                    remap_set(set, shift, dropped, scratch);
+                    !set.is_empty()
+                });
+            }
+            for ((sheet, col), mut rows) in moving {
+                let (Some(new_sheet), Some(new_col)) = (map_sheet(shift, sheet), map_col(shift, sheet, col)) else { continue };
+                rows.retain(|_, set| {
+                    remap_set(set, shift, dropped, scratch);
+                    !set.is_empty()
+                });
+                if !rows.is_empty() {
+                    self.cell_deps.insert((new_sheet, new_col), rows);
+                }
+            }
+            return;
+        }
         let cell_deps = std::mem::take(&mut self.cell_deps);
         for ((sheet, col), rows) in cell_deps {
             let row_axis = matches!(shift, Shift::Lines { sheet: edited, axis: Axis::Rows, .. } if *edited == sheet);
@@ -981,6 +1042,8 @@ impl Graph {
             }
             let (Some(new_sheet), Some(new_col)) = (map_sheet(shift, sheet), map_col(shift, sheet, col)) else { continue };
             for (row, mut set) in rows {
+                #[cfg(test)]
+                note_cell_row();
                 let Some(new_row) = map_row(shift, sheet, row) else { continue };
                 remap_set(&mut set, shift, dropped, scratch);
                 if !set.is_empty() {
