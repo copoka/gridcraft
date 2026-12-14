@@ -524,7 +524,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         };
         gridcraft_model::reset_rewrite_formulas_read();
         gridcraft_model::reset_rewrite_formulas_in_place();
-        gridcraft_model::reset_rewrite_formulas_deferred();
+        gridcraft_model::reset_rewrite_formulas_adjusted();
         gridcraft_model::reset_hinted_rewrite_cells();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
@@ -535,7 +535,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 read,
                 "the column move's rewrite takes every formula it reads through the structural pass"
             );
-            assert_eq!(gridcraft_model::rewrite_formulas_deferred(), read, "and defers each changed tree to its first read");
+            assert_eq!(gridcraft_model::rewrite_formulas_adjusted(), read, "and rebuilds each changed tree once, in the rewrite");
             assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
             assert!(read > 0, "the column move reaches formulas");
         }
@@ -592,7 +592,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 let mut wb = moved();
                 let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
                 gridcraft_model::reset_rewrite_formulas_read();
-                gridcraft_model::reset_rewrite_formulas_deferred();
+                gridcraft_model::reset_rewrite_formulas_adjusted();
                 gridcraft_model::reset_hinted_rewrite_cells();
                 gridcraft_model::reset_cell_update_calls();
                 let started = Instant::now();
@@ -600,19 +600,20 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 (
                     started.elapsed(),
                     gridcraft_model::rewrite_formulas_read(),
-                    gridcraft_model::rewrite_formulas_deferred(),
+                    gridcraft_model::rewrite_formulas_adjusted(),
                     gridcraft_model::hinted_rewrite_cells(),
                     gridcraft_model::cell_update_calls(),
                 )
             };
             time_rewrite();
-            let (rewrite, read, deferred, batched, updates) = time_rewrite();
+            let (rewrite, read, adjusted, batched, updates) = time_rewrite();
             assert_eq!(read, hints[0].len(), "the rewrite reads the formulas the plan names");
-            assert_eq!(deferred, read, "and defers every changed tree to its first read");
+            assert_eq!(adjusted, read, "and builds each changed tree once, in the rewrite");
             assert_eq!(batched, read, "storing them through the store's one-walk batch");
             assert_eq!(updates, 0, "with no per-cell update call");
-            // What the first read of the rewritten formulas pays: the deferred tree adjustment
-            // (built once and kept; printing the pending text is §96's deferred cost, not this one).
+            // What reading the rewritten formulas after the command pays: the trees were built
+            // once in the rewrite, so no deferred adjustment resolves here (printing the pending
+            // text is §96's deferred cost, not this one).
             let resolve = || {
                 let mut wb = moved();
                 let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
@@ -625,7 +626,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             };
             resolve();
             let (resolve, resolved) = resolve();
-            assert_eq!(resolved, hints[0].len(), "every rewritten formula resolves its tree on first read");
+            assert_eq!(resolved, hints[0].len(), "every rewritten formula hands out its adjusted tree");
             // The cell window alone: the permutation of the block and the columns it displaces
             // (`CellStore::move_cols`), on a shared clone as the command runs it.
             let time_cells = || {

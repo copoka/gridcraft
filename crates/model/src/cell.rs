@@ -9,27 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::python::PyCode;
 use crate::style::StyleId;
 
-/// A structural reference rewrite a formula defers until something reads its tree or text: the
-/// host sheet (`host`) the formula lives on, the edited sheet (`target`) and the edits in the
-/// order the command applied them. One value, behind an `Arc`, is shared by every formula a
-/// reference rewrite moved on its sheet; the formula keeps its old tree and applies this the first
-/// time its text or expression is read.
-#[derive(Debug)]
-pub(crate) struct PendingAdjust {
-    host: String,
-    target: String,
-    edits: Vec<gridcraft_formula::adjust::Edit>,
-}
-
-impl PendingAdjust {
-    pub(crate) fn new(host: &str, target: &str, edits: &[gridcraft_formula::adjust::Edit]) -> PendingAdjust {
-        PendingAdjust { host: host.to_owned(), target: target.to_owned(), edits: edits.to_vec() }
-    }
-    fn apply(&self, tree: &Expr) -> Option<Expr> {
-        gridcraft_formula::adjust::adjust_clone_many(tree, &self.host, &self.target, &self.edits)
-    }
-}
-
 /// A formula's canonical text, without the leading `=`.
 ///
 /// The text is a pure function of the tree, and printing it is the expensive half of a reference
@@ -38,67 +17,35 @@ impl PendingAdjust {
 /// JSON image, the formula bar) still sees exactly what the tree prints, because [`Deref`] renders
 /// and caches it. A formula read from a file or typed by a user carries its text already.
 ///
-/// A rewritten formula may also carry a [`PendingAdjust`]: it keeps the tree it had before the
-/// structural edit and applies the edit's adjustment to a copy on the first read of its text or
-/// tree, so a command that moves thousands of formulas does not rebuild every tree eagerly.
+/// A structural rewrite adjusts the tree once, in the command that moves the cells
+/// (`adjust_clone_many`), and hands the adjusted tree here with its text still to print: the
+/// adjustment is never deferred to a later read, so nothing has to resolve a tree twice.
 ///
 /// [`Deref`]: std::ops::Deref
 #[derive(Debug)]
 pub struct FormulaText {
     text: OnceLock<String>,
     /// The tree to print from while the text is pending; `None` when the text came from a file or
-    /// a user and there is nothing to print. With a pending adjustment this is the tree before the
-    /// edit.
+    /// a user and there is nothing to print.
     tree: Option<Arc<Expr>>,
-    /// The reference adjustment this formula has not applied yet; `None` when its tree is current.
-    pending: Option<Arc<PendingAdjust>>,
-    /// The adjusted tree, built on the first read of a formula with a pending adjustment.
-    resolved: OnceLock<Arc<Expr>>,
 }
 
 impl FormulaText {
     /// Text that is already written (a file, a user's entry, a saved image).
     pub fn from_text(text: impl Into<String>) -> FormulaText {
-        FormulaText { text: OnceLock::from(text.into()), tree: None, pending: None, resolved: OnceLock::new() }
+        FormulaText { text: OnceLock::from(text.into()), tree: None }
     }
 
     /// A formula whose tree is the source of truth: the text is printed on first read.
     pub fn pending(tree: Arc<Expr>) -> FormulaText {
-        FormulaText { text: OnceLock::new(), tree: Some(tree), pending: None, resolved: OnceLock::new() }
-    }
-
-    /// A formula whose tree is the one before a structural edit: the adjustment is applied to a
-    /// copy on the first read of the tree or text.
-    pub(crate) fn pending_rewrite(tree: Arc<Expr>, adjust: Arc<PendingAdjust>) -> FormulaText {
-        FormulaText { text: OnceLock::new(), tree: Some(tree), pending: Some(adjust), resolved: OnceLock::new() }
-    }
-
-    /// Whether the formula still carries an unapplied reference adjustment.
-    pub(crate) fn has_pending_adjust(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    /// The adjusted tree of a formula with a pending adjustment, built once and kept; `None` for a
-    /// formula whose tree is already current.
-    pub(crate) fn adjusted_tree(&self) -> Option<Arc<Expr>> {
-        let pending = self.pending.as_ref()?;
-        let old = self.tree.as_ref()?;
-        Some(Arc::clone(self.resolved.get_or_init(|| match pending.apply(old) {
-            Some(adjusted) => Arc::new(adjusted),
-            None => Arc::clone(old),
-        })))
+        FormulaText { text: OnceLock::new(), tree: Some(tree) }
     }
 
     /// The canonical text, printing it from the tree the first time it is asked for.
     pub fn as_str(&self) -> &str {
-        self.text.get_or_init(|| {
-            if let Some(tree) = self.adjusted_tree() {
-                return gridcraft_formula::print(&tree);
-            }
-            match &self.tree {
-                Some(e) => gridcraft_formula::print(e),
-                None => String::new(),
-            }
+        self.text.get_or_init(|| match &self.tree {
+            Some(e) => gridcraft_formula::print(e),
+            None => String::new(),
         })
     }
 
@@ -111,7 +58,7 @@ impl FormulaText {
 
 impl Clone for FormulaText {
     fn clone(&self) -> FormulaText {
-        FormulaText { text: self.text.clone(), tree: self.tree.clone(), pending: self.pending.clone(), resolved: self.resolved.clone() }
+        FormulaText { text: self.text.clone(), tree: self.tree.clone() }
     }
 }
 
@@ -162,7 +109,7 @@ impl PartialEq<String> for FormulaText {
 
 impl From<String> for FormulaText {
     fn from(text: String) -> FormulaText {
-        FormulaText { text: OnceLock::from(text), tree: None, pending: None, resolved: OnceLock::new() }
+        FormulaText { text: OnceLock::from(text), tree: None }
     }
 }
 
@@ -181,8 +128,7 @@ impl Serialize for FormulaText {
 /// A parsed formula. `text` is the canonical formula text without the leading `=`.
 ///
 /// Two formulas are equal when they say the same thing — the same text, array range and dynamic
-/// mark; the cached tree is derived state and is not compared (a formula whose tree still waits
-/// for a pending adjustment equals the formula whose tree was built eagerly).
+/// mark; the cached tree is derived state and is not compared.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "SavedFormula")]
 pub struct Formula {
@@ -215,24 +161,12 @@ impl Formula {
         let e = Arc::new(e);
         Formula { text: FormulaText::pending(Arc::clone(&e)), expr: Some(e), array: None, dynamic: false }
     }
-    /// A formula whose tree is `tree` (the one before a structural edit) and whose reference
-    /// adjustment `adjust` is applied on the first read of its text or tree. The old tree stays
-    /// shared with the snapshot the edit started from.
-    pub(crate) fn with_pending_adjust(tree: Arc<Expr>, adjust: Arc<PendingAdjust>, array: Option<RangeRef>, dynamic: bool) -> Formula {
-        Formula { text: FormulaText::pending_rewrite(Arc::clone(&tree), adjust), expr: Some(tree), array, dynamic }
-    }
     /// The parsed expression, re-parsing when no tree is cached.
     pub fn expr(&self) -> Option<Expr> {
-        if self.text.has_pending_adjust() {
-            return self.text.adjusted_tree().map(|tree| (*tree).clone());
-        }
         self.expr.as_deref().cloned().or_else(|| gridcraft_formula::parse(&self.text).ok())
     }
     /// The parsed expression without copying it (re-parses when no tree is cached).
     pub fn expr_arc(&self) -> Option<Arc<Expr>> {
-        if self.text.has_pending_adjust() {
-            return self.text.adjusted_tree();
-        }
         self.expr.clone().or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
     }
     /// Runs `f` on the parsed expression, borrowing the cached tree or, when none is cached,
@@ -240,10 +174,6 @@ impl Formula {
     /// the tree, and unlike [`expr_arc`](Self::expr_arc) it needs no reference count or `Arc`
     /// allocation. `None` when the text does not parse.
     pub fn with_expr<R>(&self, f: impl FnOnce(&Expr) -> R) -> Option<R> {
-        if self.text.has_pending_adjust() {
-            let tree = self.text.adjusted_tree()?;
-            return Some(f(&tree));
-        }
         match &self.expr {
             Some(e) => Some(f(e)),
             None => gridcraft_formula::parse(&self.text).ok().map(|e| f(&e)),

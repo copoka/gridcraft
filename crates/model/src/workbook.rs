@@ -24,7 +24,7 @@ pub const EQUATION_BUDGET_MESSAGE: &str = "This workbook has more equations than
 thread_local! {
     static REWRITE_FORMULAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REWRITE_FORMULAS_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static REWRITE_FORMULAS_DEFERRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REWRITE_FORMULAS_ADJUSTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many cell formulas the reference rewrites on this thread rewrote in place through the
@@ -45,22 +45,22 @@ fn counted_in_place() {
     REWRITE_FORMULAS_IN_PLACE.with(|count| count.set(count.get() + 1));
 }
 
-fn counted_deferred() {
+fn counted_adjusted() {
     #[cfg(any(test, feature = "test-support"))]
-    REWRITE_FORMULAS_DEFERRED.with(|count| count.set(count.get() + 1));
+    REWRITE_FORMULAS_ADJUSTED.with(|count| count.set(count.get() + 1));
 }
 
-/// How many cell formulas on this thread a narrowed structural rewrite marked with a pending
-/// adjustment (the tree is adjusted on its first read) since the last reset. Test-support only.
+/// How many cell formulas on this thread a narrowed structural rewrite rebuilt from its adjusted
+/// tree (see [`Workbook::rewrite_refs_many_visiting`]) since the last reset. Test-support only.
 #[cfg(any(test, feature = "test-support"))]
-pub fn rewrite_formulas_deferred() -> usize {
-    REWRITE_FORMULAS_DEFERRED.with(std::cell::Cell::get)
+pub fn rewrite_formulas_adjusted() -> usize {
+    REWRITE_FORMULAS_ADJUSTED.with(std::cell::Cell::get)
 }
 
-/// Starts the deferred count again from zero.
+/// Starts the adjusted count again from zero.
 #[cfg(any(test, feature = "test-support"))]
-pub fn reset_rewrite_formulas_deferred() {
-    REWRITE_FORMULAS_DEFERRED.with(|count| count.set(0));
+pub fn reset_rewrite_formulas_adjusted() {
+    REWRITE_FORMULAS_ADJUSTED.with(|count| count.set(0));
 }
 
 /// How many cell formulas the reference rewrites on this thread have read since the last
@@ -633,37 +633,22 @@ impl Workbook {
             let host = RefHost { sheet: Some(si), name: &host_name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
-            // A narrowed rewrite (a line or column command's plan) marks each formula it moves
-            // with a shared pending adjustment instead of rebuilding its tree now: the formula
-            // keeps its old tree, shared with the snapshot, and adjusts a copy on its first read.
-            // The wholesale walk still adjusts eagerly.
-            let pending: Option<(Arc<crate::cell::PendingAdjust>, &str, &[gridcraft_formula::adjust::Edit])> = match (within.is_some(), edits) {
-                (true, Some((target, edits))) => Some((Arc::new(crate::cell::PendingAdjust::new(&host_name, target, edits)), target, edits)),
-                _ => None,
-            };
-            // A formula the edits change, rewritten from its old one: the structural edits adjust
-            // a single owned copy in place, every other edit picks its closure.
+            // A formula the edits change, rewritten from its old one: the structural edits rebuild
+            // one owned tree in a single walk (`adjust_clone_many`), every other edit picks its
+            // closure. A tree the edits leave alone is not rebuilt and keeps its stored text.
             let rewrite_cell = |old: &Formula| -> Option<Formula> {
                 counted(1);
-                if let Some((adjust, target, edit_list)) = &pending {
-                    counted_in_place();
-                    let moved = old.with_expr(|e| gridcraft_formula::adjust::changes_many(e, &host_name, target, edit_list))?;
-                    if !moved {
-                        return None;
-                    }
-                    counted_deferred();
-                    let tree = old.expr_arc()?;
-                    return Some(Formula::with_pending_adjust(tree, Arc::clone(adjust), old.array, old.dynamic));
-                }
                 let new = match edits {
                     Some((target, edits)) => {
                         counted_in_place();
-                        old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edits))?
+                        let adjusted = old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edits))??;
+                        counted_adjusted();
+                        adjusted
                     }
                     // Trees are compared, not printed text: a formula the edit leaves alone keeps
                     // its stored text, even text that isn't canonical, and isn't printed.
-                    None => old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))?,
-                }?;
+                    None => old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??,
+                };
                 Some(Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) })
             };
             let hinted: &[CellRef] = within.and_then(|per_sheet| per_sheet.get(si)).map_or(&[], Vec::as_slice);
@@ -1233,13 +1218,13 @@ mod tests {
         let edit = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
         reset_rewrite_formulas_read();
         reset_rewrite_formulas_in_place();
-        reset_rewrite_formulas_deferred();
+        reset_rewrite_formulas_adjusted();
         crate::store::reset_cell_update_calls();
         crate::store::reset_hinted_rewrite_cells();
         wb.rewrite_refs_many_visiting("Data", &[edit], &hints)?;
         assert_eq!(rewrite_formulas_read(), 4, "every hinted formula was read");
         assert_eq!(rewrite_formulas_in_place(), 4, "and adjusted by the structural pass");
-        assert_eq!(rewrite_formulas_deferred(), 4, "each tree waits for its first read");
+        assert_eq!(rewrite_formulas_adjusted(), 4, "each tree is adjusted once, in the rewrite");
         assert_eq!(crate::store::hinted_rewrite_cells(), 4, "the store's batched hinted walk replaced all four");
         assert_eq!(crate::store::cell_update_calls(), 0, "without a per-cell update");
         assert!(!Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "a changed sheet is copied");
@@ -1247,6 +1232,15 @@ mod tests {
             let f = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
             assert!(f.text.is_pending(), "row {row}: the text is still to print");
             assert_eq!(f.text.as_str(), want, "row {row}");
+            // Reading the formula's tree after the text does not rebuild or re-adjust it.
+            let tree = f.expr_arc().ok_or("tree")?;
+            assert!(Arc::ptr_eq(&tree, &f.expr_arc().ok_or("tree")?), "row {row}: the adjusted tree is shared");
+        }
+        assert_eq!(rewrite_formulas_adjusted(), 4, "reading the rewritten formulas resolves no tree again");
+        for row in 0..4u32 {
+            let old =
+                snapshot.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
+            assert_eq!(old.text.as_str(), format!("Z{}", row + 1), "the snapshot keeps its old text");
         }
         Ok(())
     }
@@ -1273,13 +1267,59 @@ mod tests {
         let hints = vec![vec![at("C1")?, at("C2")?]];
         let below = Edit::Insert { axis: Axis::Rows, at: 4, count: 1 };
         reset_rewrite_formulas_read();
-        reset_rewrite_formulas_deferred();
+        reset_rewrite_formulas_adjusted();
         crate::store::reset_hinted_rewrite_cells();
         wb.rewrite_refs_many_visiting("Data", &[below], &hints)?;
         assert_eq!(rewrite_formulas_read(), 2, "both hints were probed once");
-        assert_eq!(rewrite_formulas_deferred(), 0, "nothing changed, nothing deferred");
+        assert_eq!(rewrite_formulas_adjusted(), 0, "nothing changed, no tree was adjusted");
         assert_eq!(crate::store::hinted_rewrite_cells(), 0, "nothing changed, nothing stored");
         assert!(Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "the sheet stays shared");
+        Ok(())
+    }
+
+    /// A changed hint gets one adjusted tree for its stored formula, while a hinted formula the
+    /// edit leaves alone keeps its stored text and shares its `Formula` with the snapshot; reading
+    /// either one never adjusts a tree again.
+    #[test]
+    fn a_rewrite_adjusts_a_changed_tree_once_and_leaves_an_unchanged_formula_shared() -> Result<(), Box<dyn std::error::Error>> {
+        use gridcraft_formula::adjust::{Axis, Edit};
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for (a1, text) in [("C1", "=A1"), ("D1", "=1+1")] {
+                let at = gridcraft_core::CellRef::parse(a1).ok_or("a cell")?;
+                sheet.set_cell(
+                    at,
+                    crate::Cell { value: gridcraft_core::Value::Empty, formula: Some(Arc::new(Formula::new(text))), ..Default::default() },
+                );
+            }
+        }
+        let snapshot = wb.clone();
+        let at =
+            |a1: &str| -> Result<gridcraft_core::CellRef, Box<dyn std::error::Error>> { Ok(gridcraft_core::CellRef::parse(a1).ok_or("a cell")?) };
+        wb.sheet_mut(0).ok_or("a sheet")?.cells.shift_rows(0, 1);
+        let hints = vec![vec![at("C2")?, at("D2")?]];
+        let edit = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_adjusted();
+        wb.rewrite_refs_many_visiting("Data", &[edit], &hints)?;
+        assert_eq!(rewrite_formulas_read(), 2, "both hints were read once");
+        assert_eq!(rewrite_formulas_adjusted(), 1, "only the changed formula built an adjusted tree");
+        let (c2, c1, d2, d1) = (at("C2")?, at("C1")?, at("D2")?, at("D1")?);
+        let changed = wb.sheet(0).and_then(|s| s.cell(c2)).and_then(|c| c.formula.clone()).ok_or("formula")?;
+        assert_eq!(changed.text.as_str(), "A2", "the changed formula reads its data where the line moved it");
+        let old = snapshot.sheet(0).and_then(|s| s.cell(c1)).and_then(|c| c.formula.clone()).ok_or("formula")?;
+        assert_eq!(old.text.as_str(), "A1", "the snapshot keeps the old tree and text");
+        assert!(!Arc::ptr_eq(&changed, &old), "the changed formula is a new value");
+        let unchanged = wb.sheet(0).and_then(|s| s.cell(d2)).and_then(|c| c.formula.clone()).ok_or("formula")?;
+        let old_unchanged = snapshot.sheet(0).and_then(|s| s.cell(d1)).and_then(|c| c.formula.clone()).ok_or("formula")?;
+        assert!(Arc::ptr_eq(&unchanged, &old_unchanged), "an unchanged formula stays shared with the snapshot");
+        assert_eq!(unchanged.text.as_str(), "1+1", "and keeps its stored text");
+        assert!(!unchanged.text.is_pending(), "with nothing left to print");
+        let tree = changed.expr_arc().ok_or("tree")?;
+        assert!(Arc::ptr_eq(&tree, &changed.expr_arc().ok_or("tree")?), "reading the adjusted tree shares it");
+        assert_eq!(rewrite_formulas_adjusted(), 1, "reading a formula resolves no tree again");
         Ok(())
     }
 

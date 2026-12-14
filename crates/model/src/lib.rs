@@ -41,7 +41,7 @@ pub use workbook::{
 pub use store::{cell_update_calls, hinted_rewrite_cells, reset_cell_update_calls, reset_hinted_rewrite_cells};
 #[cfg(any(test, feature = "test-support"))]
 pub use workbook::{
-    reset_rewrite_formulas_deferred, reset_rewrite_formulas_in_place, reset_rewrite_formulas_read, rewrite_formulas_deferred,
+    reset_rewrite_formulas_adjusted, reset_rewrite_formulas_in_place, reset_rewrite_formulas_read, rewrite_formulas_adjusted,
     rewrite_formulas_in_place, rewrite_formulas_read,
 };
 

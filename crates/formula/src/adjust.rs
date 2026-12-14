@@ -403,6 +403,24 @@ fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut 
                 return Expr::Ref(r.clone());
             }
             if let [edit] = edits {
+                // A single-cell reference under a column move changes only its column: the scalar
+                // path builds no second Reference and copies no sheet name to compare it.
+                if let Edit::MoveColumns { from, count, before } = edit
+                    && *count != 0
+                    && let RefKind::Cell(a) = &r.kind
+                {
+                    return match move_columns_col(a.col, *from, *count, *before) {
+                        Some(col) if col != a.col => {
+                            *changed = true;
+                            Expr::Ref(Reference { sheet: r.sheet.clone(), kind: RefKind::Cell(Anchor { col, ..*a }) })
+                        }
+                        Some(_) => Expr::Ref(r.clone()),
+                        None => {
+                            *changed = true;
+                            Expr::Error(CellError::Ref)
+                        }
+                    };
+                }
                 return match adjust_ref(r.clone(), edit) {
                     Some(next) => {
                         *changed |= next != *r;
