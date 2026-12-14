@@ -2079,3 +2079,25 @@ the relay and `.github` untouched.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 108. The acceptance list is mapped to evidence, with the uncovered gaps named (2026-12-14)
+
+`docs/collab/acceptance.md` maps TASK.md's acceptance list (lines 109–121) to the cases, files,
+measurements and dated sections that hold it on `collab/integration` (head `be62f7de`); `TASK.md`
+lines 106 and 119–121 now point at `#5230`/`#5216` instead of the closed `#3613`.
+
+- **The map.** Ten rows: the conformance cases (74) and the socket room (54 server cases) for
+  two/three clients, convergence, reconnect, per-user undo, the viewer gate and the commit; the
+  presence and join harnesses in `crates/ui-egui/tests/it` for §3; the feature flags and the gate
+  for single mode; `adapters.md`/`STATUS.md` for RFC and docs; `#5230` (`c67cb589`) and `#5216`
+  (`a2cd8d78`) for the PR row, both `mergeable=true` (API, 2026-12-14).
+- **Named gaps, not claims.** `apps/gridcraft-web` has no `collab` feature and no room (the client
+  is `crates/ui-egui/src/collab.rs`; the shell is `apps/gridcraft/src/live.rs`); no
+  Chromium/Playwright run covers any §3 or §8 criterion — the evidence is headless egui and Rust
+  socket tests, and the web build is covered only by the wasm gate step. The cabinet's version
+  creation and the `409`/"save a copy" half of §6 are external integration.
+- **What did not move.** No code, test, pin (`83724dbd`), relay or `.github` change; the code tree
+  is the one §107 left green (10/10, 5 876 tests). Docs-only, so no new gate run; drift measured
+  (`origin/main` `0a714912`, 0 behind).
+
+Pushed to `fork:collab/integration`.
