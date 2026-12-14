@@ -2128,3 +2128,34 @@ map in place, unchanged-key nodes that read the edited sheet map their areas in 
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5875 tests run, 5875 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 110. A column move's plan reads its columns and its rewrite adjusts in place (2026-12-14)
+
+`sheet.moveColumns` no longer pays the two terms §109 left: `column_move_plan` scanned every
+single-cell precedent entry for a narrow column range, and `rewrite_refs_many_visiting` cloned,
+adjusted and compared a second tree per hinted formula before a second storing pass. Single-cell
+precedents now live under `(sheet, col) -> row -> dependents` (`Graph::cell_deps`;
+`restructure_cell_deps` carries each column's row map), so a plan reads only its window's columns;
+structural edits adjust one owned copy through `adjust::adjust_in_place`; the hinted rewrite copies
+the sheet on the first changed formula and updates each hinted cell in one lookup (unchanged
+hinted formulas keep the sheet shared); `CellStore::cell_mut` skips its double lookup on an
+unshared band. `origin/main` `0a714912` (0 behind / 184 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 20 000 rows /
+  80 000 formulas, `sheet.moveColumns B:C before I`, one host): plan **17.2 -> 12.4 ms**, rewrite
+  **84.8 -> 41.1 ms**, the command **265.4 -> 180.6 ms** against 472.2 ms through the wholesale walk
+  and a whole recalculation (10 000: 8.8 -> 6.4 / 42.1 -> 23.3; 5 000: 3.9 -> 2.6 / 21.0 -> 10.6);
+  edit phase 95 ms (plan 12, rewrite 41, the cell window the rest), graph patch 47 ms.
+- **Correctness.** The calc case asserts a column move's plan visits **1** single-cell entry (the
+  window column B), not the index's 3 (fails on the scan); the engine conformance case and the
+  measurement assert every formula the rewrite read took the in-place path
+  (`rewrite_formulas_in_place`); the model case holds an unchanged hinted sheet shared;
+  `adjust_in_place` is checked on the 4 096-operand chain and against `adjust`. `.xlsx` commit,
+  adapter conformance and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the cell window (~42 ms, §107) and the graph patch
+  (47 ms); the external item stays the re-pin on the merged `craft-libs`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
