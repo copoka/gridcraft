@@ -880,8 +880,8 @@ unknown key/id refusal.
   print area/orientation/header) reads back through `Replica::commit` → `Replica::from_commit`
   with every feature intact; one cell's change set is one operation, under 4 KiB and far smaller
   than the commit of the 2 500-cell book it belongs to.
-- **The drift.** `origin/main` `4e8fe95d → b0deea8f` (27 commits) merged clean; `.github` did not
-  change.
+- **The drift.** `origin/main` `4e8fe95d → 7da7527a` (40 commits over two merges) merged clean;
+  `.github` did not change.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
 - **Next.** The app-side tail the measurements named (`sheet.moveColumns` 336 ms at 80 000, the
   line command 195 ms); then the external re-pin on the merged `craft-libs` (#8139/#8201).
