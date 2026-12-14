@@ -773,7 +773,12 @@ impl Calc {
                 Shift::Sheets(map)
             }
         };
+        let prof = std::env::var_os("GRIDCRAFT_PROFILE").is_some();
+        let tp = prof_now();
         let moved = self.graph.restructure(&shift);
+        if prof {
+            eprintln!("  graph patch {:.1} ms", prof_now() - tp);
+        }
         // A formula whose precedents the patch cannot place (its lines were deleted whole, so the
         // reference is `#REF!` now, or the sheet it read went) is resolved from the workbook.
         let mut seeds = moved.eval;
@@ -1696,6 +1701,11 @@ pub(crate) mod tests {
         assert_eq!(value(&moved, "G7"), Some(Value::Number(1.0)), "a reference left of the window keeps its cell");
         assert_eq!(value(&moved, "G8"), Some(Value::Number(3.0)), "a reference inside the block follows the block");
         assert_eq!(value(&moved, "C3"), Some(Value::Number(4.0)), "a formula inside the block moved with it and follows D");
+        // An edit after the move finds the formula through the moved reverse index: the unchanged
+        // cell G3 reads the column that moved into C.
+        moved.sheet_mut(0).expect("Data").cells.set(at("C1"), Cell::value(Value::Number(7.0)));
+        calc.cells_changed(&mut moved, &[(0, at("C1"))]);
+        assert_eq!(value(&moved, "G3"), Some(Value::Number(7.0)), "a formula whose key stayed still reads the moved cell");
     }
 
     /// A sheet move re-indexes the graph's sheets: the same cells under their new sheet numbers

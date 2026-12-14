@@ -653,11 +653,15 @@ fn map_area(shift: &Shift, area: Area) -> Option<(Area, bool)> {
     }
 }
 
-/// Whether the edit moves cells (and so keys) on `sheet`.
-fn moved_sheet(shift: &Shift, sheet: usize) -> bool {
-    match shift {
-        Shift::Lines { sheet: edited, .. } | Shift::Block { sheet: edited, .. } => *edited == sheet,
-        Shift::Sheets(_) => true,
+/// Whether a key moves or goes away under the shift: the nodes and index entries outside the
+/// edited lines or columns keep their key and are left where they are.
+fn key_changes(shift: &Shift, k: Key) -> bool {
+    match map_sheet(shift, k.0) {
+        None => true,
+        Some(sheet) => match map_cell(shift, k.0, k.1) {
+            None => true,
+            Some(cell) => sheet != k.0 || cell != k.1,
+        },
     }
 }
 
@@ -702,13 +706,15 @@ where
 }
 
 /// Moves one index set's dependent keys with the edit and drops the ones resolved again. A set
-/// with nothing on a moved sheet is left alone, so a line edit only walks the edited sheet's edges.
-fn remap_set(set: &mut HashSet<Key>, shift: &Shift, dropped: &HashSet<Key>) {
-    if !set.iter().any(|k| moved_sheet(shift, k.0) || dropped.contains(k)) {
+/// whose entries all keep their key is left alone; `scratch` is reused across sets so a shift does
+/// not allocate a list per cell.
+fn remap_set(set: &mut HashSet<Key>, shift: &Shift, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+    if !set.iter().any(|k| dropped.contains(k) || key_changes(shift, *k)) {
         return;
     }
-    let old: Vec<Key> = set.drain().collect();
-    for k in old {
+    scratch.clear();
+    scratch.extend(set.drain());
+    for &k in scratch.iter() {
         if dropped.contains(&k) {
             continue;
         }
@@ -735,11 +741,19 @@ impl Graph {
 
         // The furthest precedent ends the patch leaves behind, applied once both node loops are done.
         let mut ends: Vec<(usize, RangeRef)> = Vec::new();
-        // Nodes: a line edit moves one sheet's cells, a sheet map re-indexes them all.
+        let edited = match shift {
+            Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => Some(*sheet),
+            Shift::Sheets(_) => None,
+        };
+        // Nodes: a line edit moves one sheet's cells, a sheet map re-indexes them all. A key the
+        // edit does not move stays where it is (its areas are mapped below if it reads the edited
+        // sheet); only the keys the edit snaps to a new seat are taken out.
         let moving: Vec<(Key, Node)> = match shift {
-            Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => take_where(&mut self.nodes, |k| k.0 == *sheet),
+            Shift::Lines { .. } | Shift::Block { .. } => take_where(&mut self.nodes, |k| key_changes(shift, *k)),
             Shift::Sheets(_) => std::mem::take(&mut self.nodes).into_iter().collect(),
         };
+        // The moved nodes wait out the second loop so their new keys are not mapped twice.
+        let mut remapped: Vec<(Key, Node)> = Vec::with_capacity(moving.len());
         for (k, node) in moving {
             let Some(sheet) = map_sheet(shift, k.0) else {
                 dropped.insert(k);
@@ -750,19 +764,21 @@ impl Graph {
                 continue;
             };
             let key = (sheet, cell);
-            let mut areas = Vec::with_capacity(node.areas.len());
+            let mut node = node;
             let mut again = false;
             let mut eval = false;
-            for area in node.areas {
-                match map_area(shift, area) {
-                    Some((area, changed)) => {
-                        ends.push((area.sheet, area.range));
-                        areas.push(area);
-                        eval |= changed;
-                    }
-                    None => again = true,
+            node.areas.retain_mut(|area| match map_area(shift, *area) {
+                Some((mapped, changed)) => {
+                    ends.push((mapped.sheet, mapped.range));
+                    *area = mapped;
+                    eval |= changed;
+                    true
                 }
-            }
+                None => {
+                    again = true;
+                    false
+                }
+            });
             if again {
                 dropped.insert(k);
                 moved.rederive.push(key);
@@ -771,45 +787,35 @@ impl Graph {
             if eval {
                 moved.eval.push(key);
             }
-            self.nodes.insert(key, Node { areas, dynamic: node.dynamic });
+            remapped.push((key, node));
         }
 
-        // A node on another sheet can still read the edited one: its key stays, its areas move.
-        // One whose area the patch cannot place is taken out of the graph and resolved again from
-        // the workbook; its index still holds the old coordinates here, so the removal is exact,
-        // and the resolution inserts it anew under the same key.
-        let edited = match shift {
-            Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => Some(*sheet),
-            Shift::Sheets(_) => None,
-        };
+        // A node whose key stayed (on this sheet or another) can still read the edited sheet: its
+        // areas move. One whose area the patch cannot place is taken out of the graph and resolved
+        // again from the workbook; its index still holds the old coordinates here, so the removal
+        // is exact, and the resolution inserts it anew under the same key. The areas are only
+        // mapped in place when every one is placeable, so the removal reads the old ones.
         if let Some(edited) = edited {
             let mut again: Vec<Key> = Vec::new();
             for (k, node) in self.nodes.iter_mut() {
-                if k.0 == edited {
+                if !node.areas.iter().any(|area| area.sheet == edited) {
                     continue;
                 }
-                let mut mapped = Vec::with_capacity(node.areas.len());
-                let mut unplaceable = false;
-                let mut eval = false;
-                for area in &node.areas {
-                    if area.sheet != edited {
-                        mapped.push(*area);
-                        continue;
-                    }
-                    match map_area(shift, *area) {
-                        Some((area, changed)) => {
-                            ends.push((area.sheet, area.range));
-                            mapped.push(area);
-                            eval |= changed;
-                        }
-                        None => unplaceable = true,
-                    }
-                }
-                if unplaceable {
+                if node.areas.iter().any(|area| area.sheet == edited && map_area(shift, *area).is_none()) {
                     again.push(*k);
                     continue;
                 }
-                node.areas = mapped;
+                let mut eval = false;
+                for area in node.areas.iter_mut() {
+                    if area.sheet != edited {
+                        continue;
+                    }
+                    if let Some((mapped, changed)) = map_area(shift, *area) {
+                        ends.push((mapped.sheet, mapped.range));
+                        *area = mapped;
+                        eval |= changed;
+                    }
+                }
                 if eval {
                     moved.eval.push(*k);
                 }
@@ -819,18 +825,21 @@ impl Graph {
                 moved.rederive.push(k);
             }
         }
-
+        for (key, node) in remapped {
+            self.nodes.insert(key, node);
+        }
         self.apply_ends(shift, ends);
 
         // Cell precedents: the key moves with its cell, the dependent keys with their formulas.
-        let moving = take_where(&mut self.cell_deps, |k| moved_sheet(shift, k.0));
+        let mut scratch: Vec<Key> = Vec::new();
+        let moving = take_where(&mut self.cell_deps, |k| key_changes(shift, *k));
         for set in self.cell_deps.values_mut() {
-            remap_set(set, shift, &dropped);
+            remap_set(set, shift, &dropped, &mut scratch);
         }
         for ((sheet, cell), mut set) in moving {
             let Some(new_sheet) = map_sheet(shift, sheet) else { continue };
             let Some(new_cell) = map_cell(shift, sheet, cell) else { continue };
-            remap_set(&mut set, shift, &dropped);
+            remap_set(&mut set, shift, &dropped, &mut scratch);
             if !set.is_empty() {
                 self.cell_deps.insert((new_sheet, new_cell), set);
             }
