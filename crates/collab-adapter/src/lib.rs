@@ -1022,7 +1022,7 @@ impl Document {
             // The set is one structural edit: the graph follows the cells, so the formulas outside
             // the move keep their nodes. A set that both moves and writes cells is left to the
             // wholesale pass, which is also the safety net for a spilled sheet.
-            let patched = self.calc.as_mut().is_some_and(|calc| calc.restructure(&mut wb, moves[0]));
+            let patched = self.calc.as_mut().is_some_and(|calc| calc.restructure(&mut wb, moves[0].clone()));
             if !patched {
                 recalc_all(&mut self.calc, &mut wb);
             }

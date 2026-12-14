@@ -45,11 +45,19 @@ use pass_host::{PassHost, spills_as_before};
 /// [`Calc::restructure`] follows one of these instead of resolving every formula again. An adapter
 /// hands one over after it has moved the cells and rewritten the references, and keeps
 /// [`Calc::recalc_all`] for what the patch does not cover: a snapshot, a document that arrived
-/// uncalculated, a sheet whose spill areas a line edit moved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// uncalculated, a sheet whose spill areas the edit would move.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     /// `count` lines of `axis` inserted before `at`, or deleted from `at`, on `sheet`.
     Lines { sheet: usize, axis: Axis, at: u32, count: u32, insert: bool },
+    /// Several line areas of one `axis` on `sheet`, applied in the order listed: `count` lines
+    /// inserted before `at`, or deleted from it. A multi-area delete names its areas from the last
+    /// line to the first, the order the command applies them in, so each `at` is read in the
+    /// coordinates the area before it left.
+    LineAreas { sheet: usize, axis: Axis, areas: Vec<(u32, u32)>, insert: bool },
+    /// `count` columns of `sheet` taken from `from` and laid down at `to`: the columns between
+    /// them shift by the block's width, the way a move-columns command permutes the sheet.
+    MoveColumns { sheet: usize, from: u32, count: u32, to: u32 },
     /// A sheet added at the end of the sheet list.
     SheetAdded,
     /// The sheet that was at `index` deleted.
@@ -630,10 +638,13 @@ impl Calc {
 
     /// Follows a structural edit the workbook has already taken instead of rebuilding the graph
     /// from every formula: the graph's keys and precedent areas move with the cells and the
-    /// rewritten references, and only what the move can change is recalculated.
+    /// rewritten references, and only what the move can change is recalculated. A multi-area line
+    /// set is followed through its areas in the order they were applied; a column move as the
+    /// block's permutation of the sheet.
     ///
-    /// `false` when the edit is beyond the patch — a sheet whose spill areas a line edit moved —
-    /// and the caller runs [`Calc::recalc_all`] instead, which stays the safety net there.
+    /// `false` when the edit is beyond the patch — a sheet whose spill areas the edit would move,
+    /// a column move off the sheet — and the caller runs [`Calc::recalc_all`] instead, which stays
+    /// the safety net there.
     pub fn restructure(&mut self, wb: &mut Workbook, edit: Edit) -> bool {
         let shift = match edit {
             Edit::Lines { sheet, axis, at, count, insert } => {
@@ -643,7 +654,23 @@ impl Calc {
                 if wb.sheet(sheet).is_none_or(|s| !s.spill_ranges.is_empty() || !s.spill.is_empty()) {
                     return false;
                 }
-                Shift::Lines { sheet, axis, at, count, insert }
+                Shift::Lines { sheet, axis, areas: vec![(at, count)], insert }
+            }
+            Edit::LineAreas { sheet, axis, areas, insert } => {
+                if wb.sheet(sheet).is_none_or(|s| !s.spill_ranges.is_empty() || !s.spill.is_empty()) || areas.is_empty() {
+                    return false;
+                }
+                Shift::Lines { sheet, axis, areas, insert }
+            }
+            Edit::MoveColumns { sheet, from, count, to } => {
+                // A spilled anchor's area does not move with a column, as with a line.
+                let spilled = wb.sheet(sheet).is_none_or(|s| !s.spill_ranges.is_empty() || !s.spill.is_empty());
+                let inside = u64::from(from) + u64::from(count) <= u64::from(gridcraft_core::MAX_COLS)
+                    && u64::from(to) + u64::from(count) <= u64::from(gridcraft_core::MAX_COLS);
+                if spilled || count == 0 || from == to || !inside {
+                    return false;
+                }
+                Shift::Block { sheet, from, count, to }
             }
             Edit::SheetAdded => {
                 // The sheet went to the end of the list: no index and no cell moved. Only a formula
@@ -1435,6 +1462,110 @@ pub(crate) mod tests {
         let mut whole = back.clone();
         Calc::new().recalc_all(&mut whole);
         assert_eq!(all_values(&back), all_values(&whole), "an edit after the deletion reaches the formulas");
+    }
+
+    /// A multi-area delete and a column block move follow the graph: each leaves the values a whole
+    /// recalculation gives, the keys move where the cells went, and a precedent that crosses the
+    /// edge of a moved block is resolved again from the workbook rather than guessed.
+    #[test]
+    fn a_multi_area_delete_and_a_column_move_follow_the_graph() {
+        use super::Edit;
+        use gridcraft_formula::adjust::{Axis, Edit as Rewrite};
+        use std::sync::Arc;
+        let at = |s: &str| CellRef::parse(s).expect("a cell");
+
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        {
+            let sheet = wb.sheet_mut(0).expect("Data");
+            for row in 0..10u32 {
+                sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(f64::from(row + 1))));
+            }
+            sheet.cells.set(at("B1"), Cell::formula(Formula::new("=A1+A8")));
+            sheet.cells.set(at("B2"), Cell::formula(Formula::new("=SUM(A2:A9)")));
+            sheet.cells.set(at("B3"), Cell::formula(Formula::new("=A6")));
+            sheet.cells.set(at("B4"), Cell::formula(Formula::new("=A3")));
+            sheet.cells.set(at("B5"), Cell::formula(Formula::new("=A10")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        // Rows 6 and 8 (1-based) go, the last area first as the command records them.
+        let areas = [(7u32, 1u32), (5, 1)];
+        let mut edited = wb.clone();
+        {
+            let sheet = edited.sheet_mut(0).expect("Data");
+            sheet.cells.delete_rows(&[(5, 1), (7, 1)]);
+            for &(line, count) in &areas {
+                sheet.shift_features(Axis::Rows, line, count, false);
+            }
+        }
+        let edits: Vec<Rewrite> = areas.iter().map(|&(line, count)| Rewrite::Delete { axis: Axis::Rows, at: line, count }).collect();
+        edited.rewrite_refs_many("Data", &edits).expect("the rewrite");
+        assert!(
+            calc.restructure(&mut edited, Edit::LineAreas { sheet: 0, axis: Axis::Rows, areas: areas.to_vec(), insert: false }),
+            "the graph follows a multi-area delete"
+        );
+        let mut whole = edited.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&edited), all_values(&whole), "the multi-area delete leaves what a whole recalculation gives");
+        let value = |wb: &Workbook, cell: &str| wb.sheet(0).map(|s| s.value(at(cell)));
+        assert_eq!(value(&edited, "B1"), Some(Value::Error(gridcraft_core::CellError::Ref)), "a reference into a deleted area is `#REF!`");
+        assert_eq!(value(&edited, "B2"), Some(Value::Number(30.0)), "the sum lost only the deleted values");
+        assert_eq!(value(&edited, "B3"), Some(Value::Error(gridcraft_core::CellError::Ref)), "the cell the formula read is gone");
+        assert_eq!(value(&edited, "B4"), Some(Value::Number(3.0)), "a reference between the areas keeps its cell");
+        assert_eq!(value(&edited, "B5"), Some(Value::Number(10.0)), "a reference past both areas moved by both");
+
+        // `sheet.moveColumns` records making room at `before`, moving the block and closing the
+        // hole; the net is the block's permutation of the columns.
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        {
+            let sheet = wb.sheet_mut(0).expect("Data");
+            for col in 0..6u32 {
+                sheet.cells.set(CellRef::new(0, col), Cell::value(Value::Number(f64::from(col + 1))));
+            }
+            for (row, text) in ["=B1", "=D1", "=SUM(B1:D1)", "=E1", "=A1", "=C1"].iter().enumerate() {
+                sheet.cells.set(CellRef::new(2 + row as u32, 6), Cell::formula(Formula::new(text)));
+            }
+            sheet.cells.set(at("B3"), Cell::formula(Formula::new("=D1")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        let (from, count, before) = (1u32, 2u32, 4u32);
+        let moved_from = if before <= from { from + count } else { from };
+        let final_start = if before > from { before - count } else { before };
+        let source = RangeRef::cols(moved_from, moved_from + count - 1);
+        let mut moved = wb.clone();
+        moved.sheet_mut(0).expect("Data").cells.shift_cols(before, i64::from(count));
+        let cells = moved.sheet_mut(0).expect("Data").take_cells(source);
+        {
+            let sheet = moved.sheet_mut(0).expect("Data");
+            for (cell, value) in cells {
+                sheet.cells.set(CellRef::new(cell.row, before + (cell.col - moved_from)), value);
+            }
+        }
+        moved.sheet_mut(0).expect("Data").cells.shift_cols(moved_from + count, -i64::from(count));
+        let edits = [
+            Rewrite::Insert { axis: Axis::Cols, at: before, count },
+            Rewrite::Move { from: source, to_row: 0, to_col: before },
+            Rewrite::Delete { axis: Axis::Cols, at: moved_from, count },
+        ];
+        moved.rewrite_refs_many("Data", &edits).expect("the rewrite");
+        assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
+        let mut whole = moved.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&moved), all_values(&whole), "the column move leaves what a whole recalculation gives");
+        // A, D, B, C, E, F: the moved columns landed at C:D, D moved to B.
+        let value = |wb: &Workbook, cell: &str| wb.sheet(0).map(|s| s.value(at(cell)));
+        assert_eq!(value(&moved, "G3"), Some(Value::Number(2.0)), "a reference to a moved column follows it");
+        assert_eq!(value(&moved, "G4"), Some(Value::Number(4.0)), "a reference to a displaced column follows it");
+        assert_eq!(value(&moved, "G5"), Some(Value::Number(4.0)), "a range across the block's edge is resolved again");
+        assert_eq!(value(&moved, "G6"), Some(Value::Number(5.0)), "a reference outside the window keeps its cell");
+        assert_eq!(value(&moved, "G7"), Some(Value::Number(1.0)), "a reference left of the window keeps its cell");
+        assert_eq!(value(&moved, "G8"), Some(Value::Number(3.0)), "a reference inside the block follows the block");
+        assert_eq!(value(&moved, "C3"), Some(Value::Number(4.0)), "a formula inside the block moved with it and follows D");
     }
 
     /// A sheet move re-indexes the graph's sheets: the same cells under their new sheet numbers

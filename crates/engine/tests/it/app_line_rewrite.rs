@@ -14,7 +14,8 @@
 //!   the rewrite reads only the formulas it names (`rewrite_formulas_read`);
 //! - **the recalculation path**: a sheet with no spill follows the graph and evaluates only what
 //!   the line can change, a sheet whose dynamic array the line would move runs the wholesale pass,
-//!   and both leave the document the wholesale walk does;
+//!   and both leave the document the wholesale walk does; a multi-area delete and a column move
+//!   ride the same patch (§101) against the wholesale path and the commit;
 //! - **measurement** (`CRAFT_BIG_APP=1`): the command end to end, its rewrite phase against the
 //!   wholesale walk, the whole recalculation it no longer pays, and the formulas each reads, on
 //!   10 000–80 000 formulas.
@@ -113,6 +114,33 @@ fn wholesale(wb: &Workbook, sheet: usize, axis: Axis, areas: &[(u32, u32)], inse
     wb
 }
 
+/// `sheet.moveColumns` through the wholesale walk and a whole recalculation: the steps the command
+/// takes (make room at `before`, move the block, close the hole) without the graph's patch.
+fn wholesale_move_columns(wb: &Workbook, from: u32, count: u32, before: u32) -> Workbook {
+    use gridcraft_formula::adjust::Edit as Ref;
+    let mut wb = wb.clone();
+    let name = wb.sheet(0).expect("a sheet").name.clone();
+    let moved_from = if before <= from { from + count } else { from };
+    let source = gridcraft_core::RangeRef::cols(moved_from, moved_from + count - 1);
+    wb.sheet_mut(0).expect("a sheet").cells.shift_cols(before, i64::from(count));
+    let cells = wb.sheet_mut(0).expect("a sheet").take_cells(source);
+    {
+        let sheet = wb.sheet_mut(0).expect("a sheet");
+        for (cell, value) in cells {
+            sheet.cells.set(CellRef::new(cell.row, before + (cell.col - moved_from)), value);
+        }
+    }
+    wb.sheet_mut(0).expect("a sheet").cells.shift_cols(moved_from + count, -i64::from(count));
+    let edits = [
+        Ref::Insert { axis: Axis::Cols, at: before, count },
+        Ref::Move { from: source, to_row: 0, to_col: before },
+        Ref::Delete { axis: Axis::Cols, at: moved_from, count },
+    ];
+    wb.rewrite_refs_many(&name, &edits).expect("the wholesale rewrite");
+    Calc::new().recalc_all(&mut wb);
+    wb
+}
+
 /// One line command through a session, and how many cell formulas its rewrite read.
 fn app(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
     let mut s = session(wb);
@@ -129,6 +157,14 @@ fn app_recalc(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
     let mut s = session(wb);
     let key = if command.ends_with("Columns") { "cols" } else { "rows" };
     s.execute(command, serde_json::json!({ key: lines })).expect("the line command");
+    let d = s.doc().expect("a document");
+    ((*d.wb).clone(), d.calc.last_recalc_cells)
+}
+
+/// [`app_recalc`] for a command with its own arguments.
+fn app_recalc_args(wb: &Workbook, command: &str, args: serde_json::Value) -> (Workbook, usize) {
+    let mut s = session(wb);
+    s.execute(command, args).expect("the command");
     let d = s.doc().expect("a document");
     ((*d.wb).clone(), d.calc.last_recalc_cells)
 }
@@ -243,6 +279,35 @@ fn the_structural_recalculation_follows_the_graph() {
     let (narrowed, evaluated) = app_recalc(&spilled, "home.deleteRows", "6:6");
     assert_eq!(cells(&narrowed), cells(&wholesale(&spilled, 0, rows, &[(5, 1)], false)), "the fallback leaves the wholesale document");
     assert!(evaluated >= total, "the fallback evaluates every formula ({evaluated} of {total} at least)");
+}
+
+/// A multi-area delete and a column move follow the graph: the document is the wholesale path's
+/// cell for cell, the `.xlsx` commit carries it, and the recalculation evaluated fewer formulas
+/// than the sheet holds.
+#[test]
+fn a_multi_area_delete_and_a_column_move_follow_the_graph() {
+    let ws = plain();
+    let total = formulas(&ws);
+    let rows = Axis::Rows;
+    // Two areas deleted in one command, the last area first as the command applies them.
+    let (deleted, evaluated) = app_recalc(&ws, "home.deleteRows", "3:3,7:8");
+    let whole = wholesale(&ws, 0, rows, &[(6, 2), (2, 1)], false);
+    assert_eq!(cells(&deleted), cells(&whole), "the multi-area delete leaves the wholesale path's document");
+    assert!(evaluated < total, "the multi-area delete evaluated {evaluated} of {total} formulas");
+    let bytes = gridcraft_xlsx::write_xlsx(&deleted).expect("the file");
+    let (back, warnings) = gridcraft_xlsx::read_xlsx(&bytes).expect("the file reads back");
+    assert!(warnings.warnings.is_empty(), "the file writes back without warnings: {warnings:?}");
+    assert_eq!(cells(&back), cells(&deleted), "the commit carries the same cells");
+
+    // A block of columns laid down before another: the block's permutation, not a whole pass.
+    let (moved, evaluated) = app_recalc_args(&ws, "sheet.moveColumns", serde_json::json!({"cols": "B:C", "before": 4}));
+    let whole = wholesale_move_columns(&ws, 1, 2, 4);
+    assert_eq!(cells(&moved), cells(&whole), "the column move leaves the wholesale path's document");
+    assert!(evaluated < total, "the column move evaluated {evaluated} of {total} formulas");
+    let bytes = gridcraft_xlsx::write_xlsx(&moved).expect("the file");
+    let (back, warnings) = gridcraft_xlsx::read_xlsx(&bytes).expect("the file reads back");
+    assert!(warnings.warnings.is_empty(), "the file writes back without warnings: {warnings:?}");
+    assert_eq!(cells(&back), cells(&moved), "the commit carries the same cells");
 }
 
 /// [`Instant`] as milliseconds, for the measurement's report.
@@ -400,6 +465,119 @@ fn profile(rows: u32) -> Profile {
         read_narrowed,
         read_wholesale,
         read_below,
+    }
+}
+
+/// The two structural commands the patch now follows, as the measurement runs them.
+#[derive(Clone, Copy)]
+enum Structural {
+    /// Two rows deleted in one command, the areas apart.
+    Areas,
+    /// A block of two columns laid down before another.
+    MoveColumns,
+}
+
+impl Structural {
+    fn name(self) -> &'static str {
+        match self {
+            Structural::Areas => "a multi-area delete",
+            Structural::MoveColumns => "a column move",
+        }
+    }
+}
+
+/// What one structural command pays: the command end to end, the same edit through the wholesale
+/// walk and a whole recalculation, the whole recalculation alone (the term the command no longer
+/// pays), and the formulas the command's recalculation evaluated.
+struct Paid {
+    command: Duration,
+    wholesale: Duration,
+    recalc: Duration,
+    evaluated: usize,
+}
+
+fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
+    let middle = rows / 2;
+    let run = || {
+        let mut s = session(workbook);
+        let args = match kind {
+            Structural::Areas => serde_json::json!({"rows": format!("{}:{},{}:{}", middle + 1, middle + 1, rows - 1, rows - 1)}),
+            Structural::MoveColumns => serde_json::json!({"cols": "B:C", "before": 8}),
+        };
+        let command = match kind {
+            Structural::Areas => "home.deleteRows",
+            Structural::MoveColumns => "sheet.moveColumns",
+        };
+        let started = Instant::now();
+        s.execute(command, args).expect("the command");
+        let d = s.doc().expect("a document");
+        (started.elapsed(), d.calc.last_recalc_cells, (*d.wb).clone())
+    };
+    let before = || {
+        let started = Instant::now();
+        match kind {
+            Structural::Areas => {
+                wholesale(workbook, 0, Axis::Rows, &[(rows - 2, 1), (middle, 1)], false);
+            }
+            Structural::MoveColumns => {
+                wholesale_move_columns(workbook, 1, 2, 8);
+            }
+        }
+        started.elapsed()
+    };
+    // Timed twice and the second reported, so the number is the work and not first-touch pages.
+    run();
+    let (command, evaluated, result) = run();
+    let recalculation = || {
+        let mut wb = result.clone();
+        let started = Instant::now();
+        Calc::new().recalc_all(&mut wb);
+        started.elapsed()
+    };
+    recalculation();
+    let recalc = recalculation();
+    before();
+    let wholesale = before();
+    Paid { command, wholesale, recalc, evaluated }
+}
+
+#[test]
+fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
+    if std::env::var("CRAFT_BIG_APP").as_deref() != Ok("1") {
+        eprintln!("skipped the app structural measurement; set CRAFT_BIG_APP=1 to run it");
+        return;
+    }
+    for rows in [2_500, 5_000, 10_000, 20_000] {
+        let workbook = big(rows);
+        let total = formulas(&workbook);
+        for kind in [Structural::Areas, Structural::MoveColumns] {
+            let p = paid(&workbook, rows, kind);
+            eprintln!(
+                "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
+                 wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
+                 evaluated)",
+                rows,
+                total,
+                kind.name(),
+                ms(p.command),
+                ms(p.wholesale),
+                ms(p.recalc),
+                p.evaluated,
+                total,
+            );
+            // The column move still walks every formula three times in its rewrite (its own next
+            // term), so the margin it clears is the recalculation it no longer pays; the line
+            // delete clears a wider one.
+            assert!(
+                ms(p.command) < ms(p.wholesale) * 0.9,
+                "{} rows, {}: the command costs {:.1} ms against {:.1} ms with a whole recalculation",
+                rows,
+                kind.name(),
+                ms(p.command),
+                ms(p.wholesale)
+            );
+            assert!(p.evaluated < total, "{} rows, {}: the recalculation evaluated {} of {} formulas", rows, kind.name(), p.evaluated, total);
+        }
     }
 }
 

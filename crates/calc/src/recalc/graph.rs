@@ -471,8 +471,14 @@ impl Graph {
 /// A structural edit as the graph follows it (see [`Calc::restructure`](super::Calc::restructure)).
 #[derive(Clone, Debug)]
 pub(super) enum Shift {
-    /// `count` lines of `axis` inserted before `at`, or deleted from `at`, on `sheet`.
-    Lines { sheet: usize, axis: Axis, at: u32, count: u32, insert: bool },
+    /// Line areas of `axis` on `sheet`, applied in the order listed: `count` lines inserted
+    /// before `at`, or deleted from it. A multi-area delete lists its areas from the last line to
+    /// the first, the order the command applies them in, so each `at` is read in the coordinates
+    /// the area before it left.
+    Lines { sheet: usize, axis: Axis, areas: Vec<(u32, u32)>, insert: bool },
+    /// `count` columns of `sheet` taken from `from` and laid down at `to`: the columns between
+    /// them shift by the block's width, the way a move-columns command permutes the sheet.
+    Block { sheet: usize, from: u32, count: u32, to: u32 },
     /// Sheets re-indexed: entry `i` is where old sheet `i` went, `None` when the sheet went away.
     Sheets(Vec<Option<usize>>),
 }
@@ -489,7 +495,7 @@ pub(super) struct Moved {
 /// Where an old sheet index went under a [`Shift`].
 fn map_sheet(shift: &Shift, sheet: usize) -> Option<usize> {
     match shift {
-        Shift::Lines { .. } => Some(sheet),
+        Shift::Lines { .. } | Shift::Block { .. } => Some(sheet),
         // An index the map does not cover is left alone: the caller builds the map from the sheet
         // list it edited, so this is only the belt to the braces.
         Shift::Sheets(map) => map.get(sheet).copied().unwrap_or(Some(sheet)),
@@ -499,56 +505,108 @@ fn map_sheet(shift: &Shift, sheet: usize) -> Option<usize> {
 /// Where one cell moved. `None` when its line was deleted.
 fn map_cell(shift: &Shift, sheet: usize, c: CellRef) -> Option<CellRef> {
     match shift {
-        Shift::Lines { sheet: edited, axis, at, count, insert } if *edited == sheet => match axis {
-            Axis::Rows => map_index(c.row, *at, *count, *insert, MAX_ROWS).map(|row| CellRef { row, ..c }),
-            Axis::Cols => map_index(c.col, *at, *count, *insert, MAX_COLS).map(|col| CellRef { col, ..c }),
+        Shift::Lines { sheet: edited, axis, areas, insert } if *edited == sheet => match axis {
+            Axis::Rows => map_lines(c.row, areas, *insert, MAX_ROWS).map(|row| CellRef { row, ..c }),
+            Axis::Cols => map_lines(c.col, areas, *insert, MAX_COLS).map(|col| CellRef { col, ..c }),
         },
+        Shift::Block { sheet: edited, from, count, to } if *edited == sheet => map_block(c.col, *from, *count, *to).map(|col| CellRef { col, ..c }),
         _ => Some(c),
     }
 }
 
-/// Whether a line edit moved `range` into an area the formula did not read before: a range that
-/// spans an insertion gained lines, one that overlaps a deletion lost cells, and neither leaves
-/// the value where it was.
-fn range_changed(shift: &Shift, sheet: usize, range: RangeRef) -> bool {
-    let Shift::Lines { sheet: edited, axis, at, count, insert } = shift else { return false };
-    if *edited != sheet {
-        return false;
+/// Where a line goes through line `areas` in order.
+fn map_lines(mut v: u32, areas: &[(u32, u32)], insert: bool, max: u32) -> Option<u32> {
+    for &(at, count) in areas {
+        v = map_index(v, at, count, insert, max)?;
     }
-    let (lo, hi) = match axis {
-        Axis::Rows => (range.start.row, range.end.row),
-        Axis::Cols => (range.start.col, range.end.col),
-    };
-    if *insert { lo < *at && hi >= *at } else { lo < at.saturating_add(*count) && hi >= *at }
+    Some(v)
+}
+
+/// Where a span goes through line `areas` in order; `None` once one of them deletes it whole.
+fn map_spans(mut lo: u32, mut hi: u32, areas: &[(u32, u32)], insert: bool, max: u32) -> Option<(u32, u32)> {
+    for &(at, count) in areas {
+        let (moved_lo, moved_hi) = map_span(lo, hi, at, count, insert, max)?;
+        lo = moved_lo;
+        hi = moved_hi;
+    }
+    Some((lo, hi))
+}
+
+/// [`map_spans`] and whether the span gained or lost lines on the way: each area is read in the
+/// coordinates the part of the span that reached it has, so a range that grew over one area and
+/// shrank over the next is read as the reference was.
+fn map_span_areas(mut lo: u32, mut hi: u32, areas: &[(u32, u32)], insert: bool, max: u32) -> Option<(u32, u32, bool)> {
+    let mut changed = false;
+    for &(at, count) in areas {
+        changed |= if insert { lo < at && hi >= at } else { lo < at.saturating_add(count) && hi >= at };
+        let (moved_lo, moved_hi) = map_span(lo, hi, at, count, insert, max)?;
+        lo = moved_lo;
+        hi = moved_hi;
+    }
+    Some((lo, hi, changed))
+}
+
+/// Where a column goes when `count` columns from `from` are laid down at `to`.
+fn map_block(v: u32, from: u32, count: u32, to: u32) -> Option<u32> {
+    let end = from.saturating_add(count);
+    if v >= from && v < end {
+        Some(to + (v - from))
+    } else if to > from && v >= end && v < to.saturating_add(count) {
+        Some(v - count)
+    } else if to < from && v >= to && v < from {
+        Some(v + count)
+    } else {
+        Some(v)
+    }
+}
+
+/// Where a column span goes under a block move: a span wholly in the moved block, in the columns
+/// it displaced, or outside the window maps. One that crosses a boundary between those is not a
+/// span any more (the reference rewrite clamps it), so it is resolved from the workbook (`None`)
+/// rather than guessed.
+fn map_block_span(lo: u32, hi: u32, from: u32, count: u32, to: u32) -> Option<(u32, u32)> {
+    let end = from.saturating_add(count);
+    let far = from.max(to).saturating_add(count);
+    if lo >= from && hi < end {
+        Some((to + (lo - from), to + (hi - from)))
+    } else if to > from && lo >= end && hi < to.saturating_add(count) {
+        Some((lo - count, hi - count))
+    } else if to < from && lo >= to && hi < from {
+        Some((lo + count, hi + count))
+    } else if hi < from.min(to) || lo >= far {
+        Some((lo, hi))
+    } else {
+        None
+    }
 }
 
 /// One precedent area after the edit, or `None` when the patch cannot place it: the lines it read
-/// were deleted whole (the reference became `#REF!`) or pushed off the sheet.
+/// were deleted whole (the reference became `#REF!`) or pushed off the sheet, or a column move
+/// carried it across the edge of the block, where the reference rewrite clamps rather than moves.
 fn map_area(shift: &Shift, area: Area) -> Option<(Area, bool)> {
     let sheet = map_sheet(shift, area.sheet)?;
     let range = area.range;
     match shift {
-        Shift::Lines { sheet: edited, axis, at, count, insert } if *edited == area.sheet => {
+        Shift::Lines { sheet: edited, axis, areas, insert } if *edited == area.sheet => {
             let (lo, hi) = match axis {
                 Axis::Rows => (range.start.row, range.end.row),
                 Axis::Cols => (range.start.col, range.end.col),
             };
-            let (lo, hi) = map_span(
-                lo,
-                hi,
-                *at,
-                *count,
-                *insert,
-                match axis {
-                    Axis::Rows => MAX_ROWS,
-                    Axis::Cols => MAX_COLS,
-                },
-            )?;
+            let max = match axis {
+                Axis::Rows => MAX_ROWS,
+                Axis::Cols => MAX_COLS,
+            };
+            let (lo, hi, changed) = map_span_areas(lo, hi, areas, *insert, max)?;
             let moved = match axis {
                 Axis::Rows => RangeRef { start: CellRef { row: lo, col: range.start.col }, end: CellRef { row: hi, col: range.end.col } },
                 Axis::Cols => RangeRef { start: CellRef { row: range.start.row, col: lo }, end: CellRef { row: range.end.row, col: hi } },
             };
-            Some((Area { sheet, range: moved }, range_changed(shift, area.sheet, range)))
+            Some((Area { sheet, range: moved }, changed))
+        }
+        Shift::Block { sheet: edited, from, count, to } if *edited == area.sheet => {
+            let (lo, hi) = map_block_span(range.start.col, range.end.col, *from, *count, *to)?;
+            let moved = RangeRef { start: CellRef { col: lo, ..range.start }, end: CellRef { col: hi, ..range.end } };
+            Some((Area { sheet, range: moved }, false))
         }
         _ => Some((Area { sheet, range }, false)),
     }
@@ -557,7 +615,7 @@ fn map_area(shift: &Shift, area: Area) -> Option<(Area, bool)> {
 /// Whether the edit moves cells (and so keys) on `sheet`.
 fn moved_sheet(shift: &Shift, sheet: usize) -> bool {
     match shift {
-        Shift::Lines { sheet: edited, .. } => *edited == sheet,
+        Shift::Lines { sheet: edited, .. } | Shift::Block { sheet: edited, .. } => *edited == sheet,
         Shift::Sheets(_) => true,
     }
 }
@@ -565,7 +623,8 @@ fn moved_sheet(shift: &Shift, sheet: usize) -> bool {
 /// Where the column of a range index moved; the row axis leaves it alone.
 fn map_col(shift: &Shift, sheet: usize, col: u32) -> Option<u32> {
     match shift {
-        Shift::Lines { sheet: edited, axis: Axis::Cols, at, count, insert } if *edited == sheet => map_index(col, *at, *count, *insert, MAX_COLS),
+        Shift::Lines { sheet: edited, axis: Axis::Cols, areas, insert } if *edited == sheet => map_lines(col, areas, *insert, MAX_COLS),
+        Shift::Block { sheet: edited, from, count, to } if *edited == sheet => map_block(col, *from, *count, *to),
         _ => Some(col),
     }
 }
@@ -574,17 +633,14 @@ fn map_col(shift: &Shift, sheet: usize, col: u32) -> Option<u32> {
 /// (or another sheet) keeps it.
 fn map_interval(shift: &Shift, sheet: usize, axis: Axis, lo: u32, hi: u32) -> Option<(u32, u32)> {
     match shift {
-        Shift::Lines { sheet: edited, axis: edited_axis, at, count, insert } if *edited == sheet && *edited_axis == axis => map_span(
-            lo,
-            hi,
-            *at,
-            *count,
-            *insert,
-            match axis {
+        Shift::Lines { sheet: edited, axis: edited_axis, areas, insert } if *edited == sheet && *edited_axis == axis => {
+            let max = match axis {
                 Axis::Rows => MAX_ROWS,
                 Axis::Cols => MAX_COLS,
-            },
-        ),
+            };
+            map_spans(lo, hi, areas, *insert, max)
+        }
+        Shift::Block { sheet: edited, from, count, to } if *edited == sheet && axis == Axis::Cols => map_block_span(lo, hi, *from, *count, *to),
         _ => Some((lo, hi)),
     }
 }
@@ -638,7 +694,7 @@ impl Graph {
 
         // Nodes: a line edit moves one sheet's cells, a sheet map re-indexes them all.
         let moving: Vec<(Key, Node)> = match shift {
-            Shift::Lines { sheet, .. } => take_where(&mut self.nodes, |k| k.0 == *sheet),
+            Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => take_where(&mut self.nodes, |k| k.0 == *sheet),
             Shift::Sheets(_) => std::mem::take(&mut self.nodes).into_iter().collect(),
         };
         for (k, node) in moving {
@@ -678,17 +734,21 @@ impl Graph {
         // One whose area the patch cannot place is taken out of the graph and resolved again from
         // the workbook; its index still holds the old coordinates here, so the removal is exact,
         // and the resolution inserts it anew under the same key.
-        if let Shift::Lines { sheet: edited, .. } = shift {
+        let edited = match shift {
+            Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => Some(*sheet),
+            Shift::Sheets(_) => None,
+        };
+        if let Some(edited) = edited {
             let mut again: Vec<Key> = Vec::new();
             for (k, node) in self.nodes.iter_mut() {
-                if k.0 == *edited {
+                if k.0 == edited {
                     continue;
                 }
                 let mut mapped = Vec::with_capacity(node.areas.len());
                 let mut unplaceable = false;
                 let mut eval = false;
                 for area in &node.areas {
-                    if area.sheet != *edited {
+                    if area.sheet != edited {
                         mapped.push(*area);
                         continue;
                     }
@@ -732,7 +792,7 @@ impl Graph {
         // Column intervals: a column key moves only on a column edit; the rows of every interval
         // and every dependent on the edited sheet move either way.
         let moving = take_where(&mut self.col_deps, |k| match shift {
-            Shift::Lines { sheet, axis: Axis::Cols, .. } => k.0 == *sheet,
+            Shift::Lines { sheet, axis: Axis::Cols, .. } | Shift::Block { sheet, .. } => k.0 == *sheet,
             Shift::Sheets(_) => true,
             _ => false,
         });

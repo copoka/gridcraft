@@ -512,23 +512,62 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
 /// rewritten references already moved, and calculates only what the line can change.
 ///
 /// `false` — and [`Calc::recalc_all`] stays the safety net — for everything the patch does not
-/// cover: a commit that recorded no edit or several (a delete of areas, a copied block), an edit of
-/// another kind (a cut-move, an insert or delete of cells), a sheet the workbook no longer holds,
-/// and a sheet whose spill areas a line edit moved. `Calc::restructure` refuses that last case
-/// before it touches the graph, so a `false` leaves the graph as it was and the rebuild that
-/// follows costs correctness nothing.
+/// cover: a commit that recorded no edit, edits of another kind or on several sheets (a copied
+/// block, a cut-move, an insert or delete of cells), a sheet the workbook no longer holds, and a
+/// sheet whose spill areas a line edit moved. `Calc::restructure` refuses that last case before it
+/// touches the graph, so a `false` leaves the graph as it was and the rebuild that follows costs
+/// correctness nothing.
 fn restructure_lines(calc: &mut Calc, wb: &mut Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
-    let [only] = edits else { return false };
-    let (target, edit) = only;
-    let Some(sheet) = wb.sheets.iter().position(|s| s.name == *target) else {
-        return false;
-    };
-    let edit = match *edit {
-        gridcraft_formula::adjust::Edit::Insert { axis, at, count } => gridcraft_calc::Edit::Lines { sheet, axis, at, count, insert: true },
-        gridcraft_formula::adjust::Edit::Delete { axis, at, count } => gridcraft_calc::Edit::Lines { sheet, axis, at, count, insert: false },
-        _ => return false,
-    };
+    let Some(edit) = calc_edit(wb, edits) else { return false };
     calc.restructure(wb, edit)
+}
+
+/// The one graph patch the recorded edits make, as [`Calc::restructure`] reads it, or `None` when
+/// they are beyond the patch. A line command records its areas in the order it applied them: a
+/// multi-area delete lists them from the last line to the first, and `sheet.moveColumns` records
+/// making room at `before`, moving the block and closing the hole it left. The net of the three is
+/// the block's permutation of the sheet, which is what the graph follows.
+fn calc_edit(wb: &Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> Option<gridcraft_calc::Edit> {
+    use gridcraft_formula::adjust::{Axis as LineAxis, Edit as Ref};
+    let (target, _) = edits.first()?;
+    if edits.iter().any(|(name, _)| name != target) {
+        return None;
+    }
+    let sheet = wb.sheets.iter().position(|s| s.name == *target)?;
+    if edits.iter().all(|(_, e)| matches!(e, Ref::Delete { .. })) {
+        let mut axis: Option<LineAxis> = None;
+        let mut areas = Vec::with_capacity(edits.len());
+        for (_, e) in edits {
+            let Ref::Delete { axis: line_axis, at, count } = e else { continue };
+            if axis.is_some_and(|a| a != *line_axis) {
+                return None;
+            }
+            axis = Some(*line_axis);
+            areas.push((*at, *count));
+        }
+        return Some(gridcraft_calc::Edit::LineAreas { sheet, axis: axis?, areas, insert: false });
+    }
+    match edits {
+        [(_, Ref::Insert { axis, at, count })] => Some(gridcraft_calc::Edit::Lines { sheet, axis: *axis, at: *at, count: *count, insert: true }),
+        [
+            (_, Ref::Insert { axis: LineAxis::Cols, at: before, count }),
+            (_, Ref::Move { from, to_row: 0, to_col }),
+            (_, Ref::Delete { axis: LineAxis::Cols, at: gone, count: deleted }),
+        ] if count == deleted
+            && from.start.row == 0
+            && from.end.row == gridcraft_core::MAX_ROWS - 1
+            && from.end.col.saturating_sub(from.start.col).saturating_add(1) == *count
+            && from.start.col == *gone =>
+        {
+            // The block stood `count` columns left of the hole the move left behind when the room
+            // made at `before` was below it.
+            let block = if before.saturating_add(*count) <= from.start.col { from.start.col - *count } else { from.start.col };
+            // The hole is closed after the block is laid down, so a destination past it moves left.
+            let to = if *to_col >= gone.saturating_add(*count) { *to_col - *count } else { *to_col };
+            Some(gridcraft_calc::Edit::MoveColumns { sheet, from: block, count: *count, to })
+        }
+        _ => None,
+    }
 }
 
 /// "Set precision as displayed": a number typed, pasted or reformatted is stored as its format
