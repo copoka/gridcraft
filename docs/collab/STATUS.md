@@ -1920,3 +1920,34 @@ Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouche
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5822 tests run, 5822 passed, 0 failed, 5 skipped**, parity 282/296; `app_line_rewrite` 7/7.
 Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 102. A column move's rewrite is one pass over what it reaches, not three over the sheet (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 161 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The term §101 named.** `sheet.moveColumns` made room, moved the block and closed the hole,
+  rewriting every formula after each step: three wholesale walks of the sheet.
+- **The fix.** `adjust::Edit::MoveColumns { from, count, before }` is the command's net, and one
+  adjustment applies the same make-room/move/close steps in order, so the text is the triple's.
+  `Calc::column_move_plan` names the formulas the block can change — those reading the block or
+  the columns it displaces, plus every dynamic formula — carried through the block's permutation;
+  the command records one edit, rewrites once through the plan, and `Calc::restructure` follows
+  the recorded `Edit::MoveColumns` as before.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; 10 000 / 20 000 / 40 000 / 80 000
+  formulas, command end to end against the wholesale walk and a whole recalculation): the column
+  move **39.3 / 78.2 / 165.2 / 338.9 ms** against 66.2 / 143.6 / 322.6 / 717.6 (in §101
+  48.4 / 103.5 / 214.6 / 430.2); the rewrite read 7 500 / 15 000 / 30 000 / 60 000 formulas, one
+  pass over three quarters of them, where the three steps read all of them three times. The
+  multi-area delete is unchanged (28.6 / 58.3 / 130.2 / 247.1 ms).
+- **Correctness.** The conformance case (`sheet.moveColumns B:C before 4` against the wholesale
+  triple, the `.xlsx` commit as a third opinion) is green; a new `calc` case holds the plan, the
+  column-move rule cases (`a_moved_column_keeps…`, `moving_a_column_out_of_a_rule…`,
+  `rules_rehost…`) pass with the composed edit, and `adjust_oracle` checks `MoveColumns` against
+  the previous implementation's three steps for every reference shape.
+- **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
+  `craft-libs` (#8139/#8201 still open).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5823 tests run, 5823 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.

@@ -842,3 +842,27 @@ unknown key/id refusal.
   move's own rewrite still walks every formula three times, one per step: that is its next term.
 - **Next.** The column move's narrowed rewrite; then the rest of `TASK.md`'s acceptance gaps; the
   external item is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
+
+## 2026-12-14 — a column move's rewrite is one pass, not three
+
+- **The term the last section named.** `sheet.moveColumns` made room, moved the block and closed
+  the hole, and rewrote every formula after each step: three walks of the sheet.
+- **The fix.** `adjust::Edit::MoveColumns { from, count, before }` is the command's net, and one
+  adjustment applies the same make-room/move/close steps in order, so the text is the triple's.
+  `Calc::column_move_plan` names the formulas the block can change — those reading the block or
+  the columns it displaces, plus every dynamic formula — carried through the block's permutation;
+  the command records one edit and rewrites once through the plan, and `Calc::restructure` follows
+  the recorded `Edit::MoveColumns` as before.
+- **Measured** (`crates/engine/tests/it/app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; 10 000 / 20 000 /
+  40 000 / 80 000 formulas, command end to end against the wholesale walk and a whole
+  recalculation): the column move **39.3 / 78.2 / 165.2 / 338.9 ms** against
+  66.2 / 143.6 / 322.6 / 717.6 (the previous three-pass command 48.4 / 103.5 / 214.6 / 430.2);
+  the rewrite read 7 500 / 15 000 / 30 000 / 60 000 formulas, one pass over three quarters of
+  them.
+- **Correctness.** The conformance case (`sheet.moveColumns B:C before 4` against the wholesale
+  triple, the `.xlsx` commit as a third opinion) stays green; a new `calc` case holds the plan, the
+  column-move rule cases pass with the composed edit, and `adjust_oracle` checks `MoveColumns`
+  against the previous implementation's three steps for every reference shape.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+- **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
+  `craft-libs` (#8139/#8201 still open).
