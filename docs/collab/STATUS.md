@@ -1857,3 +1857,32 @@ contract, pin, relay and `.github` untouched.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5818 tests run, 5818 passed, 0 failed, 5 skipped**, parity 282/296. Docs-only pass: no code
 changed; pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 100. A line edit's recalculation follows the graph: a 345.7 ms pass becomes the line (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 157 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API, `mergeable_state=unstable`); the pin `83724dbd` and
+`.github` untouched.
+
+- **The cost §98–§99 named.** `Calc::recalc_all` after the narrowed rewrite: 345.7–469.8 ms at
+  80 000 formulas, the largest term of the 626 ms command, where the adapter patches the graph.
+- **The fix.** `cmd::commit` hands the edits the command recorded (`Ctx::edits`) to
+  `Calc::restructure`: the graph's keys and areas move with the cells and only what the line can
+  change is calculated. `Calc::recalc_all` stays the net for no edit or several, a cut-move or a
+  cell shift, a sheet whose spill areas a line edit would move, and a table header rename.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`; 10 000 / 20 000 / 40 000 / 80 000
+  formulas, command end to end against the wholesale walk and a whole recalculation):
+  **19.5 / 45.6 / 94.3 / 190.3 ms** against 42.5 / 101.6 / 220.5 / 438.6, the whole recalculation
+  alone 31.2 / 74.2 / 161.2 / 345.7; the rewrite phase holds at 7.8 / 15.9 / 34.1 / 69.3 ms
+  mid-line against 8.3 / 17.7 / 37.0 / 86.2, and `structural_recalc.rs`'s insert patch at
+  2.5 / 4.9 / 10.7 / 28.3 ms against 24.6 / 58.3 / 137.2 / 304.5.
+- **Correctness.** A new engine case runs six line commands on a spill-free sheet, asserts the
+  document is the wholesale walk's cell for cell and that fewer formulas were evaluated than the
+  sheet holds; the sheet with its dynamic array still falls back and agrees. The conformance case
+  (the `.xlsx` commit as a third opinion), the §94 conformance case and the sequence fuzz are green.
+- **Next.** The rest of `TASK.md`'s acceptance gaps; the queue's external item is the re-pin on the
+  merged `craft-libs` (#8139/#8201 still open).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5819 tests run, 5819 passed, 0 failed, 5 skipped**, parity 282/296; `app_line_rewrite` 4/4.
+Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.

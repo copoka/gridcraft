@@ -779,3 +779,36 @@ unknown key/id refusal.
   formulas in `Calc::recalc_all` after a line edit, where the adapter patches the graph
   (`Calc::restructure`, §94–§95). That is the largest term left on the app's path; then the rest of
   `TASK.md`'s acceptance gaps.
+
+## 2026-12-14 — a line edit's recalculation takes the same patch as the room
+
+- **The gap the last section left.** The app's line commands narrowed their reference rewrite and
+  then ran `Calc::recalc_all`: the graph was resolved again from every formula, 345.7–469.8 ms at
+  80 000 formulas — the largest term of the command — while the adapter applied
+  `Calc::restructure` here since §94–§95.
+- **The fix.** `cmd::commit` hands the structural edits a command recorded (`Ctx::edits`, the same
+  list macros read) to `Calc::restructure`; the graph's keys and precedent areas move with the cells
+  and the rewritten references, and only what the line can change is calculated. `recalc_all` stays
+  the safety net: no edit or several (a multi-area delete, a copied block), a cut-move or a cell
+  shift, a sheet whose spill areas a line edit would move, and a table header rename
+  (`sync_headers` forces the whole pass, since the renamed structured references change formula
+  text outside the edit).
+- **Measured** (`crates/engine/tests/it/app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, 10 000 / 20 000 /
+  40 000 / 80 000 formulas): the command end to end is **19.5 / 45.6 / 94.3 / 190.3 ms** against
+  42.5 / 101.6 / 220.5 / 438.6 for the same edit through the wholesale walk and a whole
+  recalculation; the whole recalculation alone, which the command no longer pays, is
+  31.2 / 74.2 / 161.2 / 345.7 ms. The narrowed rewrite phase is unchanged (7.8 / 15.9 / 34.1 /
+  69.3 ms mid-line against 8.3 / 17.7 / 37.0 / 86.2), and the adapter's numbers hold
+  (`structural_recalc.rs`: insert patch 2.5 / 4.9 / 10.7 / 28.3 ms against
+  24.6 / 58.3 / 137.2 / 304.5 whole; delete 2.4 / 5.0 / 11.1 / 24.2 against
+  25.4 / 56.4 / 139.6 / 329.8).
+- **Correctness.** A new engine case runs six line commands on a spill-free sheet and asserts the
+  document is the wholesale walk's cell for cell, with fewer formulas evaluated than the sheet
+  holds; the same workbook with its dynamic array falls back to the wholesale pass and agrees. The
+  conformance case (the `.xlsx` commit as a third opinion), the §94 conformance case and the
+  sequence fuzz stay green.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`. The multi-area
+  delete and the move-columns command keep the wholesale pass; extending the patch to them is the
+  next step there if the measurements ask for it.
+- **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
+  `craft-libs` (#8139/#8201 still open).
