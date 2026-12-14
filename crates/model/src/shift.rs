@@ -509,7 +509,7 @@ impl Workbook {
         // PivotTable sources and control links) is [`Workbook::rewrite_references`]; the structural
         // rule adds the legacy array ranges and the Python literals that walker leaves out.
         let adjust_all = |host: &str, expr: Expr| edits.iter().fold(expr, |expr, edit| adjust::adjust(expr, host, target, edit));
-        self.rewrite_references_within(&|host, expr| adjust_all(host.name, expr), within);
+        self.rewrite_references_for_edits(target, edits, within);
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
         // too (a cut moves its arrays itself). A sheet with none is not walked, and the count is
         // read before the sheet is copied for writing.

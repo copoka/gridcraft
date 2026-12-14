@@ -23,6 +23,25 @@ pub const EQUATION_BUDGET_MESSAGE: &str = "This workbook has more equations than
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static REWRITE_FORMULAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REWRITE_FORMULAS_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many cell formulas the reference rewrites on this thread rewrote in place through the
+/// structural-edit path (see [`Workbook::rewrite_refs_many_visiting`]) since the last reset.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewrite_formulas_in_place() -> usize {
+    REWRITE_FORMULAS_IN_PLACE.with(std::cell::Cell::get)
+}
+
+/// Starts the in-place count again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_rewrite_formulas_in_place() {
+    REWRITE_FORMULAS_IN_PLACE.with(|count| count.set(0));
+}
+
+fn counted_in_place() {
+    #[cfg(any(test, feature = "test-support"))]
+    REWRITE_FORMULAS_IN_PLACE.with(|count| count.set(count.get() + 1));
 }
 
 /// How many cell formulas the reference rewrites on this thread have read since the last
@@ -546,6 +565,23 @@ impl Workbook {
     /// for the edit to strand (see [`Workbook::rewrite_refs_visiting`]). The store is walked once
     /// in cell order and the next hint is taken as it is met.
     pub fn rewrite_references_within(&mut self, f: &dyn Fn(RefHost<'_>, Expr) -> Expr, within: Option<&[Vec<CellRef>]>) {
+        self.rewrite_references_inner(f, None, within);
+    }
+
+    /// [`Workbook::rewrite_references_within`] for the structural reference edits, whose cell
+    /// formulas take the in-place adjustment: a hinted formula is cloned once and its references
+    /// adjusted in place, saving the second tree and the compare the generic closure pays.
+    pub(crate) fn rewrite_references_for_edits(&mut self, target: &str, edits: &[gridcraft_formula::adjust::Edit], within: Option<&[Vec<CellRef>]>) {
+        let adjust_all = |host: &str, expr: Expr| edits.iter().fold(expr, |expr, edit| gridcraft_formula::adjust::adjust(expr, host, target, edit));
+        self.rewrite_references_inner(&|host, expr| adjust_all(host.name, expr), Some((target, edits)), within);
+    }
+
+    fn rewrite_references_inner(
+        &mut self,
+        f: &dyn Fn(RefHost<'_>, Expr) -> Expr,
+        edits: Option<(&str, &[gridcraft_formula::adjust::Edit])>,
+        within: Option<&[Vec<CellRef>]>,
+    ) {
         let sheet_names: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
         for n in &mut self.names {
             let name = n.scope.and_then(|i| sheet_names.get(i)).map_or(NAME_HOST, String::as_str);
@@ -574,35 +610,39 @@ impl Workbook {
             // Worked out on the shared sheet; a list is copied only when something in it
             // changes, and a sheet nothing changes on stays shared with undo snapshots.
             let sh: &Sheet = shared;
-            let host = RefHost { sheet: Some(si), name: &sh.name };
+            let host_name = sh.name.clone();
+            let host = RefHost { sheet: Some(si), name: &host_name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
-            let cells: Vec<(gridcraft_core::CellRef, Formula)> = match within {
-                None => sh
-                    .cells
-                    .iter()
-                    .filter_map(|(c, cell)| {
-                        // Trees are compared, not printed text: a formula the edit leaves alone keeps
-                        // its stored text, even text that isn't canonical, and isn't printed.
-                        let old = cell.formula.as_ref()?;
-                        counted(1);
-                        let new = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))??;
-                        Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
-                    })
-                    .collect(),
-                // Only the formulas the caller's index names, looked up one by one: the walk over
-                // the store would read every non-formula cell to find them. A hinted cell that
-                // does not hold a formula is skipped.
-                Some(per_sheet) => {
-                    let mut cells = Vec::new();
-                    for &c in per_sheet.get(si).into_iter().flatten() {
-                        let Some(old) = sh.cells.get(c).and_then(|cell| cell.formula.as_ref()) else { continue };
-                        counted(1);
-                        let Some(new) = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e)).flatten() else { continue };
-                        cells.push((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }));
+            // A formula the edits change, rewritten from its old one: the structural edits adjust
+            // a single owned copy in place, every other edit picks its closure.
+            let rewrite_cell = |old: &Formula| -> Option<Formula> {
+                counted(1);
+                let new = match edits {
+                    Some((target, edits)) => {
+                        counted_in_place();
+                        old.with_expr(|e| {
+                            let mut copy = e.clone();
+                            let mut changed = false;
+                            for edit in edits {
+                                changed |= gridcraft_formula::adjust::adjust_in_place(&mut copy, &host_name, target, edit);
+                            }
+                            changed.then_some(copy)
+                        })?
                     }
-                    cells
-                }
+                    // Trees are compared, not printed text: a formula the edit leaves alone keeps
+                    // its stored text, even text that isn't canonical, and isn't printed.
+                    None => old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e))?,
+                }?;
+                Some(Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) })
+            };
+            let hinted: &[CellRef] = within.and_then(|per_sheet| per_sheet.get(si)).map_or(&[], Vec::as_slice);
+            let cells: Vec<(CellRef, Formula)> = match within {
+                None => sh.cells.iter().filter_map(|(c, cell)| Some((c, rewrite_cell(cell.formula.as_ref()?)?))).collect(),
+                // The hinted cells are rewritten in place below, on the sheet the first change
+                // copies: a formula the index named is looked up once to find its new tree and
+                // stored in the same walk, without an intermediate list or a second lookup.
+                Some(_) => Vec::new(),
             };
             let cond_formats = sh.cond_formats.iter().any(|cf| cf.rule.formulas().into_iter().any(|t| changes(t))).then(|| {
                 let mut v = sh.cond_formats.clone();
@@ -684,22 +724,54 @@ impl Workbook {
                 });
                 v
             });
-            if cells.is_empty()
-                && cond_formats.is_none()
-                && validations.is_none()
-                && charts.is_none()
-                && sparklines.is_none()
-                && pivots.is_none()
-                && controls.is_none()
-            {
-                continue;
+            let features =
+                cond_formats.is_some() || validations.is_some() || charts.is_some() || sparklines.is_some() || pivots.is_some() || controls.is_some();
+            // The sheet is copied only when something in it changes. A hinted rewrite computes the
+            // first changed formula before copying and then updates the sheet in place, so a sheet
+            // whose hinted formulas all keep their references stays shared.
+            let mut copied: Option<&mut Sheet> = None;
+            if within.is_some() {
+                let mut first = None;
+                for (i, &c) in hinted.iter().enumerate() {
+                    let next = {
+                        let Some(old) = sh.cells.get(c).and_then(|cell| cell.formula.as_ref()) else { continue };
+                        rewrite_cell(old)
+                    };
+                    if let Some(formula) = next {
+                        first = Some((i, c, formula));
+                        break;
+                    }
+                }
+                if let Some((i, c, formula)) = first {
+                    let sh = Arc::make_mut(shared);
+                    sh.cells.update(c, |cell| cell.formula = Some(Arc::new(formula)));
+                    for &c in &hinted[i + 1..] {
+                        sh.cells.update(c, |cell| {
+                            let next = {
+                                let Some(old) = cell.formula.as_ref() else { return };
+                                rewrite_cell(old)
+                            };
+                            if let Some(formula) = next {
+                                cell.formula = Some(Arc::new(formula));
+                            }
+                        });
+                    }
+                    copied = Some(sh);
+                }
+            } else if !cells.is_empty() {
+                let sh = Arc::make_mut(shared);
+                for (c, formula) in cells {
+                    // The rewritten formula keeps the array flag and the Python code, so the store's
+                    // derived counts stay exact instead of becoming unknown.
+                    sh.cells.update(c, |cell| cell.formula = Some(Arc::new(formula)));
+                }
+                copied = Some(sh);
             }
-            let sh = Arc::make_mut(shared);
-            for (c, formula) in cells {
-                // The rewritten formula keeps the array flag and the Python code, so the store's
-                // derived counts stay exact instead of becoming unknown.
-                sh.cells.update(c, |cell| cell.formula = Some(Arc::new(formula)));
-            }
+            let sh = match copied {
+                Some(sh) => sh,
+                None if features => Arc::make_mut(shared),
+                None => continue,
+            };
             if let Some(v) = cond_formats {
                 sh.cond_formats = v;
             }
@@ -1073,6 +1145,39 @@ mod tests {
         assert_eq!(wb.sheets.get(3).and_then(|s| s.validations.first()).map(|v| v.f1.as_str()), Some("=Data!A1>0"));
         let f = wb.sheets.get(1).and_then(|s| s.cell(gridcraft_core::CellRef::new(0, 0))).and_then(|c| c.formula.clone()).ok_or("formula")?;
         assert_eq!(f.text, "Data!A1+1");
+        Ok(())
+    }
+
+    /// A narrowed rewrite leaves a sheet shared when the formulas its plan names keep every
+    /// reference (a dynamic one the edit does not reach), and copies it when one moves in place.
+    #[test]
+    fn a_hinted_rewrite_copies_only_when_a_named_formula_changes() -> Result<(), Box<dyn std::error::Error>> {
+        use gridcraft_formula::adjust::{Axis, Edit};
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            sheet.cells.set(gridcraft_core::CellRef::new(0, 0), crate::Cell::value(gridcraft_core::Value::Number(1.0)));
+            let at = gridcraft_core::CellRef::parse("C1").ok_or("a cell")?;
+            sheet.set_cell(
+                at,
+                crate::Cell { value: gridcraft_core::Value::Empty, formula: Some(Arc::new(Formula::new("=A1"))), ..Default::default() },
+            );
+        }
+        let snapshot = wb.clone();
+        let hints = vec![vec![gridcraft_core::CellRef::parse("C1").ok_or("a cell")?]];
+        let below = Edit::Insert { axis: Axis::Rows, at: 4, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_in_place();
+        wb.rewrite_refs_many_visiting("Data", &[below], &hints)?;
+        assert!(Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "an untouched sheet stays shared");
+        assert_eq!(rewrite_formulas_read(), 1, "the named formula was read");
+        assert_eq!(rewrite_formulas_in_place(), 1, "and adjusted in place");
+        let above = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
+        wb.rewrite_refs_many_visiting("Data", &[above], &hints)?;
+        assert!(!Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "a moved formula copies the sheet");
+        let text = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(0, 2))).and_then(|c| c.formula.clone()).ok_or("formula")?;
+        assert_eq!(text.text.as_str(), "A2");
         Ok(())
     }
 

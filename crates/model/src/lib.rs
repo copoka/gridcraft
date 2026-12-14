@@ -38,7 +38,7 @@ pub use workbook::{
 };
 
 #[cfg(any(test, feature = "test-support"))]
-pub use workbook::{reset_rewrite_formulas_read, rewrite_formulas_read};
+pub use workbook::{reset_rewrite_formulas_in_place, reset_rewrite_formulas_read, rewrite_formulas_in_place, rewrite_formulas_read};
 
 /// Font used for new workbooks. Only a name: renderers substitute an available open font
 /// (e.g. the metric-compatible Carlito) when it isn't installed.

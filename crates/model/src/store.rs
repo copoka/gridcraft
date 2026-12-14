@@ -138,10 +138,18 @@ impl CellStore {
     /// The stored cell's mutable slot, copying the band when it is shared.
     fn cell_mut(&mut self, c: CellRef) -> Option<&mut Cell> {
         let band = self.bands.get_mut(&(c.row / BAND))?;
-        if !band.rows.get(&c.row).is_some_and(|r| r.contains_key(&c.col)) {
-            return None;
+        // An unshared band (the common case once an edit has touched it) is looked up once; a
+        // shared one is checked first so a missing cell does not copy it.
+        if Arc::strong_count(band) == 1 {
+            let unique = Arc::get_mut(band)?;
+            unique.rows.get_mut(&c.row)?.get_mut(&c.col)
+        } else {
+            if !band.rows.get(&c.row).is_some_and(|r| r.contains_key(&c.col)) {
+                return None;
+            }
+            let unique = Arc::make_mut(band);
+            unique.rows.get_mut(&c.row)?.get_mut(&c.col)
         }
-        Arc::make_mut(band).rows.get_mut(&c.row)?.get_mut(&c.col)
     }
     /// Stores a cell; a default (empty, unstyled) cell is removed instead.
     pub fn set(&mut self, c: CellRef, cell: Cell) {

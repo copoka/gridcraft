@@ -298,7 +298,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let source = RangeRef::cols(moved_from, moved_from + count - 1);
     // The graph names the formulas the block move can change; one rewrite adjusts them for the
     // move's three steps at once, where the command used to walk every formula three times.
+    let prof = !cfg!(target_arch = "wasm32") && std::env::var_os("GRIDCRAFT_PROFILE").is_some();
+    let tp = prof.then(super::wall_clock);
     let plan = column_move_plan(s, sheet, from, count, final_start);
+    if let Some(tp) = tp {
+        eprintln!("moveColumns: plan {:.1} ms", super::wall_clock().saturating_sub(tp).as_secs_f64() * 1000.0);
+    }
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
@@ -366,7 +371,11 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         // One pass adjusts every reference for the make-room, move and close steps at once; the
         // graph's plan names the cell formulas the move can change, and the rest keep their text
         // (their cells move, their references with them).
+        let tr = prof.then(super::wall_clock);
         rewrite_narrowed(cx, &name, &[Edit::MoveColumns { from, count, before }], plan.as_deref())?;
+        if let Some(tr) = tr {
+            eprintln!("moveColumns: rewrite {:.1} ms", super::wall_clock().saturating_sub(tr).as_secs_f64() * 1000.0);
+        }
         *cx.sel = crate::Selection {
             active: CellRef::new(active_row, final_start),
             anchor: CellRef::new(active_row, final_start),

@@ -1389,9 +1389,13 @@ pub(crate) mod tests {
         calc.recalc_all(&mut wb);
         // B:C laid down before F: the block and the columns it displaces are B..E. E1 moves to
         // C1, the dynamic formula and the spanning reader stay, D1 (reading A) is not renamed.
+        super::graph::take_range_entries();
         let plan = calc.column_move_plan(&wb, 0, 1, 2, 3);
         assert_eq!(plan[0], vec![at("C1"), at("G1"), at("H1")]);
         assert_eq!(plan[1], vec![at("A1")], "a reader of another sheet keeps its key");
+        // The plan reads only the single-cell precedent entries of the columns the move touches:
+        // one column (B) with one row entry. It does not scan the index (A1 and A2 are untouched).
+        assert_eq!(super::graph::take_range_entries(), 1, "the column move's plan visits only the window's columns");
         // A move right of every reference reaches no cell formula but the dynamic one.
         let plan = calc.column_move_plan(&wb, 0, 10, 1, 12);
         assert_eq!(plan[0], vec![at("H1")], "only a dynamic formula is always named");

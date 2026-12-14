@@ -2,7 +2,7 @@ use super::RangeRef;
 use crate::eval::Area;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_formula::adjust::{Axis, map_index, map_span};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// A fast, non-cryptographic hasher for cell keys (FxHash-style multiply-rotate).
@@ -34,6 +34,23 @@ pub(super) type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefau
 pub(super) type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 pub type Key = (usize, CellRef);
+
+// Entries of the single-cell precedent index a range query visited, so a test can hold that a
+// narrow plan reads only its columns instead of scanning the index.
+#[cfg(test)]
+thread_local! {
+    static RANGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_range_entries() -> usize {
+    RANGE_ENTRIES.with(|entries| entries.replace(0))
+}
+
+fn note_entry() {
+    #[cfg(test)]
+    RANGE_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Node {
@@ -267,8 +284,9 @@ pub(super) struct Taken {
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub(super) nodes: HashMap<Key, Node>,
-    /// single cell → dependents
-    cell_deps: HashMap<Key, HashSet<Key>>,
+    /// (sheet, col) → row → dependents of single-cell precedents: a point lookup is two map
+    /// lookups, and a range query over whole columns reaches only the columns it names.
+    cell_deps: HashMap<(usize, u32), BTreeMap<u32, HashSet<Key>>>,
     /// (sheet, col) → row intervals of the ranges (up to `WIDE` columns) that cover the column
     col_deps: HashMap<(usize, u32), Intervals<Key>>,
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
@@ -323,8 +341,8 @@ impl Graph {
             self.note_end(area.sheet, area.range);
         }
         let (cells, cols, wide) = Self::entries(&node.areas);
-        for c in cells {
-            self.cell_deps.entry(c).or_default().insert(k);
+        for (sheet, cell) in cells {
+            self.cell_deps.entry((sheet, cell.col)).or_default().entry(cell.row).or_default().insert(k);
         }
         for (s, c, r0, r1) in cols {
             self.col_deps.entry((s, c)).or_default().insert(r0, r1, k);
@@ -343,12 +361,22 @@ impl Graph {
     pub(super) fn remove(&mut self, k: Key) {
         let Some(old) = self.nodes.remove(&k) else { return };
         let (cells, cols, wide) = Self::entries(&old.areas);
-        for c in cells {
-            if let Some(v) = self.cell_deps.get_mut(&c) {
-                v.remove(&k);
-                if v.is_empty() {
-                    self.cell_deps.remove(&c);
+        for (sheet, cell) in cells {
+            let key = (sheet, cell.col);
+            let mut drop_col = false;
+            if let Some(rows) = self.cell_deps.get_mut(&key) {
+                let mut drop_row = false;
+                if let Some(v) = rows.get_mut(&cell.row) {
+                    v.remove(&k);
+                    drop_row = v.is_empty();
                 }
+                if drop_row {
+                    rows.remove(&cell.row);
+                }
+                drop_col = rows.is_empty();
+            }
+            if drop_col {
+                self.cell_deps.remove(&key);
             }
         }
         for (s, c, r0, r1) in cols {
@@ -418,7 +446,7 @@ impl Graph {
 
     /// Formulas that read cell `c` of `sheet`.
     pub fn dependents(&self, sheet: usize, c: CellRef, out: &mut Vec<Key>) {
-        if let Some(v) = self.cell_deps.get(&(sheet, c)) {
+        if let Some(v) = self.cell_deps.get(&(sheet, c.col)).and_then(|rows| rows.get(&c.row)) {
             out.extend(v.iter().copied());
         }
         if let Some(v) = self.col_deps.get(&(sheet, c.col)) {
@@ -438,7 +466,7 @@ impl Graph {
     /// then lists those formulas once, instead of once per cell (which squared the work). The
     /// graph must not change while `taken` is in use.
     pub(super) fn dependents_untaken(&self, sheet: usize, c: CellRef, taken: &mut Taken, out: &mut Vec<Key>) {
-        if let Some(v) = self.cell_deps.get(&(sheet, c)) {
+        if let Some(v) = self.cell_deps.get(&(sheet, c.col)).and_then(|rows| rows.get(&c.row)) {
             out.extend(v.iter().copied());
         }
         if let Some(v) = self.col_deps.get(&(sheet, c.col)) {
@@ -467,20 +495,28 @@ impl Graph {
     /// [`Graph::dependents_of_range`] feeding a sink instead of collecting: a line's plan carries
     /// each key into its sheet's list as it comes, without an intermediate list of every hit.
     pub(super) fn dependents_of_range_with(&self, sheet: usize, range: RangeRef, out: &mut dyn FnMut(Key)) {
-        if range.count() <= 4096 {
-            for c in range.iter() {
-                if let Some(v) = self.cell_deps.get(&(sheet, c)) {
-                    v.iter().copied().for_each(&mut *out);
+        let (r0, r1) = (range.start.row, range.end.row);
+        // Single-cell precedents live under their column and row: a narrow range reads only its
+        // columns, and a column-wide range over the whole sheet reads only the columns that exist.
+        if (range.width() as usize) <= self.cell_deps.len() {
+            for col in range.start.col..=range.end.col {
+                if let Some(rows) = self.cell_deps.get(&(sheet, col)) {
+                    for (_, v) in rows.range(r0..=r1) {
+                        note_entry();
+                        v.iter().copied().for_each(&mut *out);
+                    }
                 }
             }
         } else {
-            for ((s, c), v) in &self.cell_deps {
-                if *s == sheet && range.contains(*c) {
-                    v.iter().copied().for_each(&mut *out);
+            for ((s, col), rows) in &self.cell_deps {
+                if *s == sheet && range.start.col <= *col && *col <= range.end.col {
+                    for (_, v) in rows.range(r0..=r1) {
+                        note_entry();
+                        v.iter().copied().for_each(&mut *out);
+                    }
                 }
             }
         }
-        let (r0, r1) = (range.start.row, range.end.row);
         if (range.width() as usize) <= self.col_deps.len() {
             for col in range.start.col..=range.end.col {
                 if let Some(v) = self.col_deps.get(&(sheet, col)) {
@@ -665,6 +701,14 @@ fn key_changes(shift: &Shift, k: Key) -> bool {
     }
 }
 
+/// Where the row of a single-cell precedent moved; the column axis and other sheets leave it alone.
+fn map_row(shift: &Shift, sheet: usize, row: u32) -> Option<u32> {
+    match shift {
+        Shift::Lines { sheet: edited, axis: Axis::Rows, areas, insert } if *edited == sheet => map_lines(row, areas, *insert, MAX_ROWS),
+        _ => Some(row),
+    }
+}
+
 /// Where the column of a range index moved; the row axis leaves it alone.
 fn map_col(shift: &Shift, sheet: usize, col: u32) -> Option<u32> {
     match shift {
@@ -830,20 +874,10 @@ impl Graph {
         }
         self.apply_ends(shift, ends);
 
-        // Cell precedents: the key moves with its cell, the dependent keys with their formulas.
+        // Cell precedents: the column and row keys move with their cell, the dependent keys with
+        // their formulas.
         let mut scratch: Vec<Key> = Vec::new();
-        let moving = take_where(&mut self.cell_deps, |k| key_changes(shift, *k));
-        for set in self.cell_deps.values_mut() {
-            remap_set(set, shift, &dropped, &mut scratch);
-        }
-        for ((sheet, cell), mut set) in moving {
-            let Some(new_sheet) = map_sheet(shift, sheet) else { continue };
-            let Some(new_cell) = map_cell(shift, sheet, cell) else { continue };
-            remap_set(&mut set, shift, &dropped, &mut scratch);
-            if !set.is_empty() {
-                self.cell_deps.insert((new_sheet, new_cell), set);
-            }
-        }
+        self.restructure_cell_deps(shift, &dropped, &mut scratch);
 
         // Column intervals: a column key moves only on a column edit; the rows of every interval
         // and every dependent on the edited sheet move either way.
@@ -925,6 +959,35 @@ impl Graph {
         self.unsettled_wide = self.wide_deps.keys().copied().collect();
         self.settle();
         moved
+    }
+
+    /// Moves the single-cell precedent index for `shift`: each column's row map is carried whole,
+    /// and an entry whose column and row keep their seat only has its dependent sets remapped.
+    fn restructure_cell_deps(&mut self, shift: &Shift, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+        let cell_deps = std::mem::take(&mut self.cell_deps);
+        for ((sheet, col), rows) in cell_deps {
+            let row_axis = matches!(shift, Shift::Lines { sheet: edited, axis: Axis::Rows, .. } if *edited == sheet);
+            let same_column = map_sheet(shift, sheet) == Some(sheet) && map_col(shift, sheet, col) == Some(col) && !row_axis;
+            if same_column {
+                let mut rows = rows;
+                rows.retain(|_, set| {
+                    remap_set(set, shift, dropped, scratch);
+                    !set.is_empty()
+                });
+                if !rows.is_empty() {
+                    self.cell_deps.insert((sheet, col), rows);
+                }
+                continue;
+            }
+            let (Some(new_sheet), Some(new_col)) = (map_sheet(shift, sheet), map_col(shift, sheet, col)) else { continue };
+            for (row, mut set) in rows {
+                let Some(new_row) = map_row(shift, sheet, row) else { continue };
+                remap_set(&mut set, shift, dropped, scratch);
+                if !set.is_empty() {
+                    self.cell_deps.entry((new_sheet, new_col)).or_default().entry(new_row).or_default().extend(set);
+                }
+            }
+        }
     }
 }
 

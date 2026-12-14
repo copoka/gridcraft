@@ -166,8 +166,10 @@ fn app_recalc(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
 fn app_recalc_args_read(wb: &Workbook, command: &str, args: serde_json::Value) -> (Workbook, usize, usize) {
     let mut s = session(wb);
     gridcraft_model::reset_rewrite_formulas_read();
+    gridcraft_model::reset_rewrite_formulas_in_place();
     s.execute(command, args).expect("the command");
     let read = gridcraft_model::rewrite_formulas_read();
+    assert_eq!(gridcraft_model::rewrite_formulas_in_place(), read, "{command}: the structural rewrite adjusts every formula it reads in place");
     let d = s.doc().expect("a document");
     ((*d.wb).clone(), d.calc.last_recalc_cells, read)
 }
@@ -494,13 +496,16 @@ impl Structural {
 
 /// What one structural command pays: the command end to end, the same edit through the wholesale
 /// walk and a whole recalculation, the whole recalculation alone (the term the command no longer
-/// pays), and the formulas the command's recalculation evaluated.
+/// pays), the formulas the command's recalculation evaluated, and — for a column move — the two
+/// phases left in the command's edit: the graph's plan and the narrowed rewrite.
 struct Paid {
     command: Duration,
     wholesale: Duration,
     recalc: Duration,
     evaluated: usize,
     read: usize,
+    plan: Duration,
+    rewrite: Duration,
 }
 
 fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
@@ -516,9 +521,14 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             Structural::MoveColumns => "sheet.moveColumns",
         };
         gridcraft_model::reset_rewrite_formulas_read();
+        gridcraft_model::reset_rewrite_formulas_in_place();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
         let read = gridcraft_model::rewrite_formulas_read();
+        if matches!(kind, Structural::MoveColumns) {
+            assert_eq!(gridcraft_model::rewrite_formulas_in_place(), read, "the column move's rewrite adjusts every formula it reads in place");
+            assert!(read > 0, "the column move reaches formulas");
+        }
         let d = s.doc().expect("a document");
         (started.elapsed(), d.calc.last_recalc_cells, read, (*d.wb).clone())
     };
@@ -547,7 +557,42 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     let recalc = recalculation();
     before();
     let wholesale = before();
-    Paid { command, wholesale, recalc, evaluated, read }
+    // The column move's remaining edit terms, each timed on its own: the graph's plan over the
+    // editable workbook, and the narrowed rewrite on the moved cells with that plan.
+    let (plan, rewrite) = match kind {
+        Structural::Areas => (Duration::ZERO, Duration::ZERO),
+        Structural::MoveColumns => {
+            let mut calc = Calc::new();
+            calc.recalc_all(&mut workbook.clone());
+            let time_plan = || {
+                let started = Instant::now();
+                let plan = calc.column_move_plan(workbook, 0, 1, 2, 6);
+                (started.elapsed(), plan)
+            };
+            time_plan();
+            let (plan, hints) = time_plan();
+            let moved = || {
+                let mut wb = workbook.clone();
+                if let Some(sheet) = wb.sheet_mut(0) {
+                    sheet.cells.move_cols(1, 2, 6);
+                }
+                wb
+            };
+            let time_rewrite = || {
+                let mut wb = moved();
+                let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
+                gridcraft_model::reset_rewrite_formulas_read();
+                let started = Instant::now();
+                wb.rewrite_refs_many_visiting("Data", std::slice::from_ref(&edit), &hints).expect("the planned rewrite");
+                (started.elapsed(), gridcraft_model::rewrite_formulas_read())
+            };
+            time_rewrite();
+            let (rewrite, read) = time_rewrite();
+            assert_eq!(read, hints[0].len(), "the rewrite reads the formulas the plan names");
+            (plan, rewrite)
+        }
+    };
+    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite }
 }
 
 #[test]
@@ -564,7 +609,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
             eprintln!(
                 "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
                  wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
-                 evaluated, the rewrite read {} formulas)",
+                 evaluated, the rewrite read {} formulas; plan {:.1} ms, rewrite {:.1} ms)",
                 rows,
                 total,
                 kind.name(),
@@ -574,6 +619,8 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 p.evaluated,
                 total,
                 p.read,
+                ms(p.plan),
+                ms(p.rewrite),
             );
             // Both structural commands rewrite only the formulas they reach now.
             assert!(

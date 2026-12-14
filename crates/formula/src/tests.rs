@@ -1,5 +1,5 @@
 use super::*;
-use crate::adjust::{Axis, Edit, adjust, rename_sheet, shift_relative, transpose_relative};
+use crate::adjust::{Axis, Edit, adjust, adjust_in_place, rename_sheet, shift_relative, transpose_relative};
 
 fn rt(src: &str) -> String {
     match parse(src) {
@@ -496,6 +496,11 @@ fn longest_flat_chains_clone_compare_walk_and_adjust_without_deep_recursion() ->
         let ins = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
         let moved = print(&adjust(e.clone(), "S", "S", &ins));
         assert_eq!(moved, (2..=1001).map(|r| format!("A{r}")).collect::<Vec<_>>().join("+"));
+        // The in-place form follows the same left spine without recursing and reports the change.
+        let mut in_place = e.clone();
+        assert!(adjust_in_place(&mut in_place, "S", "S", &ins));
+        assert_eq!(print(&in_place), moved);
+        assert!(!adjust_in_place(&mut in_place, "S", "S", &Edit::Insert { axis: Axis::Rows, at: 0, count: 0 }));
         assert_eq!(print(&shift_relative(e, 0, 1)), (1..=1000).map(|r| format!("B{r}")).collect::<Vec<_>>().join("+"));
         Ok::<(), crate::ParseError>(())
     })?;

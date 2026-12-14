@@ -210,6 +210,66 @@ pub fn adjust_if_changed(e: &Expr, host: &str, target: &str, edit: &Edit) -> Opt
     changes(e, host, target, edit).then(|| adjust(e.clone(), host, target, edit))
 }
 
+/// [`adjust`] in place on an owned tree: transforms every reference of `e` for `edit` the way
+/// `adjust(e, ...)` would and answers whether any reference changed. A caller holding a tree it
+/// already owns avoids the closure dispatch, the second tree and the compare `adjust_if_changed`
+/// would pay; a chain of operators is followed without recursing on its left spine.
+pub fn adjust_in_place(e: &mut Expr, host: &str, target: &str, edit: &Edit) -> bool {
+    let mut changed = false;
+    let mut node = &mut *e;
+    loop {
+        match node {
+            Expr::Binary(_, a, b) => {
+                changed |= adjust_in_place(b, host, target, edit);
+                node = &mut **a;
+            }
+            Expr::Unary(_, inner) | Expr::Paren(inner) => node = &mut **inner,
+            Expr::Array(rows) => {
+                for row in rows {
+                    for x in row {
+                        changed |= adjust_in_place(x, host, target, edit);
+                    }
+                }
+                return changed;
+            }
+            Expr::Call(_, args) => {
+                for arg in args {
+                    changed |= adjust_in_place(arg, host, target, edit);
+                }
+                return changed;
+            }
+            Expr::Invoke(callee, args) => {
+                changed |= adjust_in_place(callee, host, target, edit);
+                for arg in args {
+                    changed |= adjust_in_place(arg, host, target, edit);
+                }
+                return changed;
+            }
+            Expr::Ref(r) => {
+                if !on_target(r, host, target) {
+                    return changed;
+                }
+                let next = adjust_ref(r.clone(), edit);
+                return match next {
+                    Some(new) => {
+                        if new != *r {
+                            *r = new;
+                            true
+                        } else {
+                            changed
+                        }
+                    }
+                    None => {
+                        *node = Expr::Error(CellError::Ref);
+                        true
+                    }
+                };
+            }
+            _ => return changed,
+        }
+    }
+}
+
 /// New position of an index after an insert (`None` never) or delete (`None` = deleted).
 ///
 /// Public so that a dependency graph can follow the same edit as the formulas: a graph that maps
