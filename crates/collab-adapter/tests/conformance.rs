@@ -8,8 +8,8 @@ use gridcraft_collab_adapter::{
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Anchor, AnchorMode, Cell, CellPicture, Chart, ChartKind, Font, Formula, LegendPos, PivotTable, Preserved, PreservedPart, PreservedXml, PyCode,
-    Series, Style, Table, TableColumn, TotalsFn, Workbook,
+    Anchor, AnchorMode, Cell, CellPicture, CfRule, Chart, ChartKind, CondFormat, Font, Formula, LegendPos, Orientation, PivotTable, Preserved,
+    PreservedPart, PreservedXml, PyCode, Series, Style, Table, TableColumn, TotalsFn, Validation, ValidationKind, Workbook,
 };
 use std::sync::Arc;
 
@@ -666,6 +666,139 @@ fn a_commit_round_trips_values_formulas_merges_and_sheet_keys() {
     assert_eq!(joiner.value(key(0), "A1"), Some(Value::Number(42.0)));
     assert_eq!(joiner.value(key(0), "B1"), Some(Value::Number(84.0)), "the formula recalculates");
     assert_eq!(joiner.workbook().sheet(0).map(|sheet| sheet.merges.clone()), Some(vec![address("C1:D1")]));
+}
+
+/// A workbook with the modelled features a commit has to carry: a bold header row, a table, a
+/// chart, a pivot, a conditional format, a list validation and print settings.
+fn rich_workbook() -> Workbook {
+    let mut workbook = Workbook::new();
+    let bold = Style { font: Font { bold: true, ..Font::default() }, ..Style::default() };
+    let bold_id = workbook.styles.intern(bold.clone());
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        for (col, name) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            sheet.cells.set(CellRef::new(0, col as u32), Cell::styled(Value::text(name), bold_id));
+        }
+        for (offset, (a, b, c)) in [(10.0, 1.0, 100.0), (20.0, 2.0, 200.0), (30.0, 3.0, 300.0), (40.0, 4.0, 400.0)].into_iter().enumerate() {
+            let row = offset as u32 + 1;
+            sheet.cells.set(CellRef::new(row, 0), Cell::value(Value::Number(a)));
+            sheet.cells.set(CellRef::new(row, 1), Cell::value(Value::Number(b)));
+            sheet.cells.set(CellRef::new(row, 2), Cell::value(Value::Number(c)));
+        }
+        sheet.tables.push(table());
+        sheet.charts.push(chart(1, "F2", AnchorMode::MoveAndSize, 320.0, 200.0));
+        sheet.pivots.push(PivotTable {
+            id: 1,
+            name: "PivotTable1".into(),
+            source: "Sheet1!$A$1:$C$5".into(),
+            anchor: at("H1"),
+            last_range: Some(address("H1:J6")),
+            ..Default::default()
+        });
+        sheet.cond_formats.push(CondFormat {
+            ranges: vec![address("B2:B5")],
+            rule: CfRule::Expression { formula: "B2>2".into(), style: Box::new(bold.clone()) },
+            priority: 1,
+            stop_if_true: false,
+        });
+        sheet.validations.push(Validation {
+            ranges: vec![address("C2:C5")],
+            kind: ValidationKind::List,
+            f1: "\"low,high\"".into(),
+            ..Default::default()
+        });
+        sheet.print.orientation = Orientation::Landscape;
+        sheet.print.paper = "A4".into();
+        sheet.print.print_area = Some(address("A1:C5"));
+        sheet.print.title_rows = Some((0, 0));
+        sheet.print.header = "&CPage &P of &N".into();
+        sheet.print.footer = "GridCraft".into();
+    }
+
+    workbook
+}
+
+/// TASK §6: the commit carries the workbook's modelled features, not just its values. A room that
+/// has a table, a chart, a pivot, conditional formatting, validation, a styled cell and print
+/// settings hands all of them to the next process through the same `.xlsx` the cabinet stores.
+fn assert_rich_features_survive(workbook: &Workbook) {
+    let sheet = workbook.sheet(0).expect("a sheet");
+    let styled = sheet.cell(at("A1")).expect("A1").style;
+    assert!(workbook.styles.get(styled).font.bold, "the cell's bold style survives");
+
+    assert_eq!(sheet.tables.len(), 1, "the table survives");
+    assert_eq!(sheet.tables[0].name, "Table1");
+    assert_eq!(sheet.tables[0].range, address("A1:C5"));
+    assert_eq!(sheet.tables[0].style, "TableStyleMedium2");
+    assert_eq!(sheet.tables[0].columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Beta", "Gamma"]);
+
+    assert_eq!(sheet.charts.len(), 1, "the chart survives");
+    assert_eq!(sheet.charts[0].kind, ChartKind::ColumnClustered);
+    assert_eq!(sheet.charts[0].anchor.cell, at("F2"));
+    assert_eq!(sheet.charts[0].series[0].values, "Sheet1!$A$1:$A$5");
+
+    assert_eq!(sheet.pivots.len(), 1, "the pivot survives");
+    assert_eq!(sheet.pivots[0].name, "PivotTable1");
+    assert_eq!(sheet.pivots[0].source, "Sheet1!$A$1:$C$5");
+    assert_eq!(sheet.pivots[0].anchor, at("H1"));
+    assert_eq!(sheet.pivots[0].last_range, Some(address("H1:J6")));
+
+    assert_page_features_survive(sheet);
+}
+
+fn assert_page_features_survive(sheet: &gridcraft_model::Sheet) {
+    assert_eq!(sheet.cond_formats.len(), 1, "the conditional format survives");
+    assert_eq!(sheet.cond_formats[0].ranges, vec![address("B2:B5")]);
+    match &sheet.cond_formats[0].rule {
+        CfRule::Expression { formula, style } => {
+            assert_eq!(formula, "B2>2");
+            assert!(style.font.bold);
+        }
+        other => panic!("the rule changed shape: {other:?}"),
+    }
+
+    assert_eq!(sheet.validations.len(), 1, "the data validation survives");
+    assert_eq!(sheet.validations[0].ranges, vec![address("C2:C5")]);
+    assert_eq!(sheet.validations[0].kind, ValidationKind::List);
+    assert_eq!(sheet.validations[0].f1, "\"low,high\"");
+
+    assert_eq!(sheet.print.orientation, Orientation::Landscape, "the page setup survives");
+    assert_eq!(sheet.print.paper, "A4");
+    assert_eq!(sheet.print.print_area, Some(address("A1:C5")));
+    assert_eq!(sheet.print.title_rows, Some((0, 0)));
+    assert_eq!(sheet.print.header, "&CPage &P of &N");
+    assert_eq!(sheet.print.footer, "GridCraft");
+}
+
+#[test]
+fn a_commit_keeps_styles_tables_charts_pivots_and_print_settings() {
+    let ann = Replica::new("ann", Role::Edit, rich_workbook());
+    let saved = ann.commit().expect("the rich workbook saves as .xlsx");
+    let joiner = Replica::from_commit("cat", Role::Edit, saved).expect("the snapshot opens");
+    assert_rich_features_survive(joiner.workbook());
+}
+
+/// TASK §2: a change set carries the operations, not the workbook. A single cell stays a small
+/// message even when the document it belongs to is large enough that a whole-file set would show.
+#[test]
+fn one_cell_change_set_is_not_the_workbook() {
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.sheet_mut(0).expect("a sheet");
+        for row in 0..500u32 {
+            for col in 0..5u32 {
+                sheet.cells.set(CellRef::new(row, col), Cell::value(Value::Number(f64::from(row * 5 + col))));
+            }
+        }
+    }
+    let mut ann = Replica::new("ann", Role::Edit, workbook);
+    let change = ann.author(vec![cell(0, "A1", "7")]).expect("the author commits");
+    let wire = serde_json::to_string(&change).expect("serialise");
+    let saved = ann.commit().expect("the workbook saves");
+
+    assert_eq!(change.ops.len(), 1, "one edit is one operation");
+    assert!(wire.len() < 4_096, "one cell's change set stays a small message: {} bytes", wire.len());
+    assert!(wire.len() < saved.bytes.len(), "the set ({} bytes) is not the workbook ({} bytes)", wire.len(), saved.bytes.len());
 }
 
 #[test]
@@ -1910,4 +2043,38 @@ fn a_structural_set_follows_the_graph_and_the_commit_agrees() {
 
     assert_commit_agrees(&ann, &bob, "every set so far");
     assert_eq!(ann.value(key(0), "A1"), bob.value(key(0), "A1"));
+}
+
+/// TASK §8: two or three clients edit different cells of one book at once and all read the same
+/// values. The ordered session delivers each set to the others before the next author writes.
+#[test]
+fn three_clients_edit_different_cells_and_converge() {
+    let mut session = Session::new(["ann", "bob", "cara"], Workbook::new());
+    session.author("ann", vec![cell(0, "A1", "1")]);
+    session.author("bob", vec![cell(0, "B2", "=A1*2")]);
+    session.author("cara", vec![cell(0, "C3", "=SUM(A1:B2)")]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        assert_eq!(peer.version(), 3);
+        assert_eq!(peer.value(key(0), "A1"), Some(Value::Number(1.0)), "{} reads ann's cell", peer.actor());
+        assert_eq!(peer.value(key(0), "B2"), Some(Value::Number(2.0)), "{} reads bob's formula", peer.actor());
+        assert_eq!(peer.value(key(0), "C3"), Some(Value::Number(3.0)), "{} reads cara's formula over both", peer.actor());
+    }
+}
+
+/// TASK §2: two users change the same cell. The ordered last write wins on every replica, and the
+/// earlier writer's undo is refused rather than silently dropping the peer's later value.
+#[test]
+fn two_editors_writing_one_cell_keep_the_ordered_last_write() {
+    let mut session = Session::new(["ann", "bob"], Workbook::new());
+    session.author("ann", vec![cell(0, "A1", "1")]);
+    session.author("bob", vec![cell(0, "A1", "2")]);
+    session.author("ann", vec![cell(0, "A1", "3")]);
+
+    session.assert_converged();
+    for peer in session.peers() {
+        assert_eq!(peer.value(key(0), "A1"), Some(Value::Number(3.0)), "the ordered last write wins for {}", peer.actor());
+    }
+    assert_eq!(session.peer_mut("bob").undo(), Err(EditError::CellChanged { sheet: key(0), at: at("A1") }), "bob cannot undo over ann's later write");
 }
