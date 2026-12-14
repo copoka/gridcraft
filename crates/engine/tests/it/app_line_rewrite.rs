@@ -161,12 +161,15 @@ fn app_recalc(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
     ((*d.wb).clone(), d.calc.last_recalc_cells)
 }
 
-/// [`app_recalc`] for a command with its own arguments.
-fn app_recalc_args(wb: &Workbook, command: &str, args: serde_json::Value) -> (Workbook, usize) {
+/// [`app_recalc`] for a command with its own arguments, and how many cell formulas its rewrite
+/// read.
+fn app_recalc_args_read(wb: &Workbook, command: &str, args: serde_json::Value) -> (Workbook, usize, usize) {
     let mut s = session(wb);
+    gridcraft_model::reset_rewrite_formulas_read();
     s.execute(command, args).expect("the command");
+    let read = gridcraft_model::rewrite_formulas_read();
     let d = s.doc().expect("a document");
-    ((*d.wb).clone(), d.calc.last_recalc_cells)
+    ((*d.wb).clone(), d.calc.last_recalc_cells, read)
 }
 
 /// A cell's formula text in a document, or an empty string.
@@ -299,11 +302,14 @@ fn a_multi_area_delete_and_a_column_move_follow_the_graph() {
     assert!(warnings.warnings.is_empty(), "the file writes back without warnings: {warnings:?}");
     assert_eq!(cells(&back), cells(&deleted), "the commit carries the same cells");
 
-    // A block of columns laid down before another: the block's permutation, not a whole pass.
-    let (moved, evaluated) = app_recalc_args(&ws, "sheet.moveColumns", serde_json::json!({"cols": "B:C", "before": 4}));
+    // A block of columns laid down before another: the block's permutation, not a whole pass, and
+    // one rewrite pass over the formulas it reaches (the command used to walk every formula once
+    // per step of the move).
+    let (moved, evaluated, read) = app_recalc_args_read(&ws, "sheet.moveColumns", serde_json::json!({"cols": "B:C", "before": 4}));
     let whole = wholesale_move_columns(&ws, 1, 2, 4);
     assert_eq!(cells(&moved), cells(&whole), "the column move leaves the wholesale path's document");
     assert!(evaluated < total, "the column move evaluated {evaluated} of {total} formulas");
+    assert!(read < total, "the column move's rewrite read {read} of {total} formulas once, not three passes");
     let bytes = gridcraft_xlsx::write_xlsx(&moved).expect("the file");
     let (back, warnings) = gridcraft_xlsx::read_xlsx(&bytes).expect("the file reads back");
     assert!(warnings.warnings.is_empty(), "the file writes back without warnings: {warnings:?}");
@@ -494,6 +500,7 @@ struct Paid {
     wholesale: Duration,
     recalc: Duration,
     evaluated: usize,
+    read: usize,
 }
 
 fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
@@ -508,10 +515,12 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             Structural::Areas => "home.deleteRows",
             Structural::MoveColumns => "sheet.moveColumns",
         };
+        gridcraft_model::reset_rewrite_formulas_read();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
+        let read = gridcraft_model::rewrite_formulas_read();
         let d = s.doc().expect("a document");
-        (started.elapsed(), d.calc.last_recalc_cells, (*d.wb).clone())
+        (started.elapsed(), d.calc.last_recalc_cells, read, (*d.wb).clone())
     };
     let before = || {
         let started = Instant::now();
@@ -527,7 +536,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     };
     // Timed twice and the second reported, so the number is the work and not first-touch pages.
     run();
-    let (command, evaluated, result) = run();
+    let (command, evaluated, read, result) = run();
     let recalculation = || {
         let mut wb = result.clone();
         let started = Instant::now();
@@ -538,7 +547,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     let recalc = recalculation();
     before();
     let wholesale = before();
-    Paid { command, wholesale, recalc, evaluated }
+    Paid { command, wholesale, recalc, evaluated, read }
 }
 
 #[test]
@@ -555,7 +564,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
             eprintln!(
                 "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
                  wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
-                 evaluated)",
+                 evaluated, the rewrite read {} formulas)",
                 rows,
                 total,
                 kind.name(),
@@ -564,10 +573,9 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 ms(p.recalc),
                 p.evaluated,
                 total,
+                p.read,
             );
-            // The column move still walks every formula three times in its rewrite (its own next
-            // term), so the margin it clears is the recalculation it no longer pays; the line
-            // delete clears a wider one.
+            // Both structural commands rewrite only the formulas they reach now.
             assert!(
                 ms(p.command) < ms(p.wholesale) * 0.9,
                 "{} rows, {}: the command costs {:.1} ms against {:.1} ms with a whole recalculation",
@@ -577,6 +585,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 ms(p.wholesale)
             );
             assert!(p.evaluated < total, "{} rows, {}: the recalculation evaluated {} of {} formulas", rows, kind.name(), p.evaluated, total);
+            assert!(p.read < total, "{} rows, {}: the rewrite read {} of {} formulas", rows, kind.name(), p.read, total);
         }
     }
 }

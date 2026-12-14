@@ -547,7 +547,7 @@ fn map_span_areas(mut lo: u32, mut hi: u32, areas: &[(u32, u32)], insert: bool, 
 }
 
 /// Where a column goes when `count` columns from `from` are laid down at `to`.
-fn map_block(v: u32, from: u32, count: u32, to: u32) -> Option<u32> {
+pub(super) fn map_block(v: u32, from: u32, count: u32, to: u32) -> Option<u32> {
     let end = from.saturating_add(count);
     if v >= from && v < end {
         Some(to + (v - from))

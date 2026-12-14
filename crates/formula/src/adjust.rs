@@ -147,6 +147,11 @@ pub enum Edit {
     Delete { axis: Axis, at: u32, count: u32 },
     /// Cut-paste of a block: references into `from` now point into the block at `to` (top-left).
     Move { from: RangeRef, to_row: u32, to_col: u32 },
+    /// Whole columns moved the way `sheet.moveColumns` does it: `count` columns standing at `from`
+    /// are laid down at the boundary `before`, as make room, move the block and close the hole
+    /// net out to. One pass applies the same three adjustments, in the same order, that three
+    /// rewrites would.
+    MoveColumns { from: u32, count: u32, before: u32 },
     /// Insert Cells shifting down (`Rows`) or right (`Cols`): the cells of `range` and those
     /// below (right of) it move by its height (width), within its columns (rows) only.
     InsertCells { axis: Axis, range: RangeRef },
@@ -336,6 +341,18 @@ fn adjust_ref(r: Reference, edit: &Edit) -> Option<Reference> {
             let mut moved = adjust_ref(r, &Edit::Move { from: *from, to_row: *to_row, to_col: *to_col })?;
             moved.sheet = SheetSel::Named(to_sheet.clone());
             Some(moved)
+        }
+        Edit::MoveColumns { from, count, before } => {
+            if *count == 0 {
+                return Some(r);
+            }
+            // The command makes room at `before`, moves the block standing at `from` into it and
+            // closes the hole it left; references follow the same three steps, in that order.
+            let inserted = adjust_ref(r, &Edit::Insert { axis: Axis::Cols, at: *before, count: *count })?;
+            let moved_from = if *before <= *from { from.saturating_add(*count) } else { *from };
+            let end = moved_from.saturating_add(*count).saturating_sub(1);
+            let moved = adjust_ref(inserted, &Edit::Move { from: RangeRef::cols(moved_from, end), to_row: 0, to_col: *before })?;
+            adjust_ref(moved, &Edit::Delete { axis: Axis::Cols, at: moved_from, count: *count })
         }
     }
 }

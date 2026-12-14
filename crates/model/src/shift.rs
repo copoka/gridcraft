@@ -45,7 +45,7 @@ pub fn range_after(range: RangeRef, edit: &Edit) -> Option<RangeRef> {
 
 /// Whether an edit moves legacy array ranges of the sheet it targets.
 fn moves_arrays(edit: &Edit) -> bool {
-    matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. })
+    matches!(edit, Edit::Insert { .. } | Edit::Delete { .. } | Edit::InsertCells { .. } | Edit::DeleteCells { .. } | Edit::MoveColumns { .. })
 }
 
 /// A formula written for `first`, as seen from `at` (relative references shifted).
@@ -125,7 +125,7 @@ fn pre_image(edit: &Edit, cell: CellRef) -> CellRef {
             (axis, if axis == Axis::Rows { range.height() } else { range.width() })
         }
         // A move takes ranges whole, which `rehost_rule` handles by their offset.
-        Edit::Move { .. } | Edit::MoveToSheet { .. } => return cell,
+        Edit::Move { .. } | Edit::MoveToSheet { .. } | Edit::MoveColumns { .. } => return cell,
     };
     let along = |delta: i64| match axis {
         Axis::Rows => cell.offset(delta, 0),

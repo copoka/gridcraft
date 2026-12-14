@@ -36,7 +36,7 @@ mod pass_host;
 #[cfg(test)]
 use graph::Intervals;
 pub use graph::{FxHasher, Graph, Key};
-use graph::{HashMap, HashSet, Node, Shift, Taken};
+use graph::{HashMap, HashSet, Node, Shift, Taken, map_block};
 use pass_host::{PassHost, spills_as_before};
 
 /// A structural edit the caller has already applied to the workbook, as recalculation sees it: it
@@ -629,6 +629,51 @@ impl Calc {
             }
         }
         // The model walks the store in cell order and takes each hint as it meets it.
+        for list in &mut plan {
+            list.sort_unstable();
+            list.dedup();
+        }
+        plan
+    }
+
+    /// The cell formulas a column move on `sheet` can change the text of, one sorted list per
+    /// sheet: those whose precedents reach the columns the move touches — the block itself and the
+    /// columns it displaces — and every dynamic formula. The plan
+    /// [`gridcraft_model::Workbook::rewrite_refs_many_visiting`] takes, so the command adjusts the
+    /// formulas one pass would, instead of walking every formula once per step of the move.
+    ///
+    /// A formula's references only change when they reach a column between the block's old place
+    /// and its new one; everything outside keeps its text (its own cell moves with the block, and
+    /// its references with it). The edited sheet's keys are carried to where the block's
+    /// permutation puts them, as [`Calc::line_rewrite_plan`] carries a line's.
+    pub fn column_move_plan(&self, wb: &Workbook, sheet: usize, from: u32, count: u32, to: u32) -> Vec<Vec<CellRef>> {
+        let mut plan = vec![Vec::new(); wb.sheets.len()];
+        if count == 0 || from == to {
+            return plan;
+        }
+        // The block and the columns it displaces form one window: the columns at or past `to` and
+        // before the block's old end, or those at or past `from` and before the block's new end.
+        let lo = from.min(to);
+        let far = from.saturating_add(count).max(to.saturating_add(count));
+        let hi = far.saturating_sub(1).min(gridcraft_core::MAX_COLS - 1);
+        let mut keys = Vec::new();
+        self.graph.dependents_of_range(sheet, RangeRef::cols(lo, hi), &mut keys);
+        keys.extend(self.graph.dynamic.iter().copied());
+        keys.sort_unstable();
+        keys.dedup();
+        for (si, cell) in keys {
+            let cell = if si == sheet {
+                match map_block(cell.col, from, count, to) {
+                    Some(col) => CellRef { col, ..cell },
+                    None => continue,
+                }
+            } else {
+                cell
+            };
+            if let Some(list) = plan.get_mut(si) {
+                list.push(cell);
+            }
+        }
         for list in &mut plan {
             list.sort_unstable();
             list.dedup();
@@ -1294,6 +1339,44 @@ pub(crate) mod tests {
         // Below every formula there is nothing to plan: the rewrite then reads no cell formula.
         let plan = calc.line_rewrite_plan(&wb, 0, Axis::Rows, &[LineEdit { at: 20, count: 1, insert: true }]);
         assert!(plan.iter().all(Vec::is_empty), "a line below the data plans nothing");
+    }
+
+    /// A column move's plan names the formulas the block can change — those reading the block or
+    /// the columns it displaces, plus every dynamic formula — and carries each to where the
+    /// block's permutation puts it. A formula that moves with the block but reads outside it keeps
+    /// its text and is not named; another sheet's reader stays at its key.
+    #[test]
+    fn a_column_move_plan_names_the_formulas_the_move_reaches() {
+        use gridcraft_model::Sheet;
+        let mut wb = Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new(Sheet::new("Data"));
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        if let Some(sheet) = wb.sheet_mut(0) {
+            for col in 0..8u32 {
+                sheet.cells.set(CellRef::new(1, col), Cell::value(Value::Number(f64::from(col))));
+            }
+            sheet.cells.set(at("D1"), Cell::formula(Formula::new("=A1")));
+            sheet.cells.set(at("E1"), Cell::formula(Formula::new("=B1")));
+            sheet.cells.set(at("G1"), Cell::formula(Formula::new("=SUM(A1:E1)")));
+            sheet.cells.set(at("H1"), Cell::formula(Formula::new("=INDIRECT(\"B1\")")));
+            // Inside the block, reading a column the move leaves alone: moved, not renamed.
+            sheet.cells.set(at("C2"), Cell::formula(Formula::new("=A2")));
+        }
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Totals")));
+        if let Some(sheet) = wb.sheet_mut(1) {
+            sheet.cells.set(at("A1"), Cell::formula(Formula::new("=Data!B1")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+        // B:C laid down before F: the block and the columns it displaces are B..E. E1 moves to
+        // C1, the dynamic formula and the spanning reader stay, D1 (reading A) is not renamed.
+        let plan = calc.column_move_plan(&wb, 0, 1, 2, 3);
+        assert_eq!(plan[0], vec![at("C1"), at("G1"), at("H1")]);
+        assert_eq!(plan[1], vec![at("A1")], "a reader of another sheet keeps its key");
+        // A move right of every reference reaches no cell formula but the dynamic one.
+        let plan = calc.column_move_plan(&wb, 0, 10, 1, 12);
+        assert_eq!(plan[0], vec![at("H1")], "only a dynamic formula is always named");
+        assert!(plan[1].is_empty());
     }
 
     /// A structural edit moves the graph with the cells instead of rebuilding it, and it leaves the

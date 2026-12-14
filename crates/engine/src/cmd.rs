@@ -549,6 +549,12 @@ fn calc_edit(wb: &Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)])
     }
     match edits {
         [(_, Ref::Insert { axis, at, count })] => Some(gridcraft_calc::Edit::Lines { sheet, axis: *axis, at: *at, count: *count, insert: true }),
+        // `sheet.moveColumns` records its net now: the block standing at `from` laid down at the
+        // boundary `before`, which is where one rewrite adjusts the references.
+        [(_, Ref::MoveColumns { from, count, before })] => {
+            let to = if *before > *from { before.checked_sub(*count)? } else { *before };
+            Some(gridcraft_calc::Edit::MoveColumns { sheet, from: *from, count: *count, to })
+        }
         [
             (_, Ref::Insert { axis: LineAxis::Cols, at: before, count }),
             (_, Ref::Move { from, to_row: 0, to_col }),

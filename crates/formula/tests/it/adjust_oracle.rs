@@ -9,7 +9,7 @@ use gridcraft_formula::{Expr, parse, print};
 
 /// The implementation before the borrowed check, kept as the test oracle.
 mod old {
-    use gridcraft_core::{CellError, MAX_COLS, MAX_ROWS};
+    use gridcraft_core::{CellError, MAX_COLS, MAX_ROWS, RangeRef};
     use gridcraft_formula::adjust::{Axis, Edit};
     use gridcraft_formula::{Anchor, Expr, RefKind, Reference, SheetSel};
 
@@ -195,6 +195,17 @@ mod old {
                 moved.sheet = SheetSel::Named(to_sheet.clone());
                 Some(moved)
             }
+            // The one pass a column move takes is the three steps it nets out to, in order.
+            Edit::MoveColumns { from, count, before } => {
+                if *count == 0 {
+                    return Some(r.clone());
+                }
+                let inserted = adjust_ref(r, &Edit::Insert { axis: Axis::Cols, at: *before, count: *count })?;
+                let moved_from = if *before <= *from { from.saturating_add(*count) } else { *from };
+                let end = moved_from.saturating_add(*count).saturating_sub(1);
+                let moved = adjust_ref(&inserted, &Edit::Move { from: RangeRef::cols(moved_from, end), to_row: 0, to_col: *before })?;
+                adjust_ref(&moved, &Edit::Delete { axis: Axis::Cols, at: moved_from, count: *count })
+            }
         }
     }
 }
@@ -306,6 +317,14 @@ fn edits() -> Vec<Edit> {
             v.push(Edit::Move { from, to_row, to_col });
             for to_sheet in ["Dest", "S", "s", "Other"] {
                 v.push(Edit::MoveToSheet { from, to_sheet: to_sheet.to_string(), to_row, to_col });
+            }
+        }
+    }
+    // Whole-column moves at the start, the middle and both edges, left and right.
+    for from in [0, 1, 2, 9, MAX_COLS - 3] {
+        for count in [0, 1, 2, 3] {
+            for before in [0, 1, 2, 9, MAX_COLS - 2, MAX_COLS - 1] {
+                v.push(Edit::MoveColumns { from, count, before });
             }
         }
     }

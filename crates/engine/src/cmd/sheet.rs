@@ -108,6 +108,14 @@ fn line_plan(s: &Session, sheet: usize, axis: Axis, areas: &[(u32, u32)], insert
     Some(d.calc.line_rewrite_plan(&d.wb, sheet, axis, &lines))
 }
 
+/// The formulas the session's graph says `sheet.moveColumns` can change, or `None` when it holds
+/// no answer and the wholesale rewrite is the only safe one. `to` is where the block ends up, the
+/// net of the command's three steps.
+fn column_move_plan(s: &Session, sheet: usize, from: u32, count: u32, to: u32) -> Option<Vec<Vec<CellRef>>> {
+    let d = s.doc().ok()?;
+    Some(d.calc.column_move_plan(&d.wb, sheet, from, count, to))
+}
+
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
 /// Excel, it cancels copy/cut mode for this workbook (a later paste would take the wrong cells).
 fn cancel_copy_mode(s: &mut Session) {
@@ -288,6 +296,9 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let final_start = if before > from { before - count } else { before };
     let active_row = s.doc()?.selection.active.row;
     let source = RangeRef::cols(moved_from, moved_from + count - 1);
+    // The graph names the formulas the block move can change; one rewrite adjusts them for the
+    // move's three steps at once, where the command used to walk every formula three times.
+    let plan = column_move_plan(s, sheet, from, count, final_start);
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
@@ -296,29 +307,17 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         // columns are made room for: a rule's formulas are written for its top-left cell, and
         // after the insert they no longer say what the moved cells read (a reference between the
         // rule's top-left and the moved columns has moved, the top-left has not).
-        let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
         let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
         let at = CellRef::new(0, destination);
         let block = RangeRef::cols(from, end - 1);
-        let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
-        let mut dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
-        // Each part's formulas, written for the moved cells where they stood, follow the insert
-        // as those cells' formulas do; the move and delete below then rewrite them in place.
-        let follow_insert = |t: &mut String| {
-            if let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) {
-                let e = gridcraft_formula::adjust::adjust(e, &name, &name, &insert);
-                *t = format!("{}{}", if t.starts_with('=') { "=" } else { "" }, gridcraft_formula::print(&e));
-            }
-        };
-        cfs.iter_mut().flat_map(|r| r.rule.formulas_mut()).for_each(follow_insert);
-        dvs.iter_mut().flat_map(|r| r.formulas_mut()).for_each(follow_insert);
+        let cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
+        let dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
 
         {
             let sh = cx.sheet_mut(sheet)?;
             sh.cells.shift_cols(before, count as i64);
             sh.shift_features(Axis::Cols, before, count, true);
         }
-        rewrite(cx, &name, &insert)?;
 
         let mut touched = Vec::new();
         crate::cmd::edit::place_moved_rules(cx, (sheet, sheet), source, at, (cfs, dvs))?;
@@ -358,14 +357,16 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         for cell in touched {
             cx.touch(sheet, cell);
         }
-        rewrite(cx, &name, &Edit::Move { from: source, to_row: 0, to_col: destination })?;
 
         {
             let sh = cx.sheet_mut(sheet)?;
             sh.cells.shift_cols(delete_at + count, -(count as i64));
             sh.shift_features(Axis::Cols, delete_at, count, false);
         }
-        rewrite(cx, &name, &Edit::Delete { axis: Axis::Cols, at: delete_at, count })?;
+        // One pass adjusts every reference for the make-room, move and close steps at once; the
+        // graph's plan names the cell formulas the move can change, and the rest keep their text
+        // (their cells move, their references with them).
+        rewrite_narrowed(cx, &name, &[Edit::MoveColumns { from, count, before }], plan.as_deref())?;
         *cx.sel = crate::Selection {
             active: CellRef::new(active_row, final_start),
             anchor: CellRef::new(active_row, final_start),
