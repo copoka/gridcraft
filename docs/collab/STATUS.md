@@ -1985,8 +1985,8 @@ Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouche
 
 ## 104. The acceptance list's adapter half is held by conformance cases (2026-12-14)
 
-`origin/main` moved `4e8fe95d → 7da7527a` while the pass ran (40 commits over two merges) and
-is merged into the line (0 behind / 169 ahead after the second); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true`
+`origin/main` moved `4e8fe95d → e181aadc` while the pass ran (42 commits over three merges) and
+is merged into the line (0 behind / 171 ahead after the last); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true`
 (API); the pin `83724dbd` and `.github` untouched.
 
 - **The gap.** TASK §2's one-cell conflict, §8's "two or three clients edit different cells" and
@@ -2001,11 +2001,11 @@ is merged into the line (0 behind / 169 ahead after the second); `#5230` (`c67cb
   a pivot, a conditional format, a list validation and print area/orientation/header read back
   through `Replica::commit` → `Replica::from_commit`); `one_cell_change_set_is_not_the_workbook`
   (one cell is one operation, under 4 KiB and smaller than the commit of the 2 500-cell book).
-- **The drift.** both main merges were clean; `.github` did not change; the merge commits are on
+- **The drift.** every main merge was clean; `.github` did not change; the merge commits are on
   the line and the conformance run was repeated on the merged tree.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
 
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
-**5860 tests run, 5860 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI crate
+**5862 tests run, 5862 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI crate
 runs 1921 and the app bin 107, all green. Pushed to `fork:collab/integration`; contract, pin, relay
 and `.github` untouched.
