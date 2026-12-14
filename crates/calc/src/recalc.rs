@@ -76,6 +76,14 @@ pub struct LineEdit {
     pub insert: bool,
 }
 
+/// The cells a line edit at `at` can move: the sheet from that line on, one axis.
+fn half_plane(axis: Axis, at: u32) -> RangeRef {
+    match axis {
+        Axis::Rows => RangeRef::rows(at, gridcraft_core::MAX_ROWS - 1),
+        Axis::Cols => RangeRef::cols(at, gridcraft_core::MAX_COLS - 1),
+    }
+}
+
 /// Where sheet `i` sits after the sheet at `from` moved to `to`.
 fn sheet_after_move(i: usize, from: usize, to: usize) -> usize {
     if i == from {
@@ -485,7 +493,7 @@ impl Calc {
                         cleared.push((k.0, r));
                     }
                     // A formula that doesn't parse evaluates to #NAME?.
-                    if let Some(cell) = wb.sheet_mut(k.0).and_then(|s| s.cells.get_mut(k.1))
+                    if let Some(cell) = wb.sheet_mut(k.0).and_then(|s| s.cells.value_mut(k.1))
                         && cell.formula.is_some()
                     {
                         cell.value = Value::Error(CellError::Name);
@@ -587,14 +595,15 @@ impl Calc {
     /// formulas an edit reaches instead of parsing every formula in the workbook. The keys are the
     /// graph's, so the caller carries the ones on the edited sheet to where the cells land.
     pub fn formulas_reading_from(&self, sheet: usize, axis: Axis, at: u32) -> Vec<Key> {
-        // The graph's reverse index answers the half-plane directly: every formula with a
-        // precedent there, single cells and ranges both, plus every dynamic formula.
-        let range = match axis {
-            Axis::Rows => RangeRef::rows(at, gridcraft_core::MAX_ROWS - 1),
-            Axis::Cols => RangeRef::cols(at, gridcraft_core::MAX_COLS - 1),
-        };
         let mut out = Vec::new();
-        self.graph.dependents_of_range(sheet, range, &mut out);
+        // Nothing on the sheet reaches the line: only dynamic formulas, whose references are known
+        // only while evaluating, can read past it.
+        if self.graph.reaches(sheet, axis, at) {
+            // The graph's reverse index answers the half-plane directly: every formula with a
+            // precedent there, single cells and ranges both, plus every dynamic formula.
+            let range = half_plane(axis, at);
+            self.graph.dependents_of_range(sheet, range, &mut out);
+        }
         out.extend(self.graph.dynamic.iter().copied());
         out.sort_unstable();
         out.dedup();
@@ -620,15 +629,21 @@ impl Calc {
             Axis::Rows => gridcraft_core::MAX_ROWS,
             Axis::Cols => gridcraft_core::MAX_COLS,
         };
-        for (si, cell) in self.formulas_reading_from(sheet, axis, first) {
+        // Each key is carried into its sheet's list as the index names it, so the answer is not
+        // collected once and walked again.
+        let mut carry_into = |(si, cell): Key| {
             let carried = if si == sheet { carry(cell, axis, lines, max) } else { Some(cell) };
             if let Some(cell) = carried
                 && let Some(list) = plan.get_mut(si)
             {
                 list.push(cell);
             }
+        };
+        if self.graph.reaches(sheet, axis, first) {
+            self.graph.dependents_of_range_with(sheet, half_plane(axis, first), &mut carry_into);
         }
-        // The model walks the store in cell order and takes each hint as it meets it.
+        self.graph.dynamic.iter().copied().for_each(&mut carry_into);
+        // The model looks each hint up by its cell, so the list is kept sorted and unique.
         for list in &mut plan {
             list.sort_unstable();
             list.dedup();
@@ -656,16 +671,11 @@ impl Calc {
         let lo = from.min(to);
         let far = from.saturating_add(count).max(to.saturating_add(count));
         let hi = far.saturating_sub(1).min(gridcraft_core::MAX_COLS - 1);
-        let mut keys = Vec::new();
-        self.graph.dependents_of_range(sheet, RangeRef::cols(lo, hi), &mut keys);
-        keys.extend(self.graph.dynamic.iter().copied());
-        keys.sort_unstable();
-        keys.dedup();
-        for (si, cell) in keys {
+        let mut carry_into = |(si, cell): Key| {
             let cell = if si == sheet {
                 match map_block(cell.col, from, count, to) {
                     Some(col) => CellRef { col, ..cell },
-                    None => continue,
+                    None => return,
                 }
             } else {
                 cell
@@ -673,7 +683,11 @@ impl Calc {
             if let Some(list) = plan.get_mut(si) {
                 list.push(cell);
             }
+        };
+        if self.graph.reaches(sheet, Axis::Cols, lo) {
+            self.graph.dependents_of_range_with(sheet, RangeRef::cols(lo, hi), &mut carry_into);
         }
+        self.graph.dynamic.iter().copied().for_each(&mut carry_into);
         for list in &mut plan {
             list.sort_unstable();
             list.dedup();
@@ -958,7 +972,7 @@ impl Calc {
         let mut freed = Vec::new();
         for (key, value) in results {
             let Some(sheet) = wb.sheet_mut(key.0) else { continue };
-            if let Some(cell) = sheet.cells.get_mut(key.1) {
+            if let Some(cell) = sheet.cells.value_mut(key.1) {
                 if value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert(key);
                 } else {
@@ -1022,7 +1036,7 @@ impl Calc {
                             sheet.spill.remove(&c);
                         }
                         sheet.spill_ranges.remove(&o);
-                        if let Some(cell) = sheet.cells.get_mut(o) {
+                        if let Some(cell) = sheet.cells.value_mut(o) {
                             cell.value = Value::Error(CellError::Spill);
                             self.spill_errors.insert((key.0, o));
                         }
@@ -1032,7 +1046,7 @@ impl Calc {
                     }
                 }
                 if blocked {
-                    if let Some(cell) = sheet.cells.get_mut(key.1) {
+                    if let Some(cell) = sheet.cells.value_mut(key.1) {
                         cell.value = Value::Error(CellError::Spill);
                         self.spill_errors.insert(*key);
                     }
@@ -1377,6 +1391,39 @@ pub(crate) mod tests {
         let plan = calc.column_move_plan(&wb, 0, 10, 1, 12);
         assert_eq!(plan[0], vec![at("H1")], "only a dynamic formula is always named");
         assert!(plan[1].is_empty());
+    }
+
+    /// The graph remembers the furthest line its precedent areas reach, so a line past every one
+    /// of them names nothing without walking the index — and a structural edit keeps the reach
+    /// honest: an insertion that grows a range raises it, so the line just past the old end is
+    /// still answered.
+    #[test]
+    fn a_line_past_every_precedent_names_nothing_without_a_scan() {
+        use super::Edit;
+        use gridcraft_formula::adjust::Axis;
+        use gridcraft_model::Sheet;
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        let mut wb = Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new(Sheet::new("Data"));
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.cells.set(at("A1"), Cell::value(Value::Number(1.0)));
+            sheet.cells.set(at("B1"), Cell::formula(Formula::new("=SUM(A1:A3)")));
+            sheet.cells.set(at("B4"), Cell::formula(Formula::new("=A3")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+        assert!(calc.graph.reaches(0, Axis::Rows, 2));
+        assert!(!calc.graph.reaches(0, Axis::Rows, 3), "a line past the last precedent reaches none");
+        assert!(calc.formulas_reading_from(0, Axis::Rows, 3).is_empty());
+        assert!(calc.line_rewrite_plan(&wb, 0, Axis::Rows, &[super::LineEdit { at: 3, count: 1, insert: true }]).iter().all(Vec::is_empty));
+        // A row inserted inside `A1:A3` grows it to `A1:A4`: the reach moves with it, and the line
+        // just past the old end is answered again.
+        let mut edited = with_lines(&wb, 2, 1, true);
+        assert!(calc.restructure(&mut edited, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 2, count: 1, insert: true }));
+        assert!(calc.graph.reaches(0, Axis::Rows, 3));
+        let named = calc.formulas_reading_from(0, Axis::Rows, 3);
+        assert_eq!(named, vec![(0, at("B1")), (0, at("B5"))], "the grown range and the moved reader read row 4");
+        assert!(calc.formulas_reading_from(0, Axis::Rows, 4).is_empty());
     }
 
     /// A structural edit moves the graph with the cells instead of rebuilding it, and it leaves the

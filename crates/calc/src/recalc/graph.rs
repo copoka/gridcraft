@@ -274,6 +274,9 @@ pub struct Graph {
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
     wide_deps: HashMap<usize, Intervals<(u32, u32, Key)>>,
     pub(super) dynamic: HashSet<Key>,
+    /// Per sheet, the furthest row and column any precedent area reaches. An edit only raises it
+    /// (a removal leaves it high, which costs a walk at worst), so a line past it reads nothing.
+    ends: HashMap<usize, (u32, u32)>,
     /// Range indexes changed since the last [`Graph::settle`].
     unsettled_cols: HashSet<(usize, u32)>,
     unsettled_wide: HashSet<usize>,
@@ -316,6 +319,9 @@ impl Graph {
 
     pub(super) fn insert(&mut self, k: Key, node: Node) {
         self.remove(k);
+        for area in &node.areas {
+            self.note_end(area.sheet, area.range);
+        }
         let (cells, cols, wide) = Self::entries(&node.areas);
         for c in cells {
             self.cell_deps.entry(c).or_default().insert(k);
@@ -381,6 +387,35 @@ impl Graph {
         }
     }
 
+    /// The precedent ends the patch left: a sheet map re-indexes every one of them, so the old map
+    /// is dropped first; a line edit only raises what its areas grew to (a removal leaves the old,
+    /// higher end, which costs a walk at worst).
+    fn apply_ends(&mut self, shift: &Shift, ends: Vec<(usize, RangeRef)>) {
+        if matches!(shift, Shift::Sheets(_)) {
+            self.ends.clear();
+        }
+        for (sheet, range) in ends {
+            self.note_end(sheet, range);
+        }
+    }
+
+    /// Raises the furthest row and column `sheet` has a precedent area at.
+    fn note_end(&mut self, sheet: usize, range: RangeRef) {
+        let ends = self.ends.entry(sheet).or_insert((0, 0));
+        ends.0 = ends.0.max(range.end.row);
+        ends.1 = ends.1.max(range.end.col);
+    }
+
+    /// Whether any precedent area on `sheet` reaches line `at` or past it on `axis`. `false` means
+    /// no formula can read the sheet there, so a line edit's plan is just the dynamic formulas.
+    pub fn reaches(&self, sheet: usize, axis: Axis, at: u32) -> bool {
+        let Some((row, col)) = self.ends.get(&sheet) else { return false };
+        match axis {
+            Axis::Rows => *row >= at,
+            Axis::Cols => *col >= at,
+        }
+    }
+
     /// Formulas that read cell `c` of `sheet`.
     pub fn dependents(&self, sheet: usize, c: CellRef, out: &mut Vec<Key>) {
         if let Some(v) = self.cell_deps.get(&(sheet, c)) {
@@ -426,16 +461,22 @@ impl Graph {
 
     /// Formulas that read any cell of `range` (a formula can be listed more than once).
     pub fn dependents_of_range(&self, sheet: usize, range: RangeRef, out: &mut Vec<Key>) {
+        self.dependents_of_range_with(sheet, range, &mut |k| out.push(k));
+    }
+
+    /// [`Graph::dependents_of_range`] feeding a sink instead of collecting: a line's plan carries
+    /// each key into its sheet's list as it comes, without an intermediate list of every hit.
+    pub(super) fn dependents_of_range_with(&self, sheet: usize, range: RangeRef, out: &mut dyn FnMut(Key)) {
         if range.count() <= 4096 {
             for c in range.iter() {
                 if let Some(v) = self.cell_deps.get(&(sheet, c)) {
-                    out.extend(v.iter().copied());
+                    v.iter().copied().for_each(&mut *out);
                 }
             }
         } else {
             for ((s, c), v) in &self.cell_deps {
                 if *s == sheet && range.contains(*c) {
-                    out.extend(v.iter().copied());
+                    v.iter().copied().for_each(&mut *out);
                 }
             }
         }
@@ -443,20 +484,20 @@ impl Graph {
         if (range.width() as usize) <= self.col_deps.len() {
             for col in range.start.col..=range.end.col {
                 if let Some(v) = self.col_deps.get(&(sheet, col)) {
-                    v.query(r0, r1, &mut |k| out.push(*k));
+                    v.query(r0, r1, &mut |k| out(*k));
                 }
             }
         } else {
             for ((s, col), v) in &self.col_deps {
                 if *s == sheet && range.start.col <= *col && *col <= range.end.col {
-                    v.query(r0, r1, &mut |k| out.push(*k));
+                    v.query(r0, r1, &mut |k| out(*k));
                 }
             }
         }
         if let Some(v) = self.wide_deps.get(&sheet) {
             v.query(r0, r1, &mut |(c0, c1, k)| {
                 if *c0 <= range.end.col && range.start.col <= *c1 {
-                    out.push(*k);
+                    out(*k);
                 }
             });
         }
@@ -692,6 +733,8 @@ impl Graph {
         // Nodes gone with their line or sheet: their index entries leave with them.
         let mut dropped: HashSet<Key> = HashSet::default();
 
+        // The furthest precedent ends the patch leaves behind, applied once both node loops are done.
+        let mut ends: Vec<(usize, RangeRef)> = Vec::new();
         // Nodes: a line edit moves one sheet's cells, a sheet map re-indexes them all.
         let moving: Vec<(Key, Node)> = match shift {
             Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => take_where(&mut self.nodes, |k| k.0 == *sheet),
@@ -713,6 +756,7 @@ impl Graph {
             for area in node.areas {
                 match map_area(shift, area) {
                     Some((area, changed)) => {
+                        ends.push((area.sheet, area.range));
                         areas.push(area);
                         eval |= changed;
                     }
@@ -754,6 +798,7 @@ impl Graph {
                     }
                     match map_area(shift, *area) {
                         Some((area, changed)) => {
+                            ends.push((area.sheet, area.range));
                             mapped.push(area);
                             eval |= changed;
                         }
@@ -774,6 +819,8 @@ impl Graph {
                 moved.rederive.push(k);
             }
         }
+
+        self.apply_ends(shift, ends);
 
         // Cell precedents: the key moves with its cell, the dependent keys with their formulas.
         let moving = take_where(&mut self.cell_deps, |k| moved_sheet(shift, k.0));

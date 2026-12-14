@@ -511,9 +511,11 @@ impl Workbook {
         let adjust_all = |host: &str, expr: Expr| edits.iter().fold(expr, |expr, edit| adjust::adjust(expr, host, target, edit));
         self.rewrite_references_within(&|host, expr| adjust_all(host.name, expr), within);
         // Rows and columns inserted or deleted on the target sheet move its legacy array ranges
-        // too (a cut moves its arrays itself).
+        // too (a cut moves its arrays itself). A sheet with none is not walked, and the count is
+        // read before the sheet is copied for writing.
         if edits.iter().any(moves_arrays)
             && let Some(index) = self.sheet_index(target)
+            && self.array_formulas_in(index) > 0
             && let Some(sheet) = self.sheet_mut(index)
         {
             let arrays: Vec<(CellRef, Arc<Formula>)> = sheet
@@ -526,14 +528,38 @@ impl Workbook {
                     .iter()
                     .filter(|edit| moves_arrays(edit))
                     .fold(formula.array, |array, edit| array.and_then(|range| range_after(range, edit)));
-                if array != formula.array
-                    && let Some(data) = sheet.cells.get_mut(cell)
-                {
-                    data.formula = Some(Arc::new(Formula { array, ..(*formula).clone() }));
+                if array != formula.array {
+                    sheet.cells.update(cell, |data| data.formula = Some(Arc::new(Formula { array, ..(*formula).clone() })));
                 }
             }
         }
         self.rewrite_python_refs(&|host, expr| adjust_all(host, expr))
+    }
+
+    /// Legacy array formulas on one sheet: the store's count, or a count once (remembered when the
+    /// sheet is not shared) after an in-place edit left it unknown.
+    fn array_formulas_in(&mut self, index: usize) -> usize {
+        let Some(shared) = self.sheets.get_mut(index) else { return 0 };
+        if let Some(count) = shared.cells.array_formulas() {
+            return count;
+        }
+        match Arc::get_mut(shared) {
+            Some(sheet) => sheet.cells.count_array_formulas(),
+            None => shared.cells.iter().filter(|(_, cell)| cell.formula.as_ref().is_some_and(|formula| formula.array.is_some())).count(),
+        }
+    }
+
+    /// Python cells on one sheet of the workbook: the store's count, or a count once (remembered
+    /// when the sheet is not shared) after an in-place edit left it unknown.
+    fn python_cells_in(&mut self, index: usize) -> usize {
+        let Some(shared) = self.sheets.get_mut(index) else { return 0 };
+        if let Some(count) = shared.cells.python_cells() {
+            return count;
+        }
+        match Arc::get_mut(shared) {
+            Some(sheet) => sheet.cells.count_python_cells(),
+            None => shared.cells.iter().filter(|(_, cell)| cell.py.is_some()).count(),
+        }
     }
 
     /// Rewrites every reference a floating object holds: a chart's series values, categories,
@@ -576,6 +602,10 @@ impl Workbook {
     /// leaves the result stale, so the cell becomes new code (`#BLOCKED!`).
     pub fn rewrite_python_refs(&mut self, f: &impl Fn(&str, Expr) -> Expr) -> Result<(), RewriteError> {
         for index in 0..self.sheets.len() {
+            // A sheet with no Python cell is not walked: the count is kept as the store changes.
+            if self.python_cells_in(index) == 0 {
+                continue;
+            }
             let Some(sheet) = self.sheets.get(index) else { continue };
             let host = sheet.name.clone();
             let mut rewritten: Vec<(CellRef, String, bool)> = Vec::new();
@@ -599,16 +629,17 @@ impl Workbook {
             }
             let Some(sheet) = self.sheet_mut(index) else { continue };
             for (cell, code, lost) in rewritten {
-                if let Some(data) = sheet.cells.get_mut(cell)
-                    && let Some(py) = data.py.as_mut()
-                {
+                // The cell keeps its Python code and only the code's text changes: the store's
+                // count stays exact.
+                sheet.cells.update(cell, |data| {
+                    let Some(py) = data.py.as_mut() else { return };
                     let py = Arc::make_mut(py);
                     py.code = code;
                     if lost {
                         py.output = None;
                         data.value = BLOCKED;
                     }
-                }
+                });
             }
         }
         Ok(())
@@ -638,4 +669,59 @@ fn area_shape(reference: &str) -> Option<(u32, u32)> {
 /// and none keeps a reference the edit moved.
 fn python_fits(py: &PyCode, sheet: &str, at: CellRef) -> Result<(), RewriteError> {
     if py.fits() { Ok(()) } else { Err(RewriteError::PythonTooLong { sheet: sheet.to_owned(), at }) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(a1: &str) -> CellRef {
+        CellRef::parse(a1).expect("a cell")
+    }
+
+    /// The two holders the narrowed walk leaves out are still visited when they are there: a line
+    /// below the data reaches no cell formula, yet a Python literal that names a moved row is
+    /// rewritten and a legacy array range shifts with its line.
+    #[test]
+    fn a_line_below_the_data_still_rewrites_python_and_moves_arrays() {
+        let mut wb = Workbook::new();
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.name = "Data".into();
+            sheet.cells.set(at("A1"), Cell::value(Value::Number(1.0)));
+            sheet.cells.set(at("C1"), Cell { py: Some(Arc::new(PyCode::new("xl(\"Data!A6\")"))), ..Default::default() });
+            let mut array = Formula::new("=A6:A8*2");
+            array.array = Some(RangeRef::rows(5, 7));
+            sheet.cells.set(at("A6"), Cell { formula: Some(Arc::new(array)), ..Default::default() });
+        }
+        let edit = adjust::Edit::Insert { axis: Axis::Rows, at: 5, count: 1 };
+        let plan = vec![Vec::new()];
+        wb.rewrite_refs_visiting("Data", &edit, &plan).expect("the rewrite");
+        let sheet = wb.sheet(0).expect("Data");
+        let code = sheet.cell(at("C1")).and_then(|cell| cell.py.as_ref()).map(|py| py.code.clone());
+        assert_eq!(code.as_deref(), Some("xl(\"Data!A7\")"), "the Python literal follows the moved row");
+        let array = sheet.cell(at("A6")).and_then(|cell| cell.formula.as_ref()).and_then(|formula| formula.array);
+        assert_eq!(array, Some(RangeRef::rows(6, 8)), "the array range follows its line");
+    }
+
+    /// The counts decide whether the walk happens at all; an in-place edit that could have changed
+    /// one makes the next rewrite count again instead of trusting a stale zero.
+    #[test]
+    fn an_in_place_edit_does_not_hide_a_python_cell() {
+        let mut wb = Workbook::new();
+        if let Some(sheet) = wb.sheet_mut(0) {
+            sheet.name = "Data".into();
+            sheet.cells.set(at("A6"), Cell::value(Value::Number(1.0)));
+            sheet.cells.set(at("C1"), Cell { py: Some(Arc::new(PyCode::new("xl(\"Data!A6\")"))), ..Default::default() });
+        }
+        // A style edit through the mutable cell access may change any cell's content next.
+        if let Some(cell) = wb.sheet_mut(0).and_then(|sheet| sheet.cells.get_mut(at("C1"))) {
+            cell.style = crate::StyleId::DEFAULT;
+        }
+        assert_eq!(wb.sheets[0].cells.python_cells(), None, "the count is no longer known");
+        let edit = adjust::Edit::Insert { axis: Axis::Rows, at: 5, count: 1 };
+        let plan = [Vec::new()];
+        wb.rewrite_refs_visiting("Data", &edit, &plan).expect("the rewrite");
+        let code = wb.sheet(0).and_then(|sheet| sheet.cell(at("C1"))).and_then(|cell| cell.py.as_ref()).map(|py| py.code.clone());
+        assert_eq!(code.as_deref(), Some("xl(\"Data!A7\")"), "a cell the count had not seen is still rewritten");
+    }
 }

@@ -25,18 +25,84 @@ struct Band {
     rows: BTreeMap<u32, BTreeMap<u32, Cell>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CellStore {
     bands: BTreeMap<u32, Arc<Band>>,
     len: usize,
+    /// Cells holding Python code; `None` once an in-place edit could have changed one.
+    #[serde(skip)]
+    python: Option<usize>,
+    /// Formulas that are legacy array anchors; `None` like [`CellStore::python`].
+    #[serde(skip)]
+    arrays: Option<usize>,
+}
+
+/// Counts are derived state: a store compares by what it holds, not by whether it knows the counts.
+impl PartialEq for CellStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.bands == other.bands
+    }
+}
+
+/// What a store's derived counts remember of one cell.
+type Counts = (bool, bool);
+
+fn cell_counts(cell: &Cell) -> Counts {
+    (cell.py.is_some(), cell.formula.as_ref().is_some_and(|formula| formula.array.is_some()))
 }
 
 impl CellStore {
     pub fn new() -> Self {
-        Self::default()
+        Self { python: Some(0), arrays: Some(0), ..Self::default() }
     }
     pub fn len(&self) -> usize {
         self.len
+    }
+    /// Cells holding Python code, when the store knows; `None` after an in-place edit that may
+    /// have added or removed one (a reader then counts once and keeps the answer).
+    pub fn python_cells(&self) -> Option<usize> {
+        self.python
+    }
+    /// Legacy array formulas, when the store knows; see [`CellStore::python_cells`].
+    pub fn array_formulas(&self) -> Option<usize> {
+        self.arrays
+    }
+    /// Counts both derived numbers, reusing the cached ones, and remembers them.
+    fn recount(&mut self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for (_, cell) in self.iter() {
+            let (py, array) = cell_counts(cell);
+            counts.0 += usize::from(py);
+            counts.1 += usize::from(array);
+        }
+        self.python = Some(counts.0);
+        self.arrays = Some(counts.1);
+        counts
+    }
+    /// Cells holding Python code, counting once when an in-place edit left the count unknown.
+    pub fn count_python_cells(&mut self) -> usize {
+        match self.python {
+            Some(n) => n,
+            None => self.recount().0,
+        }
+    }
+    /// Legacy array formulas, counting once when needed; see [`CellStore::count_python_cells`].
+    pub fn count_array_formulas(&mut self) -> usize {
+        match self.arrays {
+            Some(n) => n,
+            None => self.recount().1,
+        }
+    }
+    /// Moves the cached counts by one cell: `remove` takes its counts out, `add` puts them in.
+    fn shift_counts(&mut self, counts: Option<Counts>, add: bool) {
+        let Some((py, array)) = counts else { return };
+        let step = |known: Option<usize>| known.map(|n| if add { n + 1 } else { n.saturating_sub(1) });
+        if py {
+            self.python = step(self.python);
+        }
+        if array {
+            self.arrays = step(self.arrays);
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -44,8 +110,33 @@ impl CellStore {
     pub fn get(&self, c: CellRef) -> Option<&Cell> {
         self.bands.get(&(c.row / BAND))?.rows.get(&c.row)?.get(&c.col)
     }
-    /// Mutable access (copies the band if shared).
+    /// Mutable access (copies the band if shared). The caller may change what a cell holds, so the
+    /// derived counts are no longer known.
     pub fn get_mut(&mut self, c: CellRef) -> Option<&mut Cell> {
+        self.python = None;
+        self.arrays = None;
+        self.value_mut(c)
+    }
+    /// Mutable access for a writer that only changes a stored cell's cached value: the cell's kind
+    /// (formula, its array flag, Python code) is untouched, so the derived counts stay known. A
+    /// caller that may change those takes [`CellStore::get_mut`].
+    pub fn value_mut(&mut self, c: CellRef) -> Option<&mut Cell> {
+        self.cell_mut(c)
+    }
+    /// Changes one stored cell through `f`, keeping the derived counts exact by comparing what the
+    /// cell was and what `f` left: a rewrite that keeps the formula, its array flag or the Python
+    /// code in place does not throw the counts away. `false` when the cell is not stored.
+    pub fn update(&mut self, c: CellRef, f: impl FnOnce(&mut Cell)) -> bool {
+        let Some(cell) = self.cell_mut(c) else { return false };
+        let old = cell_counts(cell);
+        f(cell);
+        let new = cell_counts(cell);
+        self.shift_counts(Some(old), false);
+        self.shift_counts(Some(new), true);
+        true
+    }
+    /// The stored cell's mutable slot, copying the band when it is shared.
+    fn cell_mut(&mut self, c: CellRef) -> Option<&mut Cell> {
         let band = self.bands.get_mut(&(c.row / BAND))?;
         if !band.rows.get(&c.row).is_some_and(|r| r.contains_key(&c.col)) {
             return None;
@@ -58,10 +149,14 @@ impl CellStore {
             self.remove(c);
             return;
         }
+        let counts = cell_counts(&cell);
         let band = Arc::make_mut(self.bands.entry(c.row / BAND).or_default());
-        if band.rows.entry(c.row).or_default().insert(c.col, cell).is_none() {
+        let old = band.rows.entry(c.row).or_default().insert(c.col, cell);
+        if old.is_none() {
             self.len += 1;
         }
+        self.shift_counts(old.as_ref().map(cell_counts), false);
+        self.shift_counts(Some(counts), true);
     }
     /// Puts every cell in the band its row says and recounts the length — serialized band keys
     /// and the cached count are derived state, and the ones a file carries are not trusted. Cells
@@ -103,6 +198,7 @@ impl CellStore {
         if old.is_some() {
             self.len -= 1;
         }
+        self.shift_counts(old.as_ref().map(cell_counts), false);
         old
     }
     /// Cells in `r`, row-major. Efficient for sparse data: skips empty bands and rows.
@@ -370,11 +466,15 @@ impl CellStore {
                 let Some(band) = self.bands.remove(&key) else { continue };
                 for (row, taken) in Arc::unwrap_or_clone(band).rows {
                     self.len -= taken.len();
+                    for cell in taken.values() {
+                        self.shift_counts(Some(cell_counts(cell)), false);
+                    }
                     out.push((row, taken));
                 }
                 continue;
             }
             let band = Arc::make_mut(band);
+            let mut lost: Vec<Counts> = Vec::new();
             let mut block = band.rows.split_off(&r0);
             let mut tail = match r1.checked_add(1) {
                 Some(next) => block.split_off(&next),
@@ -398,12 +498,16 @@ impl CellStore {
                 }
                 if !taken.is_empty() {
                     self.len -= taken.len();
+                    lost.extend(taken.values().map(cell_counts));
                     out.push((row, taken));
                 }
             }
             band.rows.append(&mut tail);
             if band.rows.is_empty() {
                 self.bands.remove(&key);
+            }
+            for counts in lost {
+                self.shift_counts(Some(counts), false);
             }
         }
         out
@@ -431,6 +535,8 @@ impl CellStore {
                 continue;
             }
             let band = Arc::make_mut(self.bands.entry(key).or_default());
+            let mut lost: Vec<Counts> = Vec::new();
+            let mut gained: Vec<Counts> = Vec::new();
             for (row, mut cols) in group.drain(..) {
                 match band.rows.entry(row) {
                     Entry::Vacant(slot) => {
@@ -439,6 +545,7 @@ impl CellStore {
                         }
                         if !cols.is_empty() {
                             self.len += cols.len();
+                            gained.extend(cols.values().map(cell_counts));
                             slot.insert(cols);
                         }
                     }
@@ -446,11 +553,17 @@ impl CellStore {
                         let dest = slot.get_mut();
                         for (col, cell) in cols {
                             if cell.is_blank() {
-                                if dest.remove(&col).is_some() {
+                                if let Some(old) = dest.remove(&col) {
                                     self.len -= 1;
+                                    lost.push(cell_counts(&old));
                                 }
-                            } else if dest.insert(col, cell).is_none() {
-                                self.len += 1;
+                            } else {
+                                let counts = cell_counts(&cell);
+                                match dest.insert(col, cell) {
+                                    None => self.len += 1,
+                                    Some(old) => lost.push(cell_counts(&old)),
+                                }
+                                gained.push(counts);
                             }
                         }
                         if dest.is_empty() {
@@ -461,6 +574,12 @@ impl CellStore {
             }
             if band.rows.is_empty() {
                 self.bands.remove(&key);
+            }
+            for counts in lost {
+                self.shift_counts(Some(counts), false);
+            }
+            for counts in gained {
+                self.shift_counts(Some(counts), true);
             }
         }
     }
@@ -487,6 +606,7 @@ fn shift_keys(cols: BTreeMap<u32, Cell>, delta: i64) -> BTreeMap<u32, Cell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Formula;
     use gridcraft_core::{MAX_COLS, MAX_ROWS, Value};
 
     fn c(r: u32, col: u32) -> CellRef {
@@ -506,6 +626,33 @@ mod tests {
         assert!(s.remove(c(100, 5)).is_some());
         assert!(s.is_empty());
         assert!(s.used_range().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn derived_counts_follow_the_cells() -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = CellStore::new();
+        assert_eq!((s.python_cells(), s.array_formulas()), (Some(0), Some(0)));
+        let python = Cell { py: Some(Arc::new(crate::PyCode::new("xl(\"A1\")"))), ..Default::default() };
+        s.set(c(0, 0), python);
+        let mut array = Formula::new("=A1:B1*2");
+        array.array = Some(RangeRef::new(c(0, 2), c(1, 3)));
+        s.set(c(1, 2), Cell { formula: Some(Arc::new(array)), ..Default::default() });
+        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
+        // The moving paths keep them: a shift takes the cells out and puts them back.
+        s.shift_rows(0, 4);
+        s.shift_cols(0, 1);
+        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
+        // An in-place edit could have changed either; counting once remembers both.
+        s.get_mut(c(4, 1)).ok_or("none")?;
+        assert_eq!((s.python_cells(), s.array_formulas()), (None, None));
+        assert_eq!(s.count_python_cells(), 1);
+        assert_eq!(s.count_array_formulas(), 1);
+        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
+        // Removing the cells takes their counts out; a blank store knows it holds none.
+        s.set(c(4, 1), Cell::default());
+        s.set(c(5, 3), Cell::default());
+        assert_eq!((s.python_cells(), s.array_formulas()), (Some(0), Some(0)));
         Ok(())
     }
 

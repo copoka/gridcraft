@@ -590,31 +590,18 @@ impl Workbook {
                         Some((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }))
                     })
                     .collect(),
-                // Only the formulas the caller's index names: walk the store in cell order and
-                // take the hinted cells it meets (the list is sorted per sheet, so the walk
-                // compares against the next hint instead of looking each one up). A hinted cell
-                // that does not hold a formula is skipped.
+                // Only the formulas the caller's index names, looked up one by one: the walk over
+                // the store would read every non-formula cell to find them. A hinted cell that
+                // does not hold a formula is skipped.
                 Some(per_sheet) => {
-                    let list = per_sheet.get(si);
-                    if list.is_none_or(|l| l.is_empty()) {
-                        Vec::new()
-                    } else {
-                        let mut wanted = list.into_iter().flatten().peekable();
-                        let mut cells = Vec::new();
-                        for (c, cell) in sh.cells.iter() {
-                            while wanted.peek().is_some_and(|w| **w < c) {
-                                wanted.next();
-                            }
-                            if wanted.peek() != Some(&&c) {
-                                continue;
-                            }
-                            let Some(old) = cell.formula.as_ref() else { continue };
-                            counted(1);
-                            let Some(new) = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e)).flatten() else { continue };
-                            cells.push((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }));
-                        }
-                        cells
+                    let mut cells = Vec::new();
+                    for &c in per_sheet.get(si).into_iter().flatten() {
+                        let Some(old) = sh.cells.get(c).and_then(|cell| cell.formula.as_ref()) else { continue };
+                        counted(1);
+                        let Some(new) = old.with_expr(|e| Some(f(e.clone())).filter(|n| n != e)).flatten() else { continue };
+                        cells.push((c, Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) }));
                     }
+                    cells
                 }
             };
             let cond_formats = sh.cond_formats.iter().any(|cf| cf.rule.formulas().into_iter().any(|t| changes(t))).then(|| {
@@ -709,9 +696,9 @@ impl Workbook {
             }
             let sh = Arc::make_mut(shared);
             for (c, formula) in cells {
-                if let Some(cell) = sh.cells.get_mut(c) {
-                    cell.formula = Some(Arc::new(formula));
-                }
+                // The rewritten formula keeps the array flag and the Python code, so the store's
+                // derived counts stay exact instead of becoming unknown.
+                sh.cells.update(c, |cell| cell.formula = Some(Arc::new(formula)));
             }
             if let Some(v) = cond_formats {
                 sh.cond_formats = v;
