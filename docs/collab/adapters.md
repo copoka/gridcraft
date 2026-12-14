@@ -770,6 +770,11 @@ unknown key/id refusal.
   (text, cached value, array range), reads the `.xlsx` commit back as a third opinion, and counts
   the formulas the rewrite read.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+- **The reprint item §Next 20 named is closed.** It is recorded in the 2026-12-13 section above:
+  a moved formula's text stays pending until it is read, and the graph names the formulas a line
+  changes. Re-measured 2026-12-14 on the current head: 61.3 ms mid-line at 80 000 formulas against
+  79.0 wholesale, with the pending text read out adding 72.6 ms — the work the rewrite no longer
+  pays eagerly (the 121 ms the earlier measurement named). No code changed for this pass.
 - **Next.** The app's structural recalculation: the command spends ~300 of its 626 ms at 80 000
   formulas in `Calc::recalc_all` after a line edit, where the adapter patches the graph
   (`Calc::restructure`, §94–§95). That is the largest term left on the app's path; then the rest of

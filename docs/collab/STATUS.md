@@ -1828,3 +1828,32 @@ contract, pin, relay and `.github` untouched.
 - **Next.** The app's structural recalculation (`Calc::restructure`, §94–§95) is the term left on
   the app path: ~300 ms of the 626 ms command at 80 000 formulas, and the adapter already patches
   the graph there; then the rest of `TASK.md`'s acceptance gaps.
+
+## 99. The moved formula's reprint is already closed; re-measured on this head (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 155 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API, `mergeable_state=unstable`); the pin `83724dbd` and
+`.github` untouched.
+
+- **The queue item.** §96 named the reprint of a moved formula (~0.85 µs a formula, a line through
+  the middle 121.0 ms at 80 000) as the term left. It is already closed in the tree: §96 narrows
+  the walk to the formulas the edit reaches, §97 makes `Formula.text` pending until first read and
+  drops the wholesale fallback, and §98 hands the app the same plan. No code changed this pass —
+  a second implementation would duplicate those sections.
+- **Re-measured on this head** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`, load ~20;
+  10 000 / 20 000 / 40 000 / 80 000 formulas): the mid-line rewrite is
+  **6.5 / 14.2 / 29.1 / 61.3 ms** against 7.5 / 18.3 / 40.2 / 79.0 wholesale. Reading every text
+  the rewrite leaves pending adds 6.1 / 14.3 / 32.4 / 72.6 ms (12.6 / 28.5 / 61.5 / 133.9 in
+  total): that printed cost is the §96 121 ms, and the rewrite no longer pays it eagerly. A line
+  below the data stays 1.4 / 3.5 / 10.6 / 22.2 ms; an insert below it reads no cell formula.
+- **Correctness.** The §94 conformance case (references, `#REF!`, an array in the deleted block,
+  `INDIRECT`, add/move/rename/remove, the `.xlsx` commit as a third opinion) is green, as are all
+  three `app_line_rewrite` cases (six commands against the wholesale walk and a whole
+  recalculation, the commit read back, and the formula counter).
+- **Next.** The app's structural recalculation (`Calc::restructure`, §94–§95), still
+  `Calc::recalc_all` after a line edit: a whole recalculation is **469.8 ms** at 80 000 formulas
+  here, near the §98 626 ms command. Then the rest of `TASK.md`'s acceptance gaps.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5818 tests run, 5818 passed, 0 failed, 5 skipped**, parity 282/296. Docs-only pass: no code
+changed; pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
