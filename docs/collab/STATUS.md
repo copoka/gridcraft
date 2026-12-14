@@ -2009,3 +2009,21 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **5862 tests run, 5862 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI crate
 runs 1921 and the app bin 107, all green. Pushed to `fork:collab/integration`; contract, pin, relay
 and `.github` untouched.
+
+## 105. The main drift is a deterministic control-reader test (2026-12-14)
+
+`origin/main` moved `e181aadc → 44ccec28` (PR #5325, one code commit `7e249f90`); `#5230`
+(`c67cb589`) and `#5216` (`a2cd8d78`) stay `mergeable=true` (API); the pin `83724dbd`, the relay
+and `.github` untouched.
+
+- **The drift.** `crates/xlsx/src/controls.rs` counts VML shape visits in a `cfg(test)` thread-local;
+  `controls_tests.rs` replaces the 3 s wall-clock bound of `many_listed_controls_read_in_linear_time`
+  with `many_listed_controls_read_with_linear_shape_visits`, which wants `count..=3 * count` visits
+  for 10 000 controls, so the test no longer answers to host load (the §103 flake).
+- **The merge.** `804457ec`, clean; those two files only (`+31/−14`); `Cargo.lock`, `Cargo.toml`,
+  `.github`, the pins and the relay are unchanged; the line is 0 behind / 173 ahead of `origin/main`.
+- **Gate.** `cargo xtask ci` on `agents` (pins, `umask 022`, `CARGO_INCREMENTAL=0`, `-j 4`,
+  `CRAFT_FONTS_DIR`): 10/10 steps, **5862 tests run, 5862 passed, 0 failed, 5 skipped**, parity
+  282/296. Pushed to `fork:collab/integration`.
+- **Next.** The app-path term of the queue (`sheet.moveColumns` 336.2 ms, §102); the external item
+  is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
