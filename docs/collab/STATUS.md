@@ -2159,3 +2159,34 @@ unshared band. `origin/main` `0a714912` (0 behind / 184 ahead); `#5230` (`c67cb5
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 111. A column move permutes each row's cells in place (2026-12-14)
+
+`sheet.moveColumns` paid its cell window by taking every cell of the window out through
+`CellStore::take_rows` and putting it back through `put_rows` — fresh row maps, band splits and
+counts bookkeeping, while a column move only changes columns inside a row. `move_cols` now finds
+the bands with a cell in the window, copies each once and permutes each touched row's column map
+in place (`extract_if` into one scratch list); cells keep their row and band, `len` and the derived
+counts do not move, a band with nothing in the window stays shared with a snapshot, and a blank
+cell whose column changes is dropped as `put_rows` dropped it. The returned pairs stay row-major.
+`origin/main` `0a714912` (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are
+`mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 10k–80k formulas,
+  `sheet.moveColumns B:C before I`, same host, load ~83): the cell window alone **72.7 -> 29.0 ms**
+  at 80k (10k: 35.3 -> 14.7; 5k: 18.3 -> 7.6; 2.5k: 8.3 -> 3.7), in the command's profile
+  75.4–77.2 -> 32.8–34.4 ms; the command **266.2 -> 222.2 ms** at 80k (10k: 132.5 -> 107.9;
+  5k: 90.9 -> 64.4; 2.5k: 47.5 -> 27.1) against 654–734 ms through the wholesale walk and a whole
+  recalculation; plan and rewrite moved only with the host's load.
+- **Correctness.** Test-support counters on `take_rows`/`put_rows`; the new model case asserts a
+  column move takes no cell out (fails on the old path: `(448, 448)`) and leaves a band outside the
+  window shared; the three-step and randomized store oracles, `app_line_rewrite` conformance and
+  `.xlsx` commit are green. The cell-window phase is timed in the measurement and printed by
+  `GRIDCRAFT_PROFILE`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5877 tests run, 5877 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+- **Next.** Remaining at 80 000 formulas: the graph patch (~47 ms, §110) and the rewrite (~41–53 ms),
+  the cell window now ~29 ms; the external item stays the re-pin on the merged `craft-libs`.
