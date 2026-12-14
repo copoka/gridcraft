@@ -2027,3 +2027,26 @@ and `.github` untouched.
   282/296. Pushed to `fork:collab/integration`.
 - **Next.** The app-path term of the queue (`sheet.moveColumns` 336.2 ms, §102); the external item
   is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
+
+## 106. The main drift is the tab strip and the painted hyperlink (2026-12-14)
+
+`origin/main` moved `44ccec28 → 472236f8` (10 commits over PR #5316 and #5321); `#5230`
+(`c67cb589`) and `#5216` (`a2cd8d78`) stay `mergeable=true` (API); the pin `83724dbd`, the relay
+and `.github` untouched.
+
+- **The drift.** The worksheet tab strip learns a ratio: `2686e17f` sets and reports it, `64a9d53e`
+  clamps it after a resize layout, `c747236c` applies a queued tab-strip request in its target
+  window, and `aee84e30`/`1c4bd55e` route the Backstage tab split through the app command, with
+  the pointer-frame and matched-control cases in `tests/it/tab_split.rs` (+179). `61de94f1`
+  follows a hyperlink on its painted label, so `grid/interact.rs` offers the hit to the label rect
+  before the cell, `docs/control-protocol.md` gains the flag, and `hyperlink_ctrl_click.rs` (+101)
+  clicks across pointer frames; `crates/engine/src/windows.rs` follows the same route.
+- **The merge.** `fac05491`, clean: 14 files `+516/−36`, no conflict in `ui-egui` (`grid.rs`,
+  `grid/interact.rs`, `grid/show.rs`, `tabs.rs` merged textually with the collab panel and the
+  notice tick), `Cargo.lock`, `Cargo.toml`, `.github`, the pins and the relay unchanged; the line
+  is 0 behind / 175 ahead of `origin/main`.
+- **Gate.** `cargo xtask ci` on `agents` (pins, `umask 022`, `CARGO_INCREMENTAL=0`, `-j 4`,
+  `CRAFT_FONTS_DIR`): 10/10 steps, **5871 tests run, 5871 passed, 0 failed, 5 skipped**, parity
+  282/296. Pushed to `fork:collab/integration`.
+- **Next.** The app-path term of the queue (`sheet.moveColumns` 336.2 ms, §102); the external item
+  is the re-pin on the merged `craft-libs` (#8139/#8201 still open).
