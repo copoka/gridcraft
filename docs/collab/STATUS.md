@@ -1951,3 +1951,34 @@ Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouche
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5823 tests run, 5823 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 103. A line's plan and its two cell passes stay inside what the edit reaches (2026-12-14)
+
+`origin/main` is still `4e8fe95d` (0 behind / 164 ahead); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); the pin `83724dbd` and `.github` untouched.
+
+- **The cost §102 left.** A line below the data cost 22.2 ms at 80 000 formulas: the plan
+  scanned the whole reverse index and the rewrite walked every cell twice with an empty plan.
+- **The fix.** `CellStore` keeps two derived counts (Python cells, legacy array anchors) as the
+  store changes: `set`/`remove`/`take_rows`/`put_rows` move them with the cells, `get_mut` makes
+  them unknown, `update` keeps them exact for a rewrite that preserves a cell's kind, and
+  `value_mut` is the value-only access recalc writes through. The graph remembers the furthest
+  precedent end per sheet (raised by `insert`, re-indexed by a sheet map, never lowered by a
+  removal), so a line past it answers with the dynamic formulas alone, and both plans carry keys
+  straight into their lists (`dependents_of_range_with`).
+- **Measured** (`structural_recalc.rs`, `CRAFT_BIG_STRUCTURE=1`; 10 000–80 000 formulas): the
+  rewrite below the data **22.2 → 0.0 ms**, the narrowed mid-line 61.3 → 43.4–44.9 ms; the
+  wholesale walk and the patch are unchanged within host variance. `app_line_rewrite.rs`
+  (`CRAFT_BIG_APP=1`): below the data **24.3 → 0.0 ms**, mid-line 69.3 → 56.6 ms, the command
+  190.3 → 194.9 ms, the column move 338.9 → 336.2 ms.
+- **Correctness.** New cases: the counts through set/remove/shift/delete and an in-place edit; a
+  Python literal and an array range below the data still following the line; the reach, the empty
+  plan past every precedent and the grown range after an insertion; §94, `.xlsx` and fuzz green.
+- **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
+  `craft-libs` (#8139/#8201 still open).
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5827 tests run, 5827 passed, 0 failed, 5 skipped**, parity 282/296. Earlier runs failed only on
+the host-load timing gates (`gridcraft-math::gate` 16–25 s over 15 s;
+`many_listed_controls_read_in_linear_time` 5.9 s over 3 s at load 149), both green in isolation.
+Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
