@@ -29,7 +29,7 @@ pub mod view;
 pub mod whatif;
 pub mod wordart;
 
-use gridcraft_calc::Key;
+use gridcraft_calc::{Calc, Key};
 use gridcraft_core::{CellRef, RangeRef};
 use gridcraft_model::Workbook;
 use serde::Serialize;
@@ -452,7 +452,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         }
     }
     if let Some(log) = d.edits.as_mut() {
-        log.extend(edits);
+        log.extend(edits.iter().cloned());
     }
     if changed.len() <= 200_000 {
         fit_rows.extend(changed.iter().map(|(s, c)| (*s, c.row)));
@@ -460,9 +460,15 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", since(t0), changed.len());
     }
-    if structural || recalc_all {
+    // A line edit the command recorded can move the graph along with the cells the workbook has
+    // already shifted (the adapter's `Calc::restructure`, §94–§95): the formulas outside the move
+    // keep their nodes, and only what the line can change is calculated. Anything else the patch
+    // does not cover — a block move, a cell shift, several areas, a sheet whose spill areas moved —
+    // keeps the wholesale pass, which is also the safety net for all of them.
+    let patched = structural && !recalc_all && restructure_lines(&mut d.calc, &mut wb, &edits);
+    if recalc_all || (structural && !patched) {
         d.calc.recalc_all(&mut wb);
-    } else if rebuild_deps {
+    } else if !structural && rebuild_deps {
         d.calc.rebuild(&wb);
         if wb.calc.mode == gridcraft_model::CalcMode::Manual || grown.is_empty() {
             d.calc.cells_changed(&mut wb, &changed);
@@ -471,7 +477,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
             seeds.extend(grown);
             d.calc.cells_changed(&mut wb, &seeds);
         }
-    } else if !changed.is_empty() {
+    } else if !structural && !changed.is_empty() {
         d.calc.cells_changed(&mut wb, &changed);
     }
     controls::sync_linked_values(&mut wb);
@@ -499,6 +505,30 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     d.wb = std::sync::Arc::new(wb);
     d.selection = sel;
     Ok(r)
+}
+
+/// Follows the line edit the commit recorded instead of rebuilding the graph from every formula:
+/// [`Calc::restructure`] moves the graph's keys and precedent areas the way the cells and the
+/// rewritten references already moved, and calculates only what the line can change.
+///
+/// `false` — and [`Calc::recalc_all`] stays the safety net — for everything the patch does not
+/// cover: a commit that recorded no edit or several (a delete of areas, a copied block), an edit of
+/// another kind (a cut-move, an insert or delete of cells), a sheet the workbook no longer holds,
+/// and a sheet whose spill areas a line edit moved. `Calc::restructure` itself refuses that last
+/// case, and a `false` after a patched edit rebuilds the graph from the workbook, so a half-applied
+/// patch costs correctness nothing.
+fn restructure_lines(calc: &mut Calc, wb: &mut Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
+    let [only] = edits else { return false };
+    let (target, edit) = only;
+    let Some(sheet) = wb.sheets.iter().position(|s| s.name == *target) else {
+        return false;
+    };
+    let edit = match *edit {
+        gridcraft_formula::adjust::Edit::Insert { axis, at, count } => gridcraft_calc::Edit::Lines { sheet, axis, at, count, insert: true },
+        gridcraft_formula::adjust::Edit::Delete { axis, at, count } => gridcraft_calc::Edit::Lines { sheet, axis, at, count, insert: false },
+        _ => return false,
+    };
+    calc.restructure(wb, edit)
 }
 
 /// "Set precision as displayed": a number typed, pasted or reformatted is stored as its format

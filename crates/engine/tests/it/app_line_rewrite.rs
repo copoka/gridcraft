@@ -3,15 +3,21 @@
 //! `home.insertRows`/`home.deleteRows` used to run `Workbook::rewrite_refs`, which parses and
 //! adjusts every formula in the workbook; they now take the graph's answer
 //! (`Calc::line_rewrite_plan`) and adjust only the formulas the line can change, the path the
-//! collaboration adapter took in increments 47–48. This case holds both halves:
+//! collaboration adapter took in increments 47–48. The structural recalculation that follows rides
+//! the same graph (`Calc::restructure`, §94–§95) instead of being rebuilt from every formula, and
+//! falls back to `recalc_all` for what the patch does not cover. This case holds all of it:
 //!
 //! - **conformance**: a command and the same edit through the wholesale walk plus a whole
 //!   recalculation leave the same document, cell for cell (a formula reading one cell, a range
 //!   spanning the line, `#REF!`, an `INDIRECT`, a cross-sheet reader and a dynamic array, on rows
 //!   and columns, one area and several), and the `.xlsx` commit carries those same references;
 //!   the rewrite reads only the formulas it names (`rewrite_formulas_read`);
+//! - **the recalculation path**: a sheet with no spill follows the graph and evaluates only what
+//!   the line can change, a sheet whose dynamic array the line would move runs the wholesale pass,
+//!   and both leave the document the wholesale walk does;
 //! - **measurement** (`CRAFT_BIG_APP=1`): the command end to end, its rewrite phase against the
-//!   wholesale walk, and the formulas each reads, on 10 000–80 000 formulas.
+//!   wholesale walk, the whole recalculation it no longer pays, and the formulas each reads, on
+//!   10 000–80 000 formulas.
 
 #![allow(clippy::disallowed_methods)] // a native-only measurement: the clock is read off wasm
 
@@ -118,6 +124,15 @@ fn app(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
     (wb, read)
 }
 
+/// One line command through a session, and how many formulas its recalculation evaluated.
+fn app_recalc(wb: &Workbook, command: &str, lines: &str) -> (Workbook, usize) {
+    let mut s = session(wb);
+    let key = if command.ends_with("Columns") { "cols" } else { "rows" };
+    s.execute(command, serde_json::json!({ key: lines })).expect("the line command");
+    let d = s.doc().expect("a document");
+    ((*d.wb).clone(), d.calc.last_recalc_cells)
+}
+
 /// A cell's formula text in a document, or an empty string.
 fn text(wb: &Workbook, sheet: usize, at: &str) -> String {
     let at = CellRef::parse(at).expect("a cell");
@@ -187,6 +202,49 @@ fn a_line_below_the_data_reads_no_cell_formula() {
     assert_eq!(read, 1, "only the dynamic formula, whose references are known while evaluating");
 }
 
+/// [`workbook`] without its dynamic array: no spill area is laid out, so the recalculation that
+/// follows a line edit can follow the graph instead of running the wholesale pass.
+fn plain() -> Workbook {
+    let mut wb = workbook();
+    if let Some(sheet) = wb.sheet_mut(0) {
+        sheet.remove_cell(CellRef::parse("D1").expect("a cell"));
+    }
+    wb
+}
+
+/// The recalculation after a line edit follows the graph where it can: the spill-free sheet
+/// evaluates only what the line can change and lands on the wholesale walk's document; the sheet
+/// holding a dynamic array — whose spill area is laid out from its anchor's result and does not
+/// move with the anchor — runs the whole recalculation, and lands there too.
+#[test]
+fn the_structural_recalculation_follows_the_graph() {
+    let ws = plain();
+    let total = formulas(&ws);
+    let rows = Axis::Rows;
+    let cases = [
+        Case { name: "insert two rows mid-line", command: "home.insertRows", lines: "5:6", axis: rows, areas: vec![(4, 2)], insert: true },
+        Case { name: "insert a row on the first line", command: "home.insertRows", lines: "1:1", axis: rows, areas: vec![(0, 1)], insert: true },
+        Case { name: "delete a row through a range", command: "home.deleteRows", lines: "6:6", axis: rows, areas: vec![(5, 1)], insert: false },
+        Case { name: "delete the line a formula reads", command: "home.deleteRows", lines: "10:10", axis: rows, areas: vec![(9, 1)], insert: false },
+        Case { name: "insert a column", command: "home.insertColumns", lines: "C:C", axis: Axis::Cols, areas: vec![(2, 1)], insert: true },
+        Case { name: "delete a column", command: "home.deleteColumns", lines: "C:C", axis: Axis::Cols, areas: vec![(2, 1)], insert: false },
+    ];
+    for edit in &cases {
+        let name = edit.name;
+        let (narrowed, evaluated) = app_recalc(&ws, edit.command, edit.lines);
+        let whole = wholesale(&ws, 0, edit.axis, &edit.areas, edit.insert);
+        assert_eq!(cells(&narrowed), cells(&whole), "{name}: the graph-following recalculation leaves the wholesale document");
+        assert!(evaluated < total, "{name}: the recalculation evaluated {evaluated} of {total} formulas");
+    }
+    // A spill area does not move with its anchor, so the patch refuses the edit and the whole
+    // recalculation runs — the document is still the wholesale walk's.
+    let spilled = workbook();
+    let total = formulas(&spilled);
+    let (narrowed, evaluated) = app_recalc(&spilled, "home.deleteRows", "6:6");
+    assert_eq!(cells(&narrowed), cells(&wholesale(&spilled, 0, rows, &[(5, 1)], false)), "the fallback leaves the wholesale document");
+    assert!(evaluated >= total, "the fallback evaluates every formula ({evaluated} of {total} at least)");
+}
+
 /// [`Instant`] as milliseconds, for the measurement's report.
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
@@ -217,12 +275,15 @@ fn big(rows: u32) -> Workbook {
     wb
 }
 
-/// What one size pays: the command end to end, its rewrite phase narrowed and wholesale, and the
-/// formulas each of them reads.
+/// What one size pays: the command end to end, the same edit through the wholesale walk and a whole
+/// recalculation (the path the command took before it followed the graph), the recalculation alone,
+/// its rewrite phase narrowed and wholesale, and the formulas each of them reads.
 struct Profile {
     rows: u32,
     formulas: usize,
     command: Duration,
+    wholesale_command: Duration,
+    whole_recalc: Duration,
     rewrite_narrowed: Duration,
     rewrite_wholesale: Duration,
     rewrite_below: Duration,
@@ -237,9 +298,9 @@ fn profile(rows: u32) -> Profile {
     let total = formulas(&workbook);
     let edit = Rewrite::Insert { axis: Axis::Rows, at: middle, count: 1 };
 
-    // The command end to end: the shift, the features, the rewrite and the structural
-    // recalculation. Timed twice on fresh sessions and the second reported, so the number is the
-    // work and not the first-touch pages.
+    // The command end to end: the shift, the features, the rewrite and the recalculation that
+    // follows the graph. Timed twice on fresh sessions and the second reported, so the number is
+    // the work and not the first-touch pages.
     let run = || {
         let mut s = session(&workbook);
         let started = Instant::now();
@@ -248,6 +309,33 @@ fn profile(rows: u32) -> Profile {
     };
     run();
     let command = run();
+
+    // The same edit through the wholesale walk and a whole recalculation: what the command paid
+    // before the recalculation followed the graph.
+    let before = || {
+        let started = Instant::now();
+        wholesale(&workbook, 0, Axis::Rows, &[(middle, 1)], true);
+        started.elapsed()
+    };
+    before();
+    let wholesale_command = before();
+
+    // The whole recalculation alone, on the shifted workbook: the term the command no longer pays.
+    let recalculation = || {
+        let mut wb = {
+            let mut wb = workbook.clone();
+            if let Some(sheet) = wb.sheet_mut(0) {
+                sheet.cells.shift_rows(middle, 1);
+                sheet.insert_lines(Axis::Rows, middle, 1);
+            }
+            wb
+        };
+        let started = Instant::now();
+        Calc::new().recalc_all(&mut wb);
+        started.elapsed()
+    };
+    recalculation();
+    let whole_recalc = recalculation();
 
     // The rewrite phase alone, on the same shifted workbook: what the command reads now, against
     // the walk over every formula it used to run.
@@ -300,7 +388,19 @@ fn profile(rows: u32) -> Profile {
     below(&calc);
     let (rewrite_below, read_below) = below(&calc);
 
-    Profile { rows, formulas: total, command, rewrite_narrowed, rewrite_wholesale, rewrite_below, read_narrowed, read_wholesale, read_below }
+    Profile {
+        rows,
+        formulas: total,
+        command,
+        wholesale_command,
+        whole_recalc,
+        rewrite_narrowed,
+        rewrite_wholesale,
+        rewrite_below,
+        read_narrowed,
+        read_wholesale,
+        read_below,
+    }
 }
 
 #[test]
@@ -313,11 +413,14 @@ fn the_app_line_command_pays_the_line_and_not_the_workbook() {
     for rows in [2_500, 5_000, 10_000, 20_000] {
         let p = profile(rows);
         eprintln!(
-            "app_line_rewrite: {:>6} rows, {:>6} formulas: the command {:.1} ms; the rewrite {:.1} ms mid-line \
-             ({:.1} ms wholesale, {} of {} formulas read), {:.1} ms below the data ({} read)",
+            "app_line_rewrite: {:>6} rows, {:>6} formulas: the command {:.1} ms against {:.1} ms through the \
+             wholesale walk and a whole recalculation (the recalculation alone {:.1} ms); the rewrite {:.1} ms \
+             mid-line ({:.1} ms wholesale, {} of {} formulas read), {:.1} ms below the data ({} read)",
             p.rows,
             p.formulas,
             ms(p.command),
+            ms(p.wholesale_command),
+            ms(p.whole_recalc),
             ms(p.rewrite_narrowed),
             ms(p.rewrite_wholesale),
             p.read_narrowed,
@@ -329,6 +432,15 @@ fn the_app_line_command_pays_the_line_and_not_the_workbook() {
     }
     for p in &profiles {
         assert_eq!(p.read_wholesale, p.formulas, "{} rows: the wholesale rewrite reads every formula", p.rows);
+        // The recalculation follows the graph, so the command no longer pays a whole recalculation:
+        // it stays well under the same edit through the wholesale walk.
+        assert!(
+            ms(p.command) * 2.0 < ms(p.wholesale_command),
+            "{} rows: the command costs {:.1} ms against {:.1} ms with a whole recalculation",
+            p.rows,
+            ms(p.command),
+            ms(p.wholesale_command)
+        );
         // A line through the middle reaches the formulas below it and the ones that span it, never
         // the whole workbook.
         assert!(p.read_narrowed < p.formulas, "{} rows: the plan read {} of {} formulas", p.rows, p.read_narrowed, p.formulas);

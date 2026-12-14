@@ -387,6 +387,9 @@ pub(crate) fn sync_headers(cx: &mut crate::cmd::Ctx) {
     if renames.is_empty() {
         return;
     }
+    // A formula's structured reference now names another column: its text changed, so the whole
+    // calculation is owed even when the commit's own edit is one the graph can follow.
+    cx.recalc_all = true;
     // Structured references follow the new names.
     for i in 0..cx.wb.sheets.len() {
         let formulas: Vec<(CellRef, std::sync::Arc<Formula>)> =
