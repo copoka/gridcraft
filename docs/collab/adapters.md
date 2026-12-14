@@ -866,3 +866,22 @@ unknown key/id refusal.
 - **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
 - **Next.** The rest of `TASK.md`'s acceptance gaps; the external item is the re-pin on the merged
   `craft-libs` (#8139/#8201 still open).
+
+## 2026-12-14 — the acceptance list's adapter half is held by conformance cases
+
+- **The gap.** TASK §2's one-cell conflict, §8's "two or three clients edit different cells" and
+  §6's "styles, formulas, tables, charts, pivot and print settings survive the commit" were shown
+  by the model's rounds and the big-workbook run, but no adapter conformance case named them, so a
+  later change could move the rule without a red test.
+- **The cases** (`crates/collab-adapter/tests/conformance.rs`, 70 → 74): three clients edit
+  different cells and converge on values and formulas; two editors writing one cell keep the
+  ordered last write and the earlier author's undo is refused (`CellChanged`); a commit of a rich
+  workbook (a bold cell, a table, a chart, a pivot, a conditional format, a list validation and
+  print area/orientation/header) reads back through `Replica::commit` → `Replica::from_commit`
+  with every feature intact; one cell's change set is one operation, under 4 KiB and far smaller
+  than the commit of the 2 500-cell book it belongs to.
+- **The drift.** `origin/main` `4e8fe95d → b0deea8f` (27 commits) merged clean; `.github` did not
+  change.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+- **Next.** The app-side tail the measurements named (`sheet.moveColumns` 336 ms at 80 000, the
+  line command 195 ms); then the external re-pin on the merged `craft-libs` (#8139/#8201).

@@ -1982,3 +1982,30 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 the host-load timing gates (`gridcraft-math::gate` 16–25 s over 15 s;
 `many_listed_controls_read_in_linear_time` 5.9 s over 3 s at load 149), both green in isolation.
 Pushed to `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 104. The acceptance list's adapter half is held by conformance cases (2026-12-14)
+
+`origin/main` moved `4e8fe95d → b0deea8f` (27 commits) and is merged into the line (0 behind /
+166 ahead after the merge); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true`
+(API); the pin `83724dbd` and `.github` untouched.
+
+- **The gap.** TASK §2's one-cell conflict, §8's "two or three clients edit different cells" and
+  §6's "styles, formulas, tables, charts, pivot and print settings survive the commit" were shown
+  by the model's rounds and the big-workbook run, but no adapter conformance case named them, so a
+  later change could move the rule without a red test.
+- **The cases** (`crates/collab-adapter/tests/conformance.rs`, 70 → 74):
+  `three_clients_edit_different_cells_and_converge` (ann, bob and cara write different cells and
+  every peer reads the values and formulas); `two_editors_writing_one_cell_keep_the_ordered_last_write`
+  (the ordered last write wins and the earlier author's undo is `CellChanged`);
+  `a_commit_keeps_styles_tables_charts_pivots_and_print_settings` (a bold cell, a table, a chart,
+  a pivot, a conditional format, a list validation and print area/orientation/header read back
+  through `Replica::commit` → `Replica::from_commit`); `one_cell_change_set_is_not_the_workbook`
+  (one cell is one operation, under 4 KiB and smaller than the commit of the 2 500-cell book).
+- **The drift.** main's 27 commits merged clean; `.github` did not change; the merge commit is on
+  the line and the conformance run was repeated on the merged tree.
+- **What did not move.** The contract, the pin `83724dbd`, the relay and `.github`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5849 tests run, 5849 passed, 0 failed, 5 skipped**, parity 282/296. Behind `collab` the UI crate
+runs 1916 and the app bin 107, all green. Pushed to `fork:collab/integration`; contract, pin, relay
+and `.github` untouched.
