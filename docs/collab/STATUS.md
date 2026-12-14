@@ -2101,3 +2101,30 @@ lines 106 and 119–121 now point at `#5230`/`#5216` instead of the closed `#361
   (`origin/main` `0a714912`, 0 behind).
 
 Pushed to `fork:collab/integration`.
+
+## 109. A column move moves only the graph keys it changes (2026-12-14)
+
+`Graph::restructure` used to take every node of the edited sheet and every cell-precedent entry out
+of the graph, map areas into a fresh `Vec` per node and remap every dependent set through a `Vec`
+per cell — including the columns a move leaves in place. A column move is a window permutation, so
+keys outside it keep their seat: only moved/deleted keys are taken out (`key_changes`), node areas
+map in place, unchanged-key nodes that read the edited sheet map their areas in place, and
+`remap_set` reuses one scratch list. `origin/main` `0a714912` (0 behind); `#5230` (`c67cb589`) and
+`#5216` (`a2cd8d78`) are `mergeable=MERGEABLE` (API); pin `83724dbd`, relay and `.github` untouched.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, one run at
+  10k–80k formulas): the graph patch alone **4 / 11 / 22 / 48 ms** (was 78.5 ms at 80k, §107);
+  `sheet.moveColumns` end to end **19.3 / 49.3 / 103.5 / 217.2 ms** against
+  **41.5 / 113.8 / 260.2 / 531.3 ms** through the wholesale walk and a whole recalculation
+  (whole recalculation alone 22.3 / 60.1 / 140.0 / 309.6 ms), 0 of the sheet's formulas evaluated,
+  the rewrite reads 7 500–60 000 (75%).
+- **Correctness.** The calc column-move case now edits a moved cell after the move and checks the
+  dependent whose key stayed still reads it (the second loop); the engine conformance case
+  (`sheet.moveColumns B:C before 4` against the triple and the `.xlsx` commit) and 74 adapter
+  conformance cases are green.
+- **Next.** The remaining terms of a column move at 80 000 formulas: the rewrite (58.1 ms, §107)
+  and the plan (24.1 ms); the external item stays the re-pin on the merged `craft-libs`.
+
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5876 tests run, 5876 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
