@@ -50,6 +50,19 @@ fn counted_adjusted() {
     REWRITE_FORMULAS_ADJUSTED.with(|count| count.set(count.get() + 1));
 }
 
+/// Records a parallel hinted batch's formulas on this thread: the worker closure does not touch
+/// the thread-local test counters, so the caller adds what the workers returned.
+pub(crate) fn record_parallel_hinted_rewrite(read: usize, adjusted: usize) {
+    counted(read);
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        REWRITE_FORMULAS_IN_PLACE.with(|count| count.set(count.get() + read));
+        REWRITE_FORMULAS_ADJUSTED.with(|count| count.set(count.get() + adjusted));
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = adjusted;
+}
+
 /// How many cell formulas on this thread a narrowed structural rewrite rebuilt from its adjusted
 /// tree (see [`Workbook::rewrite_refs_many_visiting`]) since the last reset. Test-support only.
 #[cfg(any(test, feature = "test-support"))]
@@ -757,16 +770,31 @@ impl Workbook {
                         break;
                     }
                 }
-                if let Some((i, _c, formula)) = first {
+                if let Some((i, c, formula)) = first {
                     let sh = Arc::make_mut(shared);
-                    // The changed formula found by the probe is stored as found (it was counted
-                    // there); the rest of the hints go through the store's one-walk batch, which
-                    // looks each hinted cell once and keeps the derived counts exact.
-                    let mut probe = Some(formula);
-                    sh.cells.rewrite_formulas_hinted(&hinted[i..], |_, old| match probe.take() {
-                        Some(formula) => Some(formula),
-                        None => rewrite_cell(old),
-                    });
+                    // A large structural hinted rewrite splits its touched bands across workers,
+                    // each worker adjusting its own formulas with a pure closure (the counters
+                    // are added from the summary on this thread). The small path keeps the
+                    // single-walk batch, whose closure counts as it goes.
+                    let parallel = edits.is_some() && hinted.len() - i >= crate::store::PARALLEL_HINT_MIN && cfg!(not(target_arch = "wasm32"));
+                    if parallel && let Some((target, edit_list)) = edits {
+                        let eager = |_: CellRef, old: &Formula| -> Option<Formula> {
+                            let new = old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edit_list))??;
+                            Some(Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) })
+                        };
+                        let stats = sh.cells.rewrite_formulas_hinted_parallel(&hinted[i..], Some(c), &eager);
+                        record_parallel_hinted_rewrite(stats.read, stats.adjusted);
+                        drop(formula);
+                    } else {
+                        // The changed formula found by the probe is stored as found (it was counted
+                        // there); the rest of the hints go through the store's one-walk batch, which
+                        // looks each hinted cell once and keeps the derived counts exact.
+                        let mut probe = Some(formula);
+                        sh.cells.rewrite_formulas_hinted(&hinted[i..], |_, old| match probe.take() {
+                            Some(formula) => Some(formula),
+                            None => rewrite_cell(old),
+                        });
+                    }
                     copied = Some(sh);
                 }
             } else if !cells.is_empty() {
@@ -1498,5 +1526,57 @@ mod tests {
         assert!(many.windows(2).all(|w| w[0] < w[1]), "ascending without repeats");
         assert!(!many.contains(&0) && !many.contains(&(u32::MAX - 1)) && !many.contains(&u32::MAX));
         assert_eq!(wb.free_object_ids(0), Vec::<u32>::new());
+    }
+
+    /// A large hinted structural rewrite splits its touched bands across workers: every hinted
+    /// formula is read, adjusted and stored once, the new trees match the rows' moved references,
+    /// the old snapshot keeps its own formulas, and the worker summary lands in the counters.
+    #[test]
+    fn a_large_hinted_rewrite_splits_its_bands_across_workers() -> Result<(), Box<dyn std::error::Error>> {
+        use gridcraft_formula::adjust::{Axis, Edit};
+        const ROWS: u32 = 5_000;
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for row in 0..ROWS {
+                sheet.cells.set(gridcraft_core::CellRef::new(row, 0), crate::Cell::value(gridcraft_core::Value::Number(f64::from(row))));
+                sheet.set_cell(
+                    gridcraft_core::CellRef::new(row, 1),
+                    crate::Cell {
+                        value: gridcraft_core::Value::Empty,
+                        formula: Some(Arc::new(Formula::new(&format!("=A{}", row + 1)))),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let snapshot = wb.clone();
+        wb.sheet_mut(0).ok_or("a sheet")?.cells.shift_rows(0, 1);
+        let hints = vec![(1..=ROWS).map(|row| gridcraft_core::CellRef::new(row, 1)).collect::<Vec<_>>()];
+        let edit = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_in_place();
+        reset_rewrite_formulas_adjusted();
+        crate::store::reset_cell_update_calls();
+        crate::store::reset_hinted_rewrite_cells();
+        crate::store::reset_parallel_hint_chunks();
+        wb.rewrite_refs_many_visiting("Data", &[edit], &hints)?;
+        assert!(crate::store::parallel_hint_chunks() > 1, "a large hinted rewrite runs its bands across workers");
+        assert_eq!(rewrite_formulas_read(), ROWS as usize, "every hinted formula was read");
+        assert_eq!(rewrite_formulas_in_place(), ROWS as usize, "and adjusted by the structural pass");
+        assert_eq!(rewrite_formulas_adjusted(), ROWS as usize, "each changed tree once");
+        assert_eq!(crate::store::hinted_rewrite_cells(), ROWS as usize, "the hinted batch stored every changed formula");
+        assert_eq!(crate::store::cell_update_calls(), 0, "without a per-cell update");
+        assert!(!Arc::ptr_eq(wb.sheets.first().ok_or("sheet")?, snapshot.sheets.first().ok_or("sheet")?), "a changed sheet is copied");
+        let read = |wb: &Workbook, row: u32| -> Result<String, Box<dyn std::error::Error>> {
+            let f = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, 1))).and_then(|c| c.formula.clone()).ok_or("formula")?;
+            Ok(f.text.as_str().to_owned())
+        };
+        for row in 1..=ROWS {
+            assert_eq!(read(&wb, row)?, format!("A{}", row + 1), "row {row}: the moved reference follows its data");
+            assert_eq!(read(&snapshot, row - 1)?, format!("A{row}"), "row {row}: the snapshot keeps its own");
+        }
+        Ok(())
     }
 }

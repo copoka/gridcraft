@@ -18,6 +18,10 @@ const BAND: u32 = 64;
 // Cells the store takes out through `take_rows` and puts back through `put_rows` on this thread
 // since the last reset. A column move that permutes each row's columns in place leaves both at
 // zero; the counter only exists for this crate's tests and the `test-support` feature.
+/// The smallest hinted rewrite that is split across workers (a band per worker chunk); below it
+/// the thread handoff costs more than the formulas it saves.
+pub(crate) const PARALLEL_HINT_MIN: usize = 4096;
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ROWS_TAKEN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -26,6 +30,7 @@ thread_local! {
     static HINTED_REWRITE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_IN_PLACE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARALLEL_HINT_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -70,6 +75,26 @@ fn record_cell_update() {
 }
 #[cfg(not(any(test, feature = "test-support")))]
 fn record_cell_update() {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_parallel_chunks(n: usize) {
+    PARALLEL_HINT_CHUNKS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_parallel_chunks(_: usize) {}
+
+/// Worker chunks a parallel hinted formula rewrite ran on this thread since the last reset: a
+/// large rewrite splits its bands across workers, a small one stays on one. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn parallel_hint_chunks() -> usize {
+    PARALLEL_HINT_CHUNKS.with(std::cell::Cell::get)
+}
+
+/// Starts [`parallel_hint_chunks`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_parallel_hint_chunks() {
+    PARALLEL_HINT_CHUNKS.with(|count| count.set(0));
+}
 
 #[cfg(any(test, feature = "test-support"))]
 fn record_hinted_rewrite(n: usize) {
@@ -175,6 +200,139 @@ fn rewrite_band_hints(
             }
         }
         h = he;
+    }
+}
+
+/// What a [`CellStore::rewrite_formulas_hinted_parallel`] batch did: the hinted formulas read
+/// (formula cells met, not counting the caller's already-counted probe), the changed formulas it
+/// replaced and the array-anchor delta the store's derived count needs. Internal to the model.
+#[derive(Debug, Default)]
+pub(crate) struct ParallelHintedRewrite {
+    pub(crate) read: usize,
+    pub(crate) replaced: usize,
+    pub(crate) adjusted: usize,
+    array_delta: i64,
+}
+
+/// One band a parallel hinted rewrite touches: its key, the range of its hints and the band taken
+/// out of the store while the workers run.
+type BandJob = (u32, std::ops::Range<usize>, Arc<Band>);
+
+/// Runs the touched bands of a parallel hinted rewrite: split the jobs into chunks (up to sixteen
+/// workers, never on wasm) and process each chunk on its own worker. A single chunk runs on this
+/// thread. Each chunk owns its bands; the stats are summed in job order.
+fn rewrite_jobs(
+    jobs: &mut [BandJob],
+    hints: &[CellRef],
+    probe: Option<CellRef>,
+    f: &(impl Fn(CellRef, &Formula) -> Option<Formula> + Sync),
+) -> ParallelHintedRewrite {
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16).min(jobs.len());
+    if workers <= 1 {
+        let mut stats = ParallelHintedRewrite::default();
+        for (_, range, band) in jobs.iter_mut() {
+            rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
+        }
+        return stats;
+    }
+    record_parallel_chunks(workers);
+    let chunk_size = jobs.len().div_ceil(workers);
+    let chunks: Vec<&mut [BandJob]> = jobs.chunks_mut(chunk_size).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut stats = ParallelHintedRewrite::default();
+                    for (_, range, band) in chunk.iter_mut() {
+                        rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
+                    }
+                    stats
+                })
+            })
+            .collect();
+        let mut stats = ParallelHintedRewrite::default();
+        for handle in handles {
+            let part = handle.join().unwrap_or_default();
+            stats.read += part.read;
+            stats.replaced += part.replaced;
+            stats.adjusted += part.adjusted;
+            stats.array_delta += part.array_delta;
+        }
+        stats
+    })
+}
+
+/// One worker's share of a parallel hinted rewrite: probe the band without copying it, collect
+/// the changed formulas, then copy the band once and store them; a band with no change stays
+/// shared. The caller's probe cell is neither read nor adjusted here (it was counted before).
+fn rewrite_band_parallel(
+    slot: &mut Arc<Band>,
+    hints: &[CellRef],
+    probe: Option<CellRef>,
+    f: &(impl Fn(CellRef, &Formula) -> Option<Formula> + Sync),
+    stats: &mut ParallelHintedRewrite,
+) {
+    // An unshared band (the common case after a cell move that already copied it) is rewritten
+    // in place; only a band still shared with a snapshot probes first and copies on a change.
+    if Arc::strong_count(slot) == 1
+        && let Some(band) = Arc::get_mut(slot)
+    {
+        for &hint in hints {
+            let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) else { continue };
+            let Some(old) = cell.formula.as_ref() else { continue };
+            let old_array = old.array.is_some();
+            let is_probe = probe == Some(hint);
+            if !is_probe {
+                stats.read += 1;
+            }
+            let next = f(hint, old);
+            if let Some(new) = next {
+                if !is_probe {
+                    stats.adjusted += 1;
+                }
+                if old_array != new.array.is_some() {
+                    stats.array_delta += if new.array.is_some() { 1 } else { -1 };
+                }
+                cell.formula = Some(Arc::new(new));
+                stats.replaced += 1;
+            }
+        }
+        return;
+    }
+    let mut changes: Vec<(CellRef, Formula)> = Vec::new();
+    {
+        let band: &Band = slot;
+        for &hint in hints {
+            let Some(cell) = band.rows.get(&hint.row).and_then(|cols| cols.get(&hint.col)) else { continue };
+            let Some(formula) = cell.formula.as_ref() else { continue };
+            let is_probe = probe == Some(hint);
+            if !is_probe {
+                stats.read += 1;
+            }
+            if let Some(new) = f(hint, formula) {
+                if !is_probe {
+                    stats.adjusted += 1;
+                }
+                changes.push((hint, new));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let band = Arc::make_mut(slot);
+    for (hint, new) in changes {
+        let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) else { continue };
+        let Some(old) = cell.formula.as_ref() else { continue };
+        if old.array.is_some() != new.array.is_some() {
+            stats.array_delta += if new.array.is_some() { 1 } else { -1 };
+        }
+        cell.formula = Some(Arc::new(new));
+        stats.replaced += 1;
     }
 }
 
@@ -360,6 +518,52 @@ impl CellStore {
             record_hinted_rewrite(replaced);
         }
         replaced
+    }
+    /// [`CellStore::rewrite_formulas_hinted`] for a large hinted rewrite: the hints are grouped by
+    /// band and the bands are split across worker chunks (`std::thread::scope`, never on wasm),
+    /// each worker probing and rewriting its own bands in parallel. The caller's `f` must be
+    /// pure (results do not depend on the thread) and `Sync`; `probe` names the one hinted cell
+    /// the caller already probed and counted (its work is not counted again here). A band stays
+    /// shared with a snapshot unless one of its hinted formulas changes. Returns how many hinted
+    /// formulas were read and how many were replaced.
+    pub(crate) fn rewrite_formulas_hinted_parallel(
+        &mut self,
+        hints: &[CellRef],
+        probe: Option<CellRef>,
+        f: &(impl Fn(CellRef, &Formula) -> Option<Formula> + Sync),
+    ) -> ParallelHintedRewrite {
+        debug_assert!(hints.windows(2).all(|w| w[0] < w[1]), "its hints are sorted and unique");
+        let mut ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+        let mut i = 0;
+        while i < hints.len() {
+            let band_key = hints[i].row / BAND;
+            let mut j = i + 1;
+            while j < hints.len() && hints[j].row / BAND == band_key {
+                j += 1;
+            }
+            ranges.push((band_key, i..j));
+            i = j;
+        }
+        // Take the touched bands out of the map so workers own disjoint bands; untouched bands
+        // stay in the map, shared with any snapshot.
+        let mut jobs: Vec<(u32, std::ops::Range<usize>, Arc<Band>)> =
+            ranges.into_iter().filter_map(|(key, range)| Some((key, range, self.bands.remove(&key)?))).collect();
+        if jobs.is_empty() {
+            return ParallelHintedRewrite::default();
+        }
+        let stats = rewrite_jobs(&mut jobs, hints, probe, f);
+        for (key, _range, band) in jobs {
+            self.bands.insert(key, band);
+        }
+        if stats.array_delta != 0
+            && let Some(n) = self.arrays
+        {
+            self.arrays = Some((n as i64 + stats.array_delta).max(0) as usize);
+        }
+        if stats.replaced > 0 {
+            record_hinted_rewrite(stats.replaced);
+        }
+        stats
     }
     /// The stored cell's mutable slot, copying the band when it is shared.
     fn cell_mut(&mut self, c: CellRef) -> Option<&mut Cell> {

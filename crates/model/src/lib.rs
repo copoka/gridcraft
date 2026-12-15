@@ -39,8 +39,8 @@ pub use workbook::{
 
 #[cfg(any(test, feature = "test-support"))]
 pub use store::{
-    cell_update_calls, hinted_rewrite_cells, move_cols_in_place_rows, move_cols_reinserted_cells, reset_cell_update_calls,
-    reset_hinted_rewrite_cells, reset_move_cols_counters,
+    cell_update_calls, hinted_rewrite_cells, move_cols_in_place_rows, move_cols_reinserted_cells, parallel_hint_chunks, reset_cell_update_calls,
+    reset_hinted_rewrite_cells, reset_move_cols_counters, reset_parallel_hint_chunks,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use workbook::{
