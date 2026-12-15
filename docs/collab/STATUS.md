@@ -2281,3 +2281,31 @@ and `.github` untouched.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5882 tests run, 5882 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+
+## 115. A column move's graph patch keeps its block permutation local (2026-12-15)
+
+A block column move mapped its nodes and precedent index through the generic shift dispatch:
+every node predicate rebuilt sheet/cell, every moved node area went through `map_area`'s line
+arms, every dependent key in every set walked `dropped.contains` and `key_changes`, and stayed
+nodes mapped each area three times. The graph patch now has a block path: `map_block` is a
+scalar mapping (`u32`), moved nodes extract by their column permutation and map areas through
+`map_area_block` (one-column areas map directly, areas outside the window stay put), stayed
+nodes map a single area in one pass, and dependent sets remap through `remap_set_block` without
+a per-key sheet or hash lookup (a one-key set replaces its key in place); the generic
+line/sheet path is unchanged and a block with a dropped key keeps its generic remap.
+`take_where` uses `HashMap::extract_if`.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries on one host, 20 000 rows / 80 000 formulas): the graph patch **48 -> 35 ms** (27%),
+  the command **193.6 -> 181.6 ms** against 721.4 -> 680.4 ms through the wholesale walk and a
+  whole recalculation; plan, cell window and rewrite did not move beyond the host's load.
+- **Correctness.** The calc column-move case asserts the generic set walk is not called
+  (`take_remap_sets() == 0`; the old path gives 5 on the case's formulas), and calc/adapter
+  conformance, the engine app structural case and the `.xlsx` commit stay green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~39–42 ms), the graph patch (~35 ms) and
+  the cell window (~30 ms); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5881 tests run, 5881 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
