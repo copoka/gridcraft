@@ -2361,6 +2361,7 @@ records the replaced formulas once, and `parallel_hint_chunks` names the split p
 - **Next.** Remaining at 80 000 formulas: the graph patch (~35 ms, §115) and the cell window
   (~18 ms); the external item stays the re-pin on the merged `craft-libs`.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
-**5883 tests run, 5883 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
-(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
-`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+**5886 tests run, 5886 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d250e9c7`
+(0 behind; merged cleanly over the print-area/view/functions tests); `#5230` (`c67cb589`) and
+`#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched.
+Pushed to `fork:collab/integration`.
