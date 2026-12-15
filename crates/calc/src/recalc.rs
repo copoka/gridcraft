@@ -672,14 +672,7 @@ impl Calc {
         let far = from.saturating_add(count).max(to.saturating_add(count));
         let hi = far.saturating_sub(1).min(gridcraft_core::MAX_COLS - 1);
         let mut carry_into = |(si, cell): Key| {
-            let cell = if si == sheet {
-                match map_block(cell.col, from, count, to) {
-                    Some(col) => CellRef { col, ..cell },
-                    None => return,
-                }
-            } else {
-                cell
-            };
+            let cell = if si == sheet { CellRef { col: map_block(cell.col, from, count, to), ..cell } } else { cell };
             if let Some(list) = plan.get_mut(si) {
                 list.push(cell);
             }
@@ -1696,11 +1689,17 @@ pub(crate) mod tests {
         ];
         moved.rewrite_refs_many("Data", &edits).expect("the rewrite");
         super::graph::take_cell_rows_mapped();
+        super::graph::take_remap_sets();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
         assert_eq!(
             super::graph::take_cell_rows_mapped(),
             0,
             "a column move carries each precedent column's row map whole instead of mapping its rows"
+        );
+        assert_eq!(
+            super::graph::take_remap_sets(),
+            0,
+            "a column move remaps each dependent set through the block permutation, not the generic key walk"
         );
         let mut whole = moved.clone();
         Calc::new().recalc_all(&mut whole);
