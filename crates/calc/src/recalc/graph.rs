@@ -4,6 +4,7 @@ use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_formula::adjust::{Axis, map_index, map_span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::{Deref, DerefMut};
 
 /// A fast, non-cryptographic hasher for cell keys (FxHash-style multiply-rotate).
 #[derive(Default, Clone, Copy)]
@@ -42,6 +43,9 @@ thread_local! {
     static RANGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CELL_ROWS_MAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAP_SETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INLINE_AREA_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INLINE_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEAP_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -78,9 +82,289 @@ fn note_remap_set() {
     REMAP_SETS.with(|calls| calls.set(calls.get() + 1));
 }
 
+/// Counts the moved nodes whose precedent areas were mapped in the node itself (no allocation
+/// walk): a column move keeps the first two areas inline.
+#[cfg(test)]
+pub(super) fn take_inline_area_maps() -> usize {
+    INLINE_AREA_MAPS.with(|maps| maps.replace(0))
+}
+
+#[cfg(test)]
+fn note_inline_area_map() {
+    INLINE_AREA_MAPS.with(|maps| maps.set(maps.get() + 1));
+}
+
+/// Counts the dependent rows a block column move remapped in place (one or two keys inline) and
+/// the rows that kept the larger set walk.
+#[cfg(test)]
+pub(super) fn take_inline_dep_maps() -> usize {
+    INLINE_DEP_MAPS.with(|maps| maps.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_heap_dep_maps() -> usize {
+    HEAP_DEP_MAPS.with(|maps| maps.replace(0))
+}
+
+#[cfg(test)]
+fn note_inline_dep_map() {
+    INLINE_DEP_MAPS.with(|maps| maps.set(maps.get() + 1));
+}
+
+#[cfg(test)]
+fn note_heap_dep_map() {
+    HEAP_DEP_MAPS.with(|maps| maps.set(maps.get() + 1));
+}
+
+/// Precedent areas a formula usually keeps in hand: most formulas read one or two cells or ranges,
+/// so the first two areas live in the node itself instead of an allocation the graph walk chases
+/// across memory every structural edit.
+const INLINE_AREAS: usize = 2;
+
+const EMPTY_AREA: Area = Area { sheet: 0, range: RangeRef { start: CellRef { row: 0, col: 0 }, end: CellRef { row: 0, col: 0 } } };
+
+/// A node's precedent areas: up to [`INLINE_AREAS`] inline, more in a vector.
+#[derive(Clone, Debug)]
+pub(super) enum Areas {
+    Inline { len: u8, items: [Area; INLINE_AREAS] },
+    Heap(Vec<Area>),
+}
+
+impl Default for Areas {
+    fn default() -> Self {
+        Areas::Inline { len: 0, items: [EMPTY_AREA; INLINE_AREAS] }
+    }
+}
+
+impl From<Vec<Area>> for Areas {
+    fn from(mut areas: Vec<Area>) -> Self {
+        if areas.len() > INLINE_AREAS {
+            return Areas::Heap(areas);
+        }
+        let len = areas.len() as u8;
+        let mut items = [EMPTY_AREA; INLINE_AREAS];
+        for (slot, area) in items.iter_mut().zip(areas.drain(..)) {
+            *slot = area;
+        }
+        Areas::Inline { len, items }
+    }
+}
+
+impl Deref for Areas {
+    type Target = [Area];
+    fn deref(&self) -> &[Area] {
+        match self {
+            Areas::Inline { len, items } => &items[..usize::from(*len)],
+            Areas::Heap(areas) => areas,
+        }
+    }
+}
+
+impl DerefMut for Areas {
+    fn deref_mut(&mut self) -> &mut [Area] {
+        match self {
+            Areas::Inline { len, items } => &mut items[..usize::from(*len)],
+            Areas::Heap(areas) => areas,
+        }
+    }
+}
+
+impl Areas {
+    #[cfg(test)]
+    pub(super) fn is_inline(&self) -> bool {
+        matches!(self, Areas::Inline { .. })
+    }
+
+    pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut Area) -> bool) {
+        match self {
+            Areas::Inline { len, items } => {
+                let mut kept = 0usize;
+                for i in 0..usize::from(*len) {
+                    if f(&mut items[i]) {
+                        if kept != i {
+                            items[kept] = items[i];
+                        }
+                        kept += 1;
+                    }
+                }
+                *len = kept as u8;
+            }
+            Areas::Heap(areas) => areas.retain_mut(f),
+        }
+    }
+}
+
+/// Dependents of one single-cell precedent row: one or two formula keys inline (the common case),
+/// more in a set. A block column move permutes an inline key's column in place.
+#[derive(Clone, Debug, Default)]
+pub(super) enum Deps {
+    #[default]
+    None,
+    One(Key),
+    Two(Key, Key),
+    Many(HashSet<Key>),
+}
+
+pub(super) enum DepsIter<'a> {
+    Empty,
+    One(Option<&'a Key>),
+    Two(Option<&'a Key>, Option<&'a Key>),
+    Many(std::collections::hash_set::Iter<'a, Key>),
+}
+
+impl<'a> Iterator for DepsIter<'a> {
+    type Item = &'a Key;
+    fn next(&mut self) -> Option<&'a Key> {
+        match self {
+            DepsIter::Empty => None,
+            DepsIter::One(a) => a.take(),
+            DepsIter::Two(a, b) => a.take().or_else(|| b.take()),
+            DepsIter::Many(it) => it.next(),
+        }
+    }
+}
+
+impl Deps {
+    fn is_empty(&self) -> bool {
+        match self {
+            Deps::None => true,
+            Deps::One(_) | Deps::Two(..) => false,
+            Deps::Many(set) => set.is_empty(),
+        }
+    }
+
+    fn insert(&mut self, k: Key) {
+        match self {
+            Deps::None => *self = Deps::One(k),
+            Deps::One(a) => {
+                if *a != k {
+                    *self = Deps::Two(*a, k);
+                }
+            }
+            Deps::Two(a, b) => {
+                if *a != k && *b != k {
+                    let mut set = HashSet::default();
+                    set.insert(*a);
+                    set.insert(*b);
+                    set.insert(k);
+                    *self = Deps::Many(set);
+                }
+            }
+            Deps::Many(set) => {
+                set.insert(k);
+            }
+        }
+    }
+
+    fn remove(&mut self, k: &Key) -> bool {
+        match self {
+            Deps::None => false,
+            Deps::One(a) => {
+                if a == k {
+                    *self = Deps::None;
+                    true
+                } else {
+                    false
+                }
+            }
+            Deps::Two(a, b) => {
+                if a == k {
+                    *self = Deps::One(*b);
+                    true
+                } else if b == k {
+                    *self = Deps::One(*a);
+                    true
+                } else {
+                    false
+                }
+            }
+            Deps::Many(set) => set.remove(k),
+        }
+    }
+
+    fn iter(&self) -> DepsIter<'_> {
+        match self {
+            Deps::None => DepsIter::Empty,
+            Deps::One(a) => DepsIter::One(Some(a)),
+            Deps::Two(a, b) => DepsIter::Two(Some(a), Some(b)),
+            Deps::Many(set) => DepsIter::Many(set.iter()),
+        }
+    }
+
+    /// Moves this row's dependent keys through a block column move: an inline key's column is
+    /// assigned in place (no hash set rebuild), a larger set keeps the set remap.
+    fn remap_block(&mut self, edited: usize, from: u32, count: u32, to: u32, scratch: &mut Vec<Key>) {
+        match self {
+            Deps::None => {}
+            Deps::One(k) => {
+                #[cfg(test)]
+                note_inline_dep_map();
+                if k.0 == edited {
+                    let col = map_block(k.1.col, from, count, to);
+                    if col != k.1.col {
+                        k.1.col = col;
+                    }
+                }
+            }
+            Deps::Two(a, b) => {
+                #[cfg(test)]
+                note_inline_dep_map();
+                if a.0 == edited {
+                    let col = map_block(a.1.col, from, count, to);
+                    if col != a.1.col {
+                        a.1.col = col;
+                    }
+                }
+                if b.0 == edited {
+                    let col = map_block(b.1.col, from, count, to);
+                    if col != b.1.col {
+                        b.1.col = col;
+                    }
+                }
+            }
+            Deps::Many(set) => {
+                #[cfg(test)]
+                note_heap_dep_map();
+                remap_set_block(set, edited, from, count, to, scratch);
+            }
+        }
+    }
+
+    /// Moves this row's dependent keys with any structural edit and drops the ones resolved again.
+    fn remap(&mut self, shift: &Shift, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+        #[cfg(test)]
+        note_remap_set();
+        match self {
+            Deps::None => {}
+            Deps::One(k) => {
+                if dropped.contains(k) {
+                    *self = Deps::None;
+                    return;
+                }
+                match map_key(shift, *k) {
+                    Some(moved) => *k = moved,
+                    None => *self = Deps::None,
+                }
+            }
+            Deps::Two(a, b) => {
+                let moved = |k: Key| if dropped.contains(&k) { None } else { map_key(shift, k) };
+                let first = moved(*a);
+                let second = moved(*b);
+                *self = match (first, second) {
+                    (Some(x), Some(y)) if x == y => Deps::One(x),
+                    (Some(x), Some(y)) => Deps::Two(x, y),
+                    (Some(x), None) | (None, Some(x)) => Deps::One(x),
+                    (None, None) => Deps::None,
+                };
+            }
+            Deps::Many(set) => remap_set(set, shift, dropped, scratch),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Node {
-    pub(super) areas: Vec<Area>,
+    pub(super) areas: Areas,
     pub(super) dynamic: bool,
 }
 
@@ -312,7 +596,7 @@ pub struct Graph {
     pub(super) nodes: HashMap<Key, Node>,
     /// (sheet, col) → row → dependents of single-cell precedents: a point lookup is two map
     /// lookups, and a range query over whole columns reaches only the columns it names.
-    cell_deps: HashMap<(usize, u32), BTreeMap<u32, HashSet<Key>>>,
+    cell_deps: HashMap<(usize, u32), BTreeMap<u32, Deps>>,
     /// (sheet, col) → row intervals of the ranges (up to `WIDE` columns) that cover the column
     col_deps: HashMap<(usize, u32), Intervals<Key>>,
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
@@ -363,7 +647,7 @@ impl Graph {
 
     pub(super) fn insert(&mut self, k: Key, node: Node) {
         self.remove(k);
-        for area in &node.areas {
+        for area in node.areas.iter() {
             self.note_end(area.sheet, area.range);
         }
         let (cells, cols, wide) = Self::entries(&node.areas);
@@ -567,7 +851,7 @@ impl Graph {
 
     /// Precedent areas of a formula cell (for Trace Precedents).
     pub fn precedents_of(&self, k: Key) -> Vec<Area> {
-        self.nodes.get(&k).map(|n| n.areas.clone()).unwrap_or_default()
+        self.nodes.get(&k).map(|n| n.areas.to_vec()).unwrap_or_default()
     }
 }
 
@@ -802,8 +1086,6 @@ where
 /// whose entries all keep their key is left alone; `scratch` is reused across sets so a shift does
 /// not allocate a list per cell.
 fn remap_set(set: &mut HashSet<Key>, shift: &Shift, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
-    #[cfg(test)]
-    note_remap_set();
     let drop_any = !dropped.is_empty();
     if !set.iter().any(|k| (drop_any && dropped.contains(k)) || key_changes(shift, *k)) {
         return;
@@ -1101,6 +1383,10 @@ impl Graph {
         for (k, mut node) in moving {
             let key = (k.0, CellRef { col: map_block(k.1.col, from, count, to), ..k.1 });
             let mut again = false;
+            #[cfg(test)]
+            if node.areas.is_inline() {
+                note_inline_area_map();
+            }
             for area in node.areas.iter_mut() {
                 match map_area_block(*area, edited_sheet, from, count, to) {
                     Some(mapped) => {
@@ -1193,11 +1479,11 @@ impl Graph {
             for rows in self.cell_deps.values_mut() {
                 if fast {
                     for set in rows.values_mut() {
-                        remap_set_block(set, edited_sheet, from, count, to, scratch);
+                        set.remap_block(edited_sheet, from, count, to, scratch);
                     }
                 } else {
                     rows.retain(|_, set| {
-                        remap_set(set, shift, dropped, scratch);
+                        set.remap(shift, dropped, scratch);
                         !set.is_empty()
                     });
                 }
@@ -1206,11 +1492,11 @@ impl Graph {
                 let new_col = map_block(col, from, count, to);
                 if fast {
                     for set in rows.values_mut() {
-                        remap_set_block(set, edited_sheet, from, count, to, scratch);
+                        set.remap_block(edited_sheet, from, count, to, scratch);
                     }
                 } else {
                     rows.retain(|_, set| {
-                        remap_set(set, shift, dropped, scratch);
+                        set.remap(shift, dropped, scratch);
                         !set.is_empty()
                     });
                 }
@@ -1226,14 +1512,14 @@ impl Graph {
             });
             for rows in self.cell_deps.values_mut() {
                 rows.retain(|_, set| {
-                    remap_set(set, shift, dropped, scratch);
+                    set.remap(shift, dropped, scratch);
                     !set.is_empty()
                 });
             }
             for ((sheet, col), mut rows) in moving {
                 let (Some(new_sheet), Some(new_col)) = (map_sheet(shift, sheet), map_col(shift, sheet, col)) else { continue };
                 rows.retain(|_, set| {
-                    remap_set(set, shift, dropped, scratch);
+                    set.remap(shift, dropped, scratch);
                     !set.is_empty()
                 });
                 if !rows.is_empty() {
@@ -1249,7 +1535,7 @@ impl Graph {
             if same_column {
                 let mut rows = rows;
                 rows.retain(|_, set| {
-                    remap_set(set, shift, dropped, scratch);
+                    set.remap(shift, dropped, scratch);
                     !set.is_empty()
                 });
                 if !rows.is_empty() {
@@ -1262,9 +1548,12 @@ impl Graph {
                 #[cfg(test)]
                 note_cell_row();
                 let Some(new_row) = map_row(shift, sheet, row) else { continue };
-                remap_set(&mut set, shift, dropped, scratch);
+                set.remap(shift, dropped, scratch);
                 if !set.is_empty() {
-                    self.cell_deps.entry((new_sheet, new_col)).or_default().entry(new_row).or_default().extend(set);
+                    let target = self.cell_deps.entry((new_sheet, new_col)).or_default().entry(new_row).or_default();
+                    for k in set.iter() {
+                        target.insert(*k);
+                    }
                 }
             }
         }

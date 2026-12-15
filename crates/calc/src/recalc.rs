@@ -35,8 +35,8 @@ mod pass_host;
 
 #[cfg(test)]
 use graph::Intervals;
+use graph::{Areas, HashMap, HashSet, Node, Shift, Taken, map_block};
 pub use graph::{FxHasher, Graph, Key};
-use graph::{HashMap, HashSet, Node, Shift, Taken, map_block};
 use pass_host::{PassHost, spills_as_before};
 
 /// A structural edit the caller has already applied to the workbook, as recalculation sees it: it
@@ -103,9 +103,9 @@ fn node_at(wb: &Workbook, (si, c): Key) -> Option<Node> {
     let cell = wb.sheet(si)?.cell(c)?;
     if let Some(formula) = &cell.formula {
         let (areas, dynamic) = formula.with_expr(|e| precedents(wb, si, e))?;
-        return Some(Node { areas, dynamic });
+        return Some(Node { areas: areas.into(), dynamic });
     }
-    cell.py.is_some().then_some(Node { areas: Vec::new(), dynamic: false })
+    cell.py.is_some().then_some(Node { areas: Areas::default(), dynamic: false })
 }
 
 /// `cell` as `lines` carry a cell of the edited sheet: each edit moves the index on `axis`, and a
@@ -344,14 +344,14 @@ impl Calc {
                 if let Some(f) = &cell.formula
                     && let Some((areas, dynamic)) = f.with_expr(|e| precedents(wb, si, e))
                 {
-                    self.graph.insert((si, c), Node { areas, dynamic });
+                    self.graph.insert((si, c), Node { areas: areas.into(), dynamic });
                     if cell.value == Value::Error(CellError::Circ) {
                         circ.push((si, c));
                     }
                 } else if cell.py.is_some() {
                     // A Python cell lays out its kept result, so it is calculated like a formula
                     // that reads nothing: its spill is blocked and unblocked like a formula's.
-                    self.graph.insert((si, c), Node { areas: Vec::new(), dynamic: false });
+                    self.graph.insert((si, c), Node { areas: Areas::default(), dynamic: false });
                 }
             }
         }
@@ -465,11 +465,11 @@ impl Calc {
             let spills = py.and_then(|p| p.result_value()).is_some_and(|v| matches!(v, Value::Array(_)));
             match precedent {
                 Some((areas, dynamic)) => {
-                    self.graph.insert(k, Node { areas, dynamic });
+                    self.graph.insert(k, Node { areas: areas.into(), dynamic });
                 }
                 // See `rebuild`: its spill is laid out again from its result when it is calculated.
                 None if python => {
-                    self.graph.insert(k, Node { areas: Vec::new(), dynamic: false });
+                    self.graph.insert(k, Node { areas: Areas::default(), dynamic: false });
                     // New code has no result yet: the spill the cell had (its old result's, or a
                     // formula's) goes, and what read it is recalculated, as for a formula
                     // replaced by a constant.
@@ -1597,6 +1597,18 @@ pub(crate) mod tests {
     }
 
     /// A multi-area delete and a column block move follow the graph: each leaves the values a whole
+    /// The counters a column move's graph patch reports: moved nodes whose first two precedent
+    /// areas were mapped in the node itself, dependent rows remapped in place, and rows with more
+    /// than two readers that kept the set walk.
+    fn assert_column_move_keeps_rows_inline(inline_areas: usize, inline_deps: usize, heap_deps: usize) {
+        assert!(
+            inline_areas > 0,
+            "a column move maps the moved nodes' first two precedent areas in the node itself instead of chasing a heap allocation"
+        );
+        assert!(inline_deps > 0, "a column move remaps one- and two-key dependent rows in place instead of rebuilding a hash set per row");
+        assert!(heap_deps >= 1, "a row with more than two readers keeps the set remap");
+    }
+
     /// recalculation gives, the keys move where the cells went, and a precedent that crosses the
     /// edge of a moved block is resolved again from the workbook rather than guessed.
     #[test]
@@ -1660,7 +1672,7 @@ pub(crate) mod tests {
             for col in 0..6u32 {
                 sheet.cells.set(CellRef::new(0, col), Cell::value(Value::Number(f64::from(col + 1))));
             }
-            for (row, text) in ["=B1", "=D1", "=SUM(B1:D1)", "=E1", "=A1", "=C1"].iter().enumerate() {
+            for (row, text) in ["=B1", "=D1", "=SUM(B1:D1)", "=E1", "=A1", "=C1", "=A1", "=A1"].iter().enumerate() {
                 sheet.cells.set(CellRef::new(2 + row as u32, 6), Cell::formula(Formula::new(text)));
             }
             sheet.cells.set(at("B3"), Cell::formula(Formula::new("=D1")));
@@ -1690,6 +1702,9 @@ pub(crate) mod tests {
         moved.rewrite_refs_many("Data", &edits).expect("the rewrite");
         super::graph::take_cell_rows_mapped();
         super::graph::take_remap_sets();
+        super::graph::take_inline_area_maps();
+        super::graph::take_inline_dep_maps();
+        super::graph::take_heap_dep_maps();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
         assert_eq!(
             super::graph::take_cell_rows_mapped(),
@@ -1700,6 +1715,11 @@ pub(crate) mod tests {
             super::graph::take_remap_sets(),
             0,
             "a column move remaps each dependent set through the block permutation, not the generic key walk"
+        );
+        assert_column_move_keeps_rows_inline(
+            super::graph::take_inline_area_maps(),
+            super::graph::take_inline_dep_maps(),
+            super::graph::take_heap_dep_maps(),
         );
         let mut whole = moved.clone();
         Calc::new().recalc_all(&mut whole);
@@ -2040,7 +2060,7 @@ pub(crate) mod tests {
                 if let Some(sh) = wb.sheet_mut(0) {
                     sh.cells.set(k.1, Cell::formula(Formula::new("=1")));
                 }
-                calc.graph.insert(k, Node { areas, dynamic: false });
+                calc.graph.insert(k, Node { areas: areas.into(), dynamic: false });
                 keys.push(k);
                 if rng(&mut s).is_multiple_of(7) {
                     calc.graph.settle();
