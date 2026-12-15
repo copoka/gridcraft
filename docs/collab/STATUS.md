@@ -2365,3 +2365,30 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 (0 behind; merged cleanly over the print-area/view/functions tests); `#5230` (`c67cb589`) and
 `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched.
 Pushed to `fork:collab/integration`.
+
+## 118. A column move maps inline precedent areas and dependent rows in place (2026-12-15)
+
+A block column move's graph patch still spent most of its time chasing heap allocations: every moved
+node's precedent areas lived in a per-node `Vec`, and every dependent row's formula keys lived in a
+per-row hash set, so the patch paid a cache miss and a hash rebuild for each of 60 000 nodes and rows
+at 80 000 formulas. `Node.areas` is now `Areas` — the first two areas inline, a vector only past
+that — and the single-cell index's row dependents are `Deps` — one or two keys inline, a set only
+past that. A block move maps an inline area's or key's column in place; the generic line/sheet path
+keeps its slice/set walk, and `precedents_of` still hands out a `Vec`. Counters name the inline
+area and dependent-row maps and the larger-set walk.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas, load 38–64): the column move's
+  graph patch **31–35 -> 15–19 ms** (~2x), the command **123.7–126.1 -> 89.8–97.1 ms**; the
+  multi-area delete's patch dropped 66–72 -> 35–41 ms as the inline areas help the row path too.
+  Plan, cell window and rewrite phases unchanged beyond host load.
+- **Correctness.** `a_multi_area_delete_and_a_column_move_follow_the_graph` now also asserts the
+  inline area and dependent-row counters (and one row with three readers keeping the set walk); with
+  heap-only areas and always-set rows (the old storage) it fails on the inline-area assertion. Calc
+  and adapter conformance, `.xlsx` commit and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the cell window (~18–24 ms, §116) and the rewrite (~14–16
+  ms, §117); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+workspace tests 5890 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d250e9c7`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
