@@ -2336,3 +2336,31 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **5882 tests run, 5882 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 117. A large hinted rewrite splits its touched bands across workers (2026-12-15)
+
+A column move's narrowed rewrite adjusted its reached formula trees one after another on the calling
+thread (36.5–37.6 ms at 80 000 formulas). `CellStore::rewrite_formulas_hinted_parallel` groups the
+hints by band, takes only the touched bands out of the store and hands disjoint chunks to up to
+sixteen workers with `std::thread::scope` (hints below `PARALLEL_HINT_MIN = 4096` stay on the
+one-walk batch; wasm never spawns). An unshared band — the common case after a cell move already
+copied it — is rewritten in place; a shared band probes without copying and copies only on a change,
+so an unchanged sheet and unchanged bands stay shared with snapshots. The worker closure is pure:
+the caller adds the returned read/adjusted counts to the thread-local test counters, the store
+records the replaced formulas once, and `parallel_hint_chunks` names the split path.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries on one host, 20 000 rows / 80 000 formulas): the rewrite **36.5 -> 8.5–13.6 ms** (5k:
+  8.2 -> 3.3–4.4; 10k: 17.3 -> 6.6–13.5 at load 18–60), the command 128.6 -> 107.0 ms against
+  516.6 -> 498.2 ms through the wholesale walk and a whole recalculation; plan, cell window and
+  first read unchanged.
+- **Correctness.** `a_large_hinted_rewrite_splits_its_bands_across_workers` (5 000 hints) asserts
+  more than one worker chunk, every hinted formula read/adjusted/stored once with no per-cell
+  update, the moved references and the snapshot's old ones; hinted rewrite cases, calc/adapter
+  conformance, `.xlsx` commit and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the graph patch (~35 ms, §115) and the cell window
+  (~18 ms); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5883 tests run, 5883 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
