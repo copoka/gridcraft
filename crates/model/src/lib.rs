@@ -38,7 +38,10 @@ pub use workbook::{
 };
 
 #[cfg(any(test, feature = "test-support"))]
-pub use store::{cell_update_calls, hinted_rewrite_cells, reset_cell_update_calls, reset_hinted_rewrite_cells};
+pub use store::{
+    cell_update_calls, hinted_rewrite_cells, move_cols_in_place_rows, move_cols_reinserted_cells, reset_cell_update_calls,
+    reset_hinted_rewrite_cells, reset_move_cols_counters,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use workbook::{
     reset_rewrite_formulas_adjusted, reset_rewrite_formulas_in_place, reset_rewrite_formulas_read, rewrite_formulas_adjusted,

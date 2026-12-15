@@ -24,6 +24,44 @@ thread_local! {
     static ROWS_PUT_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CELL_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_REWRITE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVE_COLS_IN_PLACE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_move_cols_in_place(n: usize) {
+    MOVE_COLS_IN_PLACE_ROWS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_move_cols_in_place(_: usize) {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_move_cols_reinserted(n: usize) {
+    MOVE_COLS_REINSERTED_CELLS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_move_cols_reinserted(_: usize) {}
+
+/// Dense rows a column move permuted by rotating its cells among the keys already in its row
+/// map (no cell extracted from the tree or inserted back) on this thread since the last reset.
+/// Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn move_cols_in_place_rows() -> usize {
+    MOVE_COLS_IN_PLACE_ROWS.with(std::cell::Cell::get)
+}
+
+/// Cells a column move put back into a row map through `extract_if`/`insert` (a sparse or blank
+/// row) on this thread since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn move_cols_reinserted_cells() -> usize {
+    MOVE_COLS_REINSERTED_CELLS.with(std::cell::Cell::get)
+}
+
+/// Starts both column-move counters again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_move_cols_counters() {
+    MOVE_COLS_IN_PLACE_ROWS.with(|count| count.set(0));
+    MOVE_COLS_REINSERTED_CELLS.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -600,15 +638,86 @@ impl CellStore {
         // the cells never leave the store (`len` and the derived counts do not move) and a band
         // with nothing in the window stays shared with a snapshot.
         let (c0, c1) = (from.min(to), far - 1);
-        let keys: Vec<u32> =
-            self.bands.iter().filter(|(_, band)| band.rows.values().any(|cols| cols.range(c0..=c1).next().is_some())).map(|(key, _)| *key).collect();
-        let mut pairs = Vec::new();
+        let width = (c1 - c0 + 1) as usize;
+        // The window's permutation as cycles over its columns, once for every dense row: a row
+        // that holds every window column (and no blank) can rotate its values among the keys
+        // already in the tree, without extracting a cell or inserting one back.
+        let mut cycles: Vec<Vec<u32>> = Vec::new();
+        let mut seen = vec![false; width];
+        for start in c0..=c1 {
+            if seen[(start - c0) as usize] {
+                continue;
+            }
+            let mut cycle = Vec::new();
+            let mut col = start;
+            loop {
+                seen[(col - c0) as usize] = true;
+                cycle.push(col);
+                col = block_col(col, from, end, count, to);
+                if col == start {
+                    break;
+                }
+            }
+            cycles.push(cycle);
+        }
+        let moved: Vec<(u32, u32)> = (c0..=c1)
+            .filter_map(|col| {
+                let to_col = block_col(col, from, end, count, to);
+                (to_col != col).then_some((col, to_col))
+            })
+            .collect();
+        // Collect the bands touching the window and count their rows: each row names at most one
+        // cell per window column, so the upper bound reserves the pair list once.
+        let mut keys: Vec<u32> = Vec::new();
+        let mut window_rows = 0usize;
+        for (key, band) in &self.bands {
+            let mut rows = 0usize;
+            for cols in band.rows.values() {
+                if cols.range(c0..=c1).next().is_some() {
+                    rows += 1;
+                }
+            }
+            if rows > 0 {
+                keys.push(*key);
+                window_rows += rows;
+            }
+        }
+        let mut pairs = Vec::with_capacity(window_rows.saturating_mul(width).min(self.len));
         let mut scratch: Vec<(u32, Cell)> = Vec::new();
         for key in keys {
-            let Some(band) = self.bands.get_mut(&key) else { continue };
-            let band = Arc::make_mut(band);
+            let Some(slot) = self.bands.get_mut(&key) else { continue };
+            let band = Arc::make_mut(slot);
             for (row, cols) in band.rows.iter_mut() {
-                if cols.range(c0..=c1).next().is_none() {
+                let mut cells = 0usize;
+                let mut nonblank = true;
+                for (_, cell) in cols.range(c0..=c1) {
+                    cells += 1;
+                    if cell.is_blank() {
+                        nonblank = false;
+                        break;
+                    }
+                }
+                if cells == 0 {
+                    continue;
+                }
+                if nonblank && cells == width {
+                    for &(col, to_col) in &moved {
+                        pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
+                    }
+                    for cycle in &cycles {
+                        let first = cycle[0];
+                        let Some(slot) = cols.get_mut(&first) else { continue };
+                        let mut holding = std::mem::take(slot);
+                        for &next in &cycle[1..] {
+                            if let Some(slot) = cols.get_mut(&next) {
+                                holding = std::mem::replace(slot, holding);
+                            }
+                        }
+                        if let Some(slot) = cols.get_mut(&first) {
+                            *slot = holding;
+                        }
+                    }
+                    record_move_cols_in_place(1);
                     continue;
                 }
                 scratch.extend(cols.extract_if(c0..=c1, |_, _| true));
@@ -623,6 +732,7 @@ impl CellStore {
                         continue;
                     }
                     cols.insert(to_col, cell);
+                    record_move_cols_reinserted(1);
                 }
             }
         }
@@ -1231,6 +1341,31 @@ mod tests {
         assert!(Arc::ptr_eq(&s.bands[&4], &snap.bands[&4]), "a band with nothing in the window stays shared");
         assert_eq!(s.get(c(300, 0)).map(|x| x.value.clone()), Some(Value::Number(1.0)));
         assert_eq!(s.get(c(300, 10)).map(|x| x.value.clone()), Some(Value::Number(2.0)));
+    }
+
+    /// A dense row rotates its window values among the keys already in its row map: only a
+    /// sparse row still extracts its cells from the tree and stores them back.
+    #[test]
+    fn a_dense_column_move_rotates_its_values_in_place() {
+        let mut s = CellStore::new();
+        for row in 0..64 {
+            for col in 0..12 {
+                s.set(c(row, col), Cell::value((col as f64).into()));
+            }
+        }
+        // One sparse row: two window columns, so it still extracts and stores its cells back.
+        s.set(c(70, 1), Cell::value(10.0.into()));
+        s.set(c(70, 7), Cell::value(20.0.into()));
+        let mut old = s.clone();
+        reset_move_cols_counters();
+        let pairs = s.move_cols(1, 2, 6);
+        assert_eq!(move_cols_in_place_rows(), 64, "the dense rows rotate their values where they are");
+        assert_eq!(move_cols_reinserted_cells(), 2, "only the sparse row's two cells go back through the tree");
+        assert_eq!(pairs.len(), 64 * 7 + 2);
+        three_steps::move_cols(&mut old, 1, 2, 6);
+        assert_eq!(s, old);
+        assert_eq!(s.get(c(70, 6)).map(|x| x.value.clone()), Some(Value::Number(10.0)));
+        assert_eq!(s.get(c(70, 5)).map(|x| x.value.clone()), Some(Value::Number(20.0)));
     }
 
     #[test]

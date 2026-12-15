@@ -526,6 +526,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         gridcraft_model::reset_rewrite_formulas_in_place();
         gridcraft_model::reset_rewrite_formulas_adjusted();
         gridcraft_model::reset_hinted_rewrite_cells();
+        gridcraft_model::reset_move_cols_counters();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
         let read = gridcraft_model::rewrite_formulas_read();
@@ -538,6 +539,12 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             assert_eq!(gridcraft_model::rewrite_formulas_adjusted(), read, "and rebuilds each changed tree once, in the rewrite");
             assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
             assert!(read > 0, "the column move reaches formulas");
+            assert_eq!(
+                gridcraft_model::move_cols_in_place_rows(),
+                rows as usize + 1,
+                "the dense rows of the sheet rotate their window values among the keys already in the row map"
+            );
+            assert_eq!(gridcraft_model::move_cols_reinserted_cells(), 0, "and no cell of the dense sheet leaves its tree");
         }
         let d = s.doc().expect("a document");
         (started.elapsed(), d.calc.last_recalc_cells, read, (*d.wb).clone())
