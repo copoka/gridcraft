@@ -2250,3 +2250,34 @@ relay and `.github` untouched.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
 **5880 tests run, 5880 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
 `fork:collab/integration`; contract, pin, relay and `.github` untouched.
+
+## 114. A column move rebuilds each reached tree once, in the rewrite (2026-12-15)
+
+The narrowed rewrite's pending adjustment from §113 traded the command's tree building for a first
+read that rebuilt every changed tree (`adjust_clone_many`): the rewrite paid the borrowed
+`changes_many` walk and the first read paid the clone-and-adjust walk. The rewrite now rebuilds
+each changed tree in one walk with `adjust_clone_many` (check and copy are the same pass), stores
+it through the hinted batch and leaves only the text print pending (§96); nothing resolves a tree
+later. `FormulaText` drops `pending`/`resolved`, `Formula` drops `with_pending_adjust`, and the
+test-support counter counts adjusted trees. The single-cell column-move path of `adjust_clone_many`
+maps the column directly without cloning a `Reference`. `origin/main` `0a714912` (0 behind);
+`#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay
+and `.github` untouched.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries on one host, 20 000 rows / 80 000 formulas, 60 000 read): the rewrite **27.4 -> 40.2 ms**
+  (one walk builds the trees), the first read that used to resolve deferred trees **33.5 -> 7.5 ms**
+  (only reading the ready `Arc`s), the two phases together **60.9 -> 47.7 ms**; the command
+  **162.1 -> 176.1 ms**, because it now pays the tree building instead of deferring it to the next
+  reader (a save or the adapter's capture would have paid the first read).
+- **Correctness.** The model cases assert each reached tree is adjusted once
+  (`rewrite_formulas_adjusted == read`), reading text then tree again adjusts nothing and shares
+  the tree, an unchanged hinted formula shares its `Formula` with the snapshot and keeps its text,
+  and an untouched sheet stays shared; formula oracle, calc/adapter conformance, `.xlsx` commit
+  and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the graph patch (~42–44 ms, §112), the rewrite (~40 ms, one
+  walk, no first read left) and the cell window (~29 ms); the external item stays the re-pin on the
+  merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5882 tests run, 5882 passed, 0 failed, 5 skipped**, parity 282/296. Pushed to
+`fork:collab/integration`; contract, pin, relay and `.github` untouched.
