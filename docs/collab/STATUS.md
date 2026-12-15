@@ -2309,3 +2309,30 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **5881 tests run, 5881 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 116. A dense column move rotates its window values where they are (2026-12-15)
+
+A column move's cell window extracted every window cell from its row map and inserted it back under
+the permuted key, touching the tree for each of the 140 000 cells at 80 000 formulas. A row that
+holds every window column and no blank is a permutation of keys already present, so `move_cols`
+now precomputes the window's column cycles once and rotates each dense row's cell values among
+their existing keys (`get_mut` + replace; no cell leaves the tree). Sparse or blank rows keep the
+`extract_if`/`insert` path, the pair list is reserved once from the rows touching the window, and
+the test-support counters name both paths (`move_cols_in_place_rows`, `move_cols_reinserted_cells`).
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after on one
+  host): the cell window **28.0 -> 18.3 ms** at 80 000 formulas (10k: 13.3 -> 10.7; 5k: 6.5 -> 4.0;
+  2.5k: 3.2 -> 1.6), the column-move command **145.8 -> 143.6 ms** (the rewrite/plan phases moved
+  only with the host's load), against 579.5 -> 474.0 ms through the wholesale walk and a whole
+  recalculation.
+- **Correctness.** `a_dense_column_move_rotates_its_values_in_place` asserts 64 dense rows rotate in
+  place and only a sparse row's two cells are reinserted; the old path has 0 in-place rows (the case
+  fails there); the engine measurement asserts every row of the dense sheet takes the in-place path
+  with no reinsertion, and the three-steps oracle (2 000 random stores), calc/adapter conformance,
+  `.xlsx` commit and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~33–42 ms), the graph patch (~35 ms, §115) and
+  the cell window (~18 ms); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**5882 tests run, 5882 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `0a714912`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
