@@ -46,6 +46,7 @@ pub type Key = (usize, CellRef);
 #[cfg(test)]
 thread_local! {
     static RANGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PLAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CELL_ROWS_MAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAP_SETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_AREA_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -58,6 +59,22 @@ thread_local! {
 pub(super) fn take_range_entries() -> usize {
     RANGE_ENTRIES.with(|entries| entries.replace(0))
 }
+
+/// Counts the formula-node rows a column-move plan walks in row order: the plan names its
+/// formulas directly from the node index instead of collecting dependents and sorting them.
+#[cfg(test)]
+pub(super) fn take_plan_rows() -> usize {
+    PLAN_ROWS.with(|rows| rows.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn note_plan_row() {
+    PLAN_ROWS.with(|rows| rows.set(rows.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn note_plan_row() {}
 
 fn note_entry() {
     #[cfg(test)]
@@ -459,6 +476,10 @@ pub(super) struct Node {
     pub(super) dynamic: bool,
 }
 
+/// One node row as [`Nodes::sorted_rows`] hands it out: its `(sheet, row)` key and its formulas in
+/// column order.
+pub(super) type NodeRow<'a> = ((usize, u32), &'a [(u32, Node)]);
+
 /// The formula nodes, grouped by row: `(sheet, row)` → the row's formulas as `(col, node)` sorted
 /// by column. A column move keeps every row where it is and permutes the columns inside each row,
 /// so the whole node index follows the move without rehashing a node per formula: each row's
@@ -542,6 +563,15 @@ impl Nodes {
                 f((sheet, CellRef::new(row, *col)), node);
             }
         }
+    }
+
+    /// Every node row ordered by `(sheet, row)` with its formulas in column order: a column
+    /// move's plan walks these directly, listing each formula once with no reverse-index
+    /// collection and no sort of the whole plan.
+    pub(super) fn sorted_rows(&self) -> Vec<NodeRow<'_>> {
+        let mut rows: Vec<NodeRow<'_>> = self.rows.iter().map(|(&key, cols)| (key, cols.as_slice())).collect();
+        rows.sort_unstable_by_key(|&(key, _)| key);
+        rows
     }
 
     pub(super) fn take_where(&mut self, mut take: impl FnMut(Key) -> bool) -> Vec<(Key, Node)> {

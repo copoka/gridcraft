@@ -164,8 +164,16 @@ pub enum Edit {
 
 /// Whether `r`, in a formula living on sheet `host`, points into sheet `target`.
 fn on_target(r: &Reference, host: &str, target: &str) -> bool {
+    on_target_same(r, target, host.eq_ignore_ascii_case(target))
+}
+
+/// [`on_target`] with whether the formula's own sheet is the edited one worked out once for the
+/// whole formula: a tree walk adjusts every reference under that sheet without comparing the
+/// sheet names again.
+#[inline(always)]
+fn on_target_same(r: &Reference, target: &str, same_host: bool) -> bool {
     match &r.sheet {
-        SheetSel::Current => host.eq_ignore_ascii_case(target),
+        SheetSel::Current => same_host,
         SheetSel::Named(n) => n.eq_ignore_ascii_case(target),
         SheetSel::Span(..) => false,
     }
@@ -357,7 +365,8 @@ pub fn adjust_in_place(e: &mut Expr, host: &str, target: &str, edit: &Edit) -> b
 /// [`adjust_in_place`] applies them to a tree.
 pub fn adjust_clone_many(e: &Expr, host: &str, target: &str, edits: &[Edit]) -> Option<Expr> {
     let mut changed = false;
-    let out = clone_adjusted(e, host, target, edits, &mut changed);
+    let same_host = host.eq_ignore_ascii_case(target);
+    let out = clone_adjusted(e, target, same_host, edits, &mut changed);
     changed.then_some(out)
 }
 
@@ -368,28 +377,28 @@ pub fn adjust_clone(e: &Expr, host: &str, target: &str, edit: &Edit) -> Option<E
 
 /// The owned tree [`adjust_clone_many`] answers, with `changed` recording whether any reference
 /// moved. A long left spine of operators is followed in a loop, as [`adjust_in_place`] does.
-fn clone_adjusted(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut bool) -> Expr {
+fn clone_adjusted(e: &Expr, target: &str, same_host: bool, edits: &[Edit], changed: &mut bool) -> Expr {
     if let Expr::Binary(op, a, b) = e
         && !matches!(**a, Expr::Binary(..))
     {
-        let a = clone_adjusted(a, host, target, edits, changed);
-        let b = clone_adjusted(b, host, target, edits, changed);
+        let a = clone_adjusted(a, target, same_host, edits, changed);
+        let b = clone_adjusted(b, target, same_host, edits, changed);
         return Expr::Binary(*op, Box::new(a), Box::new(b));
     }
     let mut spine: Vec<(BinOp, Expr)> = Vec::new();
     let mut node = e;
     while let Expr::Binary(op, a, b) = node {
-        spine.push((*op, clone_adjusted(b, host, target, edits, changed)));
+        spine.push((*op, clone_adjusted(b, target, same_host, edits, changed)));
         node = a;
     }
-    let mut acc = clone_leaf(node, host, target, edits, changed);
+    let mut acc = clone_leaf(node, target, same_host, edits, changed);
     while let Some((op, b)) = spine.pop() {
         acc = Expr::Binary(op, Box::new(acc), Box::new(b));
     }
     acc
 }
 
-fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut bool) -> Expr {
+fn clone_leaf(e: &Expr, target: &str, same_host: bool, edits: &[Edit], changed: &mut bool) -> Expr {
     match e {
         Expr::Number(n) => Expr::Number(*n),
         Expr::Text(t) => Expr::Text(t.clone()),
@@ -399,7 +408,7 @@ fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut 
         Expr::Name(n) => Expr::Name(n.clone()),
         Expr::Struct(s) => Expr::Struct(s.clone()),
         Expr::Ref(r) => {
-            if !on_target(r, host, target) {
+            if !on_target_same(r, target, same_host) {
                 return Expr::Ref(r.clone());
             }
             if let [edit] = edits {
@@ -437,7 +446,7 @@ fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut 
             for edit in edits {
                 // An earlier edit can have carried the reference to another sheet; the later ones
                 // only adjust references their own sheet holds, as a whole-tree pass would.
-                if !on_target(&cur, host, target) {
+                if !on_target_same(&cur, target, same_host) {
                     continue;
                 }
                 let before = cur.clone();
@@ -456,18 +465,18 @@ fn clone_leaf(e: &Expr, host: &str, target: &str, edits: &[Edit], changed: &mut 
             Expr::Ref(cur)
         }
         Expr::Array(rows) => {
-            Expr::Array(rows.iter().map(|row| row.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect()).collect())
+            Expr::Array(rows.iter().map(|row| row.iter().map(|x| clone_adjusted(x, target, same_host, edits, changed)).collect()).collect())
         }
-        Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(clone_adjusted(inner, host, target, edits, changed))),
-        Expr::Paren(inner) => Expr::Paren(Box::new(clone_adjusted(inner, host, target, edits, changed))),
-        Expr::Call(name, args) => Expr::Call(name.clone(), args.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect()),
+        Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(clone_adjusted(inner, target, same_host, edits, changed))),
+        Expr::Paren(inner) => Expr::Paren(Box::new(clone_adjusted(inner, target, same_host, edits, changed))),
+        Expr::Call(name, args) => Expr::Call(name.clone(), args.iter().map(|x| clone_adjusted(x, target, same_host, edits, changed)).collect()),
         Expr::Invoke(callee, args) => Expr::Invoke(
-            Box::new(clone_adjusted(callee, host, target, edits, changed)),
-            args.iter().map(|x| clone_adjusted(x, host, target, edits, changed)).collect(),
+            Box::new(clone_adjusted(callee, target, same_host, edits, changed)),
+            args.iter().map(|x| clone_adjusted(x, target, same_host, edits, changed)).collect(),
         ),
         Expr::Binary(op, a, b) => {
-            let a = clone_adjusted(a, host, target, edits, changed);
-            let b = clone_adjusted(b, host, target, edits, changed);
+            let a = clone_adjusted(a, target, same_host, edits, changed);
+            let b = clone_adjusted(b, target, same_host, edits, changed);
             Expr::Binary(*op, Box::new(a), Box::new(b))
         }
     }

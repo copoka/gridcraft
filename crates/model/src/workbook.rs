@@ -1767,13 +1767,18 @@ mod tests {
         crate::store::reset_hinted_rewrite_cells();
         crate::store::reset_parallel_hint_chunks();
         crate::store::reset_hinted_row_lookups();
+        crate::store::reset_hinted_row_walks();
+        crate::store::reset_hinted_queue_claims();
         wb.rewrite_refs_many_visiting("Data", &[edit], &[hinted.clone()])?;
         assert!(crate::store::parallel_hint_chunks() > 1, "a large hinted rewrite runs its bands across workers");
         assert_eq!(rewrite_formulas_read(), hinted.len(), "every hinted formula was read");
         assert_eq!(rewrite_formulas_adjusted(), hinted.len(), "each changed tree once");
         assert_eq!(crate::store::hinted_rewrite_cells(), hinted.len(), "the hinted batch stored every changed formula");
         assert_eq!(crate::store::cell_update_calls(), 0, "without a per-cell update");
-        assert_eq!(crate::store::hinted_row_lookups(), ROWS as usize, "each row of a band is looked up once for its three hinted formulas");
+        assert_eq!(crate::store::hinted_row_lookups(), ROWS as usize, "each row of a band is visited once for its three hinted formulas");
+        assert!(crate::store::hinted_row_walks() > 1, "each band is walked as one ordered range of its rows");
+        assert_eq!(crate::store::hinted_row_walks(), crate::store::hinted_queue_claims(), "every band claimed from the queue is walked once");
+        assert!(crate::store::hinted_queue_claims() > 1, "workers claim their bands from the shared queue as they finish");
         let read = |row: u32, col: u32| -> Result<String, Box<dyn std::error::Error>> {
             let f = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, col))).and_then(|c| c.formula.clone()).ok_or("formula")?;
             Ok(f.text.as_str().to_owned())

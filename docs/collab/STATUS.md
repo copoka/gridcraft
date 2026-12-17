@@ -2477,3 +2477,32 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 122. A column move's plan walks node rows and its rewrite claims bands from a shared queue (2026-12-17)
+
+A column move's plan spent 6–8 ms at 80 000 formulas collecting 80 000 dependent keys (a formula
+reading two window columns was listed twice) from the reverse index and sorting them; the plan now
+walks the graph's formula nodes row by row (`Nodes::sorted_rows`), naming each formula whose
+precedent areas reach the move's window once in its row's mapped column order, with `Nodes` already
+grouping and ordering a row's formulas so only the row's handful of mapped columns is sorted. The
+hinted rewrite's workers now claim bands one at a time from a shared queue instead of owning a fixed
+chunk, walk each claimed band's rows as one ordered `range_mut` over its hinted rows, and compare
+the formula's own sheet to the edit's target once per formula (`same_host`) instead of on every
+reference.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas, load 2–3): the plan
+  **6.2–8.2 -> 2.5–3.2 ms**, the rewrite **4.0–5.1 -> 3.7–4.0 ms**, the command
+  46.1–46.5 -> 41.0–41.2 ms (one after run 49.4 ms at load 3.0) against 362–383 ms through the
+  wholesale walk and whole recalculation.
+- **Correctness.** `a_column_move_plan_names_the_formulas_the_move_reaches` asserts the plan walks
+  the three node rows and reads no reverse-index entry (the old path has 0 node rows and 1 entry);
+  `a_large_hinted_rewrite_looks_each_band_row_up_once` asserts one row walk and one queue claim per
+  claimed band (the old path has 0 of both); calc/model/formula suites, calc and adapter
+  conformance, `.xlsx` commit and the three-steps store oracle are green.
+- **Next.** Remaining at 80 000 formulas: the cell window (~3 ms), the cell-deps remap (~3 ms) and
+  the graph patch (~9 ms, §121); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.

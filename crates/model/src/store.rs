@@ -42,6 +42,8 @@ thread_local! {
     static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARALLEL_HINT_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_ROW_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_QUEUE_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -161,6 +163,47 @@ pub fn reset_hinted_row_lookups() {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn record_hinted_row_walks(n: usize) {
+    HINTED_ROW_WALKS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_row_walks(_: usize) {}
+
+/// Bands a parallel hinted formula rewrite walked its rows as one ordered range instead of a
+/// row-map lookup per hinted row, on this thread since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_row_walks() -> usize {
+    HINTED_ROW_WALKS.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_row_walks`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_row_walks() {
+    HINTED_ROW_WALKS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_hinted_queue_claims(n: usize) {
+    HINTED_QUEUE_CLAIMS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_queue_claims(_: usize) {}
+
+/// Bands a parallel hinted formula rewrite claimed from its shared queue on this thread since the
+/// last reset: workers take bands as they finish instead of owning a fixed chunk. Test-support
+/// only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_queue_claims() -> usize {
+    HINTED_QUEUE_CLAIMS.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_queue_claims`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_queue_claims() {
+    HINTED_QUEUE_CLAIMS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn record_hinted_rewrite(n: usize) {
     HINTED_REWRITE_CELLS.with(|count| count.set(count.get().saturating_add(n)));
 }
@@ -276,6 +319,8 @@ pub(crate) struct ParallelHintedRewrite {
     pub(crate) replaced: usize,
     pub(crate) adjusted: usize,
     row_lookups: usize,
+    row_walks: usize,
+    claims: usize,
     array_delta: i64,
 }
 
@@ -283,9 +328,10 @@ pub(crate) struct ParallelHintedRewrite {
 /// out of the store while the workers run.
 type BandJob = (u32, std::ops::Range<usize>, Arc<Band>);
 
-/// Runs the touched bands of a parallel hinted rewrite: split the jobs into chunks (up to sixteen
-/// workers, never on wasm) and process each chunk on its own worker. A single chunk runs on this
-/// thread. Each chunk owns its bands; the stats are summed in job order.
+/// Runs the touched bands of a parallel hinted rewrite (up to sixteen workers, never on wasm):
+/// the workers claim bands one at a time from a shared queue, so a worker the host delays does
+/// not hold a fixed chunk's bands while the others idle. A single worker runs the jobs on this
+/// thread. Each worker owns the band it claims; the stats are summed in join order.
 fn rewrite_jobs(
     jobs: &mut [BandJob],
     hints: &[CellRef],
@@ -299,21 +345,28 @@ fn rewrite_jobs(
     if workers <= 1 {
         let mut stats = ParallelHintedRewrite::default();
         for (_, range, band) in jobs.iter_mut() {
+            stats.claims += 1;
             rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
         }
         return stats;
     }
     record_parallel_chunks(workers);
-    let chunk_size = jobs.len().div_ceil(workers);
-    let chunks: Vec<&mut [BandJob]> = jobs.chunks_mut(chunk_size).collect();
+    let queue: Vec<std::sync::Mutex<&mut BandJob>> = jobs.iter_mut().map(std::sync::Mutex::new).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let queue = &queue;
+    let next = &next;
     std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
                 scope.spawn(move || {
                     let mut stats = ParallelHintedRewrite::default();
-                    for (_, range, band) in chunk.iter_mut() {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(slot) = queue.get(i) else { break };
+                        let mut job = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let (_, range, band) = &mut **job;
                         rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
+                        stats.claims += 1;
                     }
                     stats
                 })
@@ -326,6 +379,8 @@ fn rewrite_jobs(
             stats.replaced += part.replaced;
             stats.adjusted += part.adjusted;
             stats.row_lookups += part.row_lookups;
+            stats.row_walks += part.row_walks;
+            stats.claims += part.claims;
             stats.array_delta += part.array_delta;
         }
         stats
@@ -347,19 +402,26 @@ fn rewrite_band_parallel(
     if Arc::strong_count(slot) == 1
         && let Some(band) = Arc::get_mut(slot)
     {
-        // The hints are sorted, so a row's column map is looked up once and the row's hints are
-        // visited together instead of looking the row up for every hint (three times as often when
-        // a row holds three formulas).
-        let mut h = 0;
-        while h < hints.len() {
-            let row = hints[h].row;
-            let mut he = h + 1;
-            while he < hints.len() && hints[he].row == row {
-                he += 1;
-            }
-            stats.row_lookups += 1;
-            if let Some(cols) = band.rows.get_mut(&row) {
-                for &hint in &hints[h..he] {
+        // The hints are sorted, so the band's rows are walked once in order, taking each row's
+        // hints together instead of looking a row up for every hint or for every hinted row:
+        // one range walk over the band covers its hinted rows, and each hint looks up its cell.
+        if let Some(first) = hints.first() {
+            stats.row_walks += 1;
+            let last_row = hints[hints.len() - 1].row;
+            let mut h = 0;
+            for (row, cols) in band.rows.range_mut(first.row..=last_row) {
+                while h < hints.len() && hints[h].row < *row {
+                    h += 1;
+                }
+                if h >= hints.len() || hints[h].row != *row {
+                    continue;
+                }
+                let start = h;
+                while h < hints.len() && hints[h].row == *row {
+                    h += 1;
+                }
+                stats.row_lookups += 1;
+                for &hint in &hints[start..h] {
                     let Some(cell) = cols.get_mut(&hint.col) else { continue };
                     let Some(old) = cell.formula.as_ref() else { continue };
                     let old_array = old.array.is_some();
@@ -380,7 +442,6 @@ fn rewrite_band_parallel(
                     }
                 }
             }
-            h = he;
         }
         return;
     }
@@ -860,6 +921,8 @@ impl CellStore {
         }
         let stats = rewrite_jobs(&mut jobs, hints, probe, f);
         record_hinted_row_lookups(stats.row_lookups);
+        record_hinted_row_walks(stats.row_walks);
+        record_hinted_queue_claims(stats.claims);
         for (key, _range, band) in jobs {
             self.bands.insert(key, band);
         }
