@@ -2,7 +2,7 @@ use super::RangeRef;
 use crate::eval::Area;
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_formula::adjust::{Axis, map_index, map_span};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
 
@@ -53,6 +53,7 @@ thread_local! {
     static INLINE_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HEAP_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_NODE_DIRECT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCK_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -144,6 +145,13 @@ fn note_heap_dep_map() {
 #[cfg(test)]
 pub(super) fn take_block_node_direct_inserts() -> usize {
     BLOCK_NODE_DIRECT_INSERTS.with(|n| n.replace(0))
+}
+
+/// Counts the precedent column row maps a block column move remaps in one contiguous walk over
+/// the column's rows. Test-only: the old per-row loop over a tree map never incremented it.
+#[cfg(test)]
+pub(super) fn take_block_dep_maps() -> usize {
+    BLOCK_DEP_MAPS.with(|maps| maps.replace(0))
 }
 
 #[cfg(test)]
@@ -467,6 +475,137 @@ impl Deps {
             }
             Deps::Many(set) => remap_set(set, shift, dropped, scratch),
         }
+    }
+}
+
+/// Ordered rows of single-cell dependents: `row → Deps` in blocks of up to [`ROW_BLOCK`] sorted
+/// rows. A column move remaps every row of a precedent column in one pass over contiguous memory
+/// instead of descending a tree node per row, while a point lookup, an insertion or a removal
+/// only touches one short block.
+const ROW_BLOCK: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct RowMap {
+    blocks: Vec<Vec<(u32, Deps)>>,
+    len: usize,
+}
+
+impl RowMap {
+    /// The first block whose last row is `key` or past it (`blocks.len()` when `key` is past every
+    /// row the map holds).
+    fn block_of(&self, key: u32) -> usize {
+        self.blocks.partition_point(|block| block.last().is_some_and(|&(row, _)| row < key))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn get(&self, key: &u32) -> Option<&Deps> {
+        let block = self.blocks.get(self.block_of(*key))?;
+        let i = block.binary_search_by_key(key, |&(row, _)| row).ok()?;
+        Some(&block[i].1)
+    }
+
+    pub(super) fn get_mut(&mut self, key: &u32) -> Option<&mut Deps> {
+        let block_at = self.block_of(*key);
+        let block = self.blocks.get_mut(block_at)?;
+        let i = block.binary_search_by_key(key, |&(row, _)| row).ok()?;
+        Some(&mut block[i].1)
+    }
+
+    /// The dependents of `key`, inserting an empty set when the row is new; the row's block splits
+    /// once it outgrows [`ROW_BLOCK`].
+    pub(super) fn slot(&mut self, key: u32) -> &mut Deps {
+        if self.blocks.is_empty() {
+            self.blocks.push(vec![(key, Deps::None)]);
+            self.len += 1;
+            return &mut self.blocks[0][0].1;
+        }
+        // Fast path: rebuilding the graph walks cells row by row, so most keys extend the last
+        // block or open a new one past it.
+        let last = self.blocks.len() - 1;
+        if self.blocks[last].last().is_some_and(|&(row, _)| row < key) {
+            if self.blocks[last].len() < ROW_BLOCK {
+                self.blocks[last].push((key, Deps::None));
+                self.len += 1;
+                let pos = self.blocks[last].len() - 1;
+                return &mut self.blocks[last][pos].1;
+            }
+            self.blocks.push(vec![(key, Deps::None)]);
+            self.len += 1;
+            return &mut self.blocks[last + 1][0].1;
+        }
+        let i = self.block_of(key);
+        if i == self.blocks.len() {
+            self.blocks.push(vec![(key, Deps::None)]);
+            self.len += 1;
+            return &mut self.blocks[i][0].1;
+        }
+        let pos = match self.blocks[i].binary_search_by_key(&key, |&(row, _)| row) {
+            Ok(pos) => return &mut self.blocks[i][pos].1,
+            Err(pos) => pos,
+        };
+        self.blocks[i].insert(pos, (key, Deps::None));
+        self.len += 1;
+        if self.blocks[i].len() <= ROW_BLOCK {
+            return &mut self.blocks[i][pos].1;
+        }
+        let split = ROW_BLOCK / 2;
+        let tail = self.blocks[i].split_off(split);
+        let in_tail = pos >= split;
+        self.blocks.insert(i + 1, tail);
+        if in_tail { &mut self.blocks[i + 1][pos - split].1 } else { &mut self.blocks[i][pos].1 }
+    }
+
+    pub(super) fn remove(&mut self, key: &u32) -> Option<Deps> {
+        let i = self.block_of(*key);
+        let block = self.blocks.get_mut(i)?;
+        let pos = block.binary_search_by_key(key, |&(row, _)| row).ok()?;
+        let (_, deps) = block.remove(pos);
+        self.len -= 1;
+        if block.is_empty() {
+            self.blocks.remove(i);
+        }
+        Some(deps)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(u32, &mut Deps) -> bool) {
+        let mut removed = 0usize;
+        for block in &mut self.blocks {
+            let before = block.len();
+            block.retain_mut(|(row, deps)| keep(*row, deps));
+            removed += before - block.len();
+        }
+        self.len -= removed;
+        self.blocks.retain(|block| !block.is_empty());
+    }
+
+    /// The rows in `lo..=hi` with their dependent sets, in row order.
+    pub(super) fn range(&self, lo: u32, hi: u32) -> impl Iterator<Item = (u32, &Deps)> + '_ {
+        let start = self.block_of(lo).min(self.blocks.len());
+        self.blocks[start..].iter().take_while(move |block| block.first().is_some_and(|&(row, _)| row <= hi)).flat_map(move |block| {
+            block.iter().map(|(row, deps)| (*row, deps)).skip_while(move |&(row, _)| row < lo).take_while(move |&(row, _)| row <= hi)
+        })
+    }
+
+    /// Moves every dependent key of this column through a block column move in one pass over its
+    /// rows: the column's key moved whole, the sets' formula keys follow the permutation.
+    fn remap_block(&mut self, edited: usize, block: &Block, scratch: &mut Vec<Key>) {
+        #[cfg(test)]
+        BLOCK_DEP_MAPS.with(|maps| maps.set(maps.get() + 1));
+        for (_, deps) in self.blocks.iter_mut().flat_map(|rows| rows.iter_mut()) {
+            deps.remap_block(edited, block, scratch);
+        }
+    }
+}
+
+impl IntoIterator for RowMap {
+    type Item = (u32, Deps);
+    type IntoIter = std::iter::Flatten<std::vec::IntoIter<Vec<(u32, Deps)>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.blocks.into_iter().flatten()
     }
 }
 
@@ -838,8 +977,9 @@ pub(super) struct Taken {
 pub struct Graph {
     pub(super) nodes: Nodes,
     /// (sheet, col) → row → dependents of single-cell precedents: a point lookup is two map
-    /// lookups, and a range query over whole columns reaches only the columns it names.
-    cell_deps: HashMap<(usize, u32), BTreeMap<u32, Deps>>,
+    /// lookups, a range query over whole columns reaches only the columns it names, and a column
+    /// move walks each column's rows as contiguous blocks ([`RowMap`]).
+    cell_deps: HashMap<(usize, u32), RowMap>,
     /// (sheet, col) → row intervals of the ranges (up to `WIDE` columns) that cover the column
     col_deps: HashMap<(usize, u32), Intervals<Key>>,
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
@@ -895,7 +1035,7 @@ impl Graph {
         }
         let (cells, cols, wide) = Self::entries(&node.areas);
         for (sheet, cell) in cells {
-            self.cell_deps.entry((sheet, cell.col)).or_default().entry(cell.row).or_default().insert(k);
+            self.cell_deps.entry((sheet, cell.col)).or_default().slot(cell.row).insert(k);
         }
         for (s, c, r0, r1) in cols {
             self.col_deps.entry((s, c)).or_default().insert(r0, r1, k);
@@ -1068,7 +1208,7 @@ impl Graph {
         if (range.width() as usize) <= self.cell_deps.len() {
             for col in range.start.col..=range.end.col {
                 if let Some(rows) = self.cell_deps.get(&(sheet, col)) {
-                    for (_, v) in rows.range(r0..=r1) {
+                    for (_, v) in rows.range(r0, r1) {
                         note_entry();
                         v.iter().copied().for_each(&mut *out);
                     }
@@ -1077,7 +1217,7 @@ impl Graph {
         } else {
             for ((s, col), rows) in &self.cell_deps {
                 if *s == sheet && range.start.col <= *col && *col <= range.end.col {
-                    for (_, v) in rows.range(r0..=r1) {
+                    for (_, v) in rows.range(r0, r1) {
                         note_entry();
                         v.iter().copied().for_each(&mut *out);
                     }
@@ -1745,9 +1885,7 @@ impl Graph {
             let moving = take_where(&mut self.cell_deps, |&(sheet, col)| sheet == edited_sheet && block.col(col) != col);
             for rows in self.cell_deps.values_mut() {
                 if fast {
-                    for set in rows.values_mut() {
-                        set.remap_block(edited_sheet, &block, scratch);
-                    }
+                    rows.remap_block(edited_sheet, &block, scratch);
                 } else {
                     rows.retain(|_, set| {
                         set.remap(shift, dropped, scratch);
@@ -1758,9 +1896,7 @@ impl Graph {
             for ((sheet, col), mut rows) in moving {
                 let new_col = block.col(col);
                 if fast {
-                    for set in rows.values_mut() {
-                        set.remap_block(edited_sheet, &block, scratch);
-                    }
+                    rows.remap_block(edited_sheet, &block, scratch);
                 } else {
                     rows.retain(|_, set| {
                         set.remap(shift, dropped, scratch);
@@ -1817,7 +1953,7 @@ impl Graph {
                 let Some(new_row) = map_row(shift, sheet, row) else { continue };
                 set.remap(shift, dropped, scratch);
                 if !set.is_empty() {
-                    let target = self.cell_deps.entry((new_sheet, new_col)).or_default().entry(new_row).or_default();
+                    let target = self.cell_deps.entry((new_sheet, new_col)).or_default().slot(new_row);
                     for k in set.iter() {
                         target.insert(*k);
                     }

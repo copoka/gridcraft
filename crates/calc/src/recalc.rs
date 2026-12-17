@@ -1915,7 +1915,9 @@ pub(crate) mod tests {
         super::graph::take_inline_dep_maps();
         super::graph::take_heap_dep_maps();
         super::graph::take_block_node_direct_inserts();
+        super::graph::take_block_dep_maps();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
+        assert!(super::graph::take_block_dep_maps() > 0, "a column move remaps each precedent column's dependent rows as one contiguous block walk");
         assert_eq!(
             super::graph::take_cell_rows_mapped(),
             0,
