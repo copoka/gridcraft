@@ -2392,3 +2392,26 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 workspace tests 5890 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d250e9c7`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 119. Main drift `d7a994a35` merged into the integration branch (2026-12-17)
+
+`origin/main` `d7a994a35` (+359 commits; #5507 moves every storytold `craft-libs`
+crate to `d525cf04`) was merged with `--no-ff` into truth `73be04d9e`. Conflicts
+were resolved by meaning: `Cargo.toml`/`Cargo.lock` take upstream `d525cf04` for
+`craft-control`/`craft-automation`/`craft-nightly` and keep the fork pin
+`copoka/craft-libs` `83724dbd` for `craft-live`/`craft-crdt`; calc adapts
+`resolve_charged`/`resolve_again`/rebuild nodes to the inline `Areas` (`areas.into()`)
+and restores `precedents` plus the four-argument `run(..., None)`; the adapter
+writes defined names through `Workbook::names_mut()` (rename, delete and move
+sheet); the engine keeps the line-edit graph patch and edit log, and takes
+upstream's `name_readers::recalc_after_name_changes` on the non-structural path;
+the app's `DesktopArgs` debug output skips the secret-bearing `live_link`.
+`Cargo.lock` was verified with `--locked`.
+
+- **Gate.** First `cargo xtask ci` failed only on the known host-load timing test
+  (`gridcraft-math::gate`, 16.5 s over a 15 s budget at load 71); it passed in
+  isolation (26.9 s) and the full rerun was **10/10 steps green, 6420 tests
+  passed, 5 skipped**, parity 282/296, wasm check green.
+- **Boundaries.** `.github` has no diff against the first parent, pin `83724dbd`,
+  relay and contract metrics untouched; `#5230` (`c67cb589`) and `#5216`
+  (`a2cd8d78`) stay `mergeable=true`. Truth pushed to `fork:collab/integration`.
