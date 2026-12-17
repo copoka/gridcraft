@@ -1843,7 +1843,8 @@ fn rename_sheet(wb: &mut Workbook, key: SheetKey, index: usize, name: &str) -> R
     // Chart series, a control's linked cell and a Python `xl("…")` literal name the sheet too.
     wb.rewrite_cell_links(|_, expr| adjust::rename_sheet(expr, &old, name));
     wb.rewrite_python_refs(&|_, expr| adjust::rename_sheet(expr, &old, name)).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
-    for defined in wb.names.iter_mut() {
+    let mut names = wb.names_mut();
+    for defined in names.iter_mut() {
         if let Ok(expr) = gridcraft_formula::parse_name(&defined.formula) {
             defined.formula = gridcraft_formula::print(&adjust::rename_sheet(expr, &old, name));
         }
@@ -1981,8 +1982,9 @@ fn delete_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey) -> R
     // sheet become `#REF!`/`#BLOCKED!`, as they do through the app's own Delete Sheet.
     wb.rewrite_python_refs(&|_, expr| adjust::delete_sheet(expr, &name, &order)).map_err(|error| ApplyError::Unsupported(error.to_string()))?;
     wb.rewrite_cell_links(|_, expr| adjust::delete_sheet(expr, &name, &order));
-    wb.names.retain(|defined| defined.scope != Some(index));
-    for defined in wb.names.iter_mut() {
+    let mut names = wb.names_mut();
+    names.retain(|defined| defined.scope != Some(index));
+    for defined in names.iter_mut() {
         if let Some(scope) = defined.scope.as_mut()
             && *scope > index
         {
@@ -1992,6 +1994,7 @@ fn delete_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey) -> R
             defined.formula = gridcraft_formula::print(&adjust::delete_sheet(expr, &name, &order));
         }
     }
+    drop(names);
     if wb.active_sheet() >= wb.sheets.len() || wb.active_sheet() > index {
         wb.set_active_sheet(wb.active_sheet().saturating_sub(1).min(wb.sheets.len().saturating_sub(1)));
     }
@@ -2016,7 +2019,7 @@ fn move_sheet(wb: &mut Workbook, keys: &mut Vec<SheetKey>, key: SheetKey, to: u3
     wb.sheets.insert(at, sheet);
     keys.insert(at, key);
     // Names scoped to a sheet follow it, as the app's Move Sheet does.
-    for defined in wb.names.iter_mut() {
+    for defined in wb.names_mut().iter_mut() {
         if let Some(scope) = defined.scope.as_mut() {
             *scope = match *scope {
                 x if x == index => at,
