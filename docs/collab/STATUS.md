@@ -2415,3 +2415,34 @@ the app's `DesktopArgs` debug output skips the secret-bearing `live_link`.
 - **Boundaries.** `.github` has no diff against the first parent, pin `83724dbd`,
   relay and contract metrics untouched; `#5230` (`c67cb589`) and `#5216`
   (`a2cd8d78`) stay `mergeable=true`. Truth pushed to `fork:collab/integration`.
+
+## 120. A column move's cell window fuses its row walk and splits its bands across workers (2026-12-17)
+
+A column move's cell window scanned every band and row for the window, rotated a dense row's cells
+through one `BTreeMap::get_mut` lookup per cycle column, and copied every touched band's rows on
+one thread (`Arc::make_mut`, 10.5 ms of 19–22 ms at 80 000 formulas). `CellStore::move_cols` now
+takes the touched bands out of the map, probes a shared band before copying it, and runs one
+processor per chunk of up to sixteen workers (`MOVE_COLS_PARALLEL_MIN = 4096` cells, never on
+wasm). A dense row of a window up to `INLINE_WINDOW = 32` columns gathers its cells from one
+`range_mut` walk into a stack array and rotates those references among themselves; a sparse or
+blank row keeps `extract_if`/`insert`, a wider window keeps the lookup path. Pairs are
+concatenated in band order, counters are summed on the caller thread, and the pair list reserves
+from `len` instead of a preliminary scan.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the cell window
+  **19.8–20.8 -> 2.8–4.3 ms** (~5x; the command print 16.0–19.1 -> 4.4–5.9 ms), the column-move
+  command 67.5–86.4 -> 58.6–66.7 ms against 437–523 ms through the wholesale walk and a whole
+  recalculation; plan, rewrite and first read moved only with host load.
+- **Correctness.** `a_dense_column_move_rotates_its_values_in_place` and
+  `a_large_column_move_splits_its_bands_across_workers` assert the fused and chunk counters (the
+  old path has 0 of both), `a_wide_column_move_keeps_the_lookup_path` holds the wide fallback
+  (0 fused rows, equal to the three steps), and the engine measurement asserts every dense row
+  takes the fused walk and the bands split across workers; the three-steps oracle (2 000 random
+  stores), calc/adapter conformance, `.xlsx` commit and sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the graph patch (~15–19 ms, §118) and the rewrite
+  (~5–10 ms, §117); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6422 tests run, 6422 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.

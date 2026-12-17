@@ -22,6 +22,14 @@ const BAND: u32 = 64;
 /// the thread handoff costs more than the formulas it saves.
 pub(crate) const PARALLEL_HINT_MIN: usize = 4096;
 
+/// The widest column-move window whose dense rows gather their cells from one mutable range walk
+/// on the stack: a cell window wider than this is rare and keeps the per-column lookups.
+const INLINE_WINDOW: usize = 32;
+
+/// The smallest column-move store whose window is split across workers (one chunk of bands per
+/// worker); below it the thread handoff costs more than the window saves.
+const MOVE_COLS_PARALLEL_MIN: usize = 4096;
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ROWS_TAKEN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -29,6 +37,8 @@ thread_local! {
     static CELL_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_REWRITE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_IN_PLACE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVE_COLS_FUSED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVE_COLS_PARALLEL_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARALLEL_HINT_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -39,6 +49,20 @@ fn record_move_cols_in_place(n: usize) {
 }
 #[cfg(not(any(test, feature = "test-support")))]
 fn record_move_cols_in_place(_: usize) {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_move_cols_fused(n: usize) {
+    MOVE_COLS_FUSED_ROWS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_move_cols_fused(_: usize) {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_move_cols_chunks(n: usize) {
+    MOVE_COLS_PARALLEL_CHUNKS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_move_cols_chunks(_: usize) {}
 
 #[cfg(any(test, feature = "test-support"))]
 fn record_move_cols_reinserted(n: usize) {
@@ -55,6 +79,22 @@ pub fn move_cols_in_place_rows() -> usize {
     MOVE_COLS_IN_PLACE_ROWS.with(std::cell::Cell::get)
 }
 
+/// Dense rows a column move rotated through one fused mutable walk of its window (a window no
+/// wider than `INLINE_WINDOW`), without a lookup per cycle column, on this thread since the last
+/// reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn move_cols_fused_rows() -> usize {
+    MOVE_COLS_FUSED_ROWS.with(std::cell::Cell::get)
+}
+
+/// Worker chunks a large column move's window ran on this thread since the last reset: a store
+/// with at least `MOVE_COLS_PARALLEL_MIN` cells splits its touched bands across up to sixteen
+/// workers. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn move_cols_parallel_chunks() -> usize {
+    MOVE_COLS_PARALLEL_CHUNKS.with(std::cell::Cell::get)
+}
+
 /// Cells a column move put back into a row map through `extract_if`/`insert` (a sparse or blank
 /// row) on this thread since the last reset. Test-support only.
 #[cfg(any(test, feature = "test-support"))]
@@ -66,6 +106,8 @@ pub fn move_cols_reinserted_cells() -> usize {
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_move_cols_counters() {
     MOVE_COLS_IN_PLACE_ROWS.with(|count| count.set(0));
+    MOVE_COLS_FUSED_ROWS.with(|count| count.set(0));
+    MOVE_COLS_PARALLEL_CHUNKS.with(|count| count.set(0));
     MOVE_COLS_REINSERTED_CELLS.with(|count| count.set(0));
 }
 
@@ -366,6 +408,202 @@ type Counts = (bool, bool);
 
 fn cell_counts(cell: &Cell) -> Counts {
     (cell.py.is_some(), cell.formula.as_ref().is_some_and(|formula| formula.array.is_some()))
+}
+
+/// What one column move's window did, summed across workers before the store records it: dense
+/// rows rotated through the fused range walk, dense rows rotated with per-column lookups (a wide
+/// window), cells reinserted (sparse or blank rows) and blanks dropped.
+#[derive(Debug, Default)]
+struct MoveColsStats {
+    fused: usize,
+    in_place: usize,
+    reinserted: usize,
+    blanks: usize,
+}
+
+/// Permutes one touched band's rows in place: a dense row rotates its window values among the
+/// entries already in its row map (through one mutable walk when the window fits `INLINE_WINDOW`,
+/// else by looking each cycle column up), a sparse or blank row extracts its window and stores
+/// each cell at its moved column. Pairs are appended row-major and stats accumulated.
+#[allow(clippy::too_many_arguments)]
+fn move_band_cols(
+    band: &mut Band,
+    from: u32,
+    count: u32,
+    to: u32,
+    c0: u32,
+    c1: u32,
+    width: usize,
+    cycles: &[Vec<usize>],
+    moved: &[(u32, u32)],
+    pairs: &mut Vec<(CellRef, CellRef)>,
+    stats: &mut MoveColsStats,
+) {
+    let end = from.saturating_add(count);
+    let mut scratch: Vec<(u32, Cell)> = Vec::new();
+    for (row, cols) in band.rows.iter_mut() {
+        let mut dense = false;
+        if width <= INLINE_WINDOW {
+            // One mutable walk over the window both checks the row and gathers its cells: a dense
+            // row rotates the gathered references among themselves, so the row tree is walked
+            // once and no cycle column is looked up again.
+            let mut empty = false;
+            {
+                let mut slots: [Option<&mut Cell>; INLINE_WINDOW] = std::array::from_fn(|_| None);
+                let mut cells = 0usize;
+                let mut nonblank = true;
+                for (col, cell) in cols.range_mut(c0..=c1) {
+                    cells += 1;
+                    if cell.is_blank() {
+                        nonblank = false;
+                        break;
+                    }
+                    slots[(col - c0) as usize] = Some(cell);
+                }
+                if cells == 0 {
+                    empty = true;
+                } else if nonblank && cells == width {
+                    for cycle in cycles {
+                        let first = cycle[0];
+                        let Some(slot) = slots[first].as_deref_mut() else { continue };
+                        let mut holding = std::mem::take(slot);
+                        for &next in &cycle[1..] {
+                            if let Some(slot) = slots[next].as_deref_mut() {
+                                holding = std::mem::replace(slot, holding);
+                            }
+                        }
+                        if let Some(slot) = slots[first].as_deref_mut() {
+                            *slot = holding;
+                        }
+                    }
+                    stats.fused += 1;
+                    dense = true;
+                }
+            }
+            if empty {
+                continue;
+            }
+        } else {
+            let mut cells = 0usize;
+            let mut nonblank = true;
+            for (_, cell) in cols.range(c0..=c1) {
+                cells += 1;
+                if cell.is_blank() {
+                    nonblank = false;
+                    break;
+                }
+            }
+            if cells == 0 {
+                continue;
+            }
+            if nonblank && cells == width {
+                for cycle in cycles {
+                    let first = c0 + cycle[0] as u32;
+                    let Some(slot) = cols.get_mut(&first) else { continue };
+                    let mut holding = std::mem::take(slot);
+                    for &next in &cycle[1..] {
+                        if let Some(slot) = cols.get_mut(&(c0 + next as u32)) {
+                            holding = std::mem::replace(slot, holding);
+                        }
+                    }
+                    if let Some(slot) = cols.get_mut(&first) {
+                        *slot = holding;
+                    }
+                }
+                dense = true;
+            }
+        }
+        if dense {
+            for &(col, to_col) in moved {
+                pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
+            }
+            stats.in_place += 1;
+            continue;
+        }
+        if cols.range(c0..=c1).next().is_none() {
+            continue;
+        }
+        scratch.extend(cols.extract_if(c0..=c1, |_, _| true));
+        for (col, cell) in scratch.drain(..) {
+            let to_col = block_col(col, from, end, count, to);
+            if to_col != col {
+                pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
+            }
+            // As `put_rows` did: a blank cell clears its destination instead of landing.
+            if cell.is_blank() {
+                stats.blanks += 1;
+                continue;
+            }
+            cols.insert(to_col, cell);
+            stats.reinserted += 1;
+        }
+    }
+}
+
+/// Runs one processor per chunk of touched bands (up to sixteen workers, never on wasm) and
+/// returns the pairs in band order with the summed stats; a small store or a single chunk stays
+/// on this thread.
+#[allow(clippy::too_many_arguments)]
+fn move_cols_jobs(
+    jobs: &mut [(u32, Arc<Band>)],
+    from: u32,
+    count: u32,
+    to: u32,
+    c0: u32,
+    c1: u32,
+    width: usize,
+    cycles: &[Vec<usize>],
+    moved: &[(u32, u32)],
+    store_len: usize,
+    parallel: bool,
+) -> (Vec<(CellRef, CellRef)>, MoveColsStats) {
+    #[cfg(target_arch = "wasm32")]
+    let workers = {
+        let _ = parallel;
+        1usize
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = if parallel { std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16).min(jobs.len()) } else { 1 };
+    if workers <= 1 {
+        let mut pairs = Vec::with_capacity(store_len);
+        let mut stats = MoveColsStats::default();
+        for (_, band) in jobs.iter_mut() {
+            let band = Arc::make_mut(band);
+            move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
+        }
+        return (pairs, stats);
+    }
+    record_move_cols_chunks(workers);
+    let chunk_size = jobs.len().div_ceil(workers);
+    let cap = store_len.div_ceil(workers).saturating_add(64);
+    let chunks: Vec<&mut [(u32, Arc<Band>)]> = jobs.chunks_mut(chunk_size).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut pairs = Vec::with_capacity(cap);
+                    let mut stats = MoveColsStats::default();
+                    for (_, band) in chunk.iter_mut() {
+                        let band = Arc::make_mut(band);
+                        move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
+                    }
+                    (pairs, stats)
+                })
+            })
+            .collect();
+        let mut pairs = Vec::new();
+        let mut stats = MoveColsStats::default();
+        for handle in handles {
+            let (part, part_stats) = handle.join().unwrap_or_default();
+            pairs.extend(part);
+            stats.fused += part_stats.fused;
+            stats.in_place += part_stats.in_place;
+            stats.reinserted += part_stats.reinserted;
+            stats.blanks += part_stats.blanks;
+        }
+        (pairs, stats)
+    })
 }
 
 impl CellStore {
@@ -843,21 +1081,21 @@ impl CellStore {
         // with nothing in the window stays shared with a snapshot.
         let (c0, c1) = (from.min(to), far - 1);
         let width = (c1 - c0 + 1) as usize;
-        // The window's permutation as cycles over its columns, once for every dense row: a row
-        // that holds every window column (and no blank) can rotate its values among the keys
-        // already in the tree, without extracting a cell or inserting one back.
-        let mut cycles: Vec<Vec<u32>> = Vec::new();
+        // The window's permutation as cycles over its columns (relative to the window's start),
+        // once for every dense row: a row that holds every window column (and no blank) can rotate
+        // its values among the entries already in its row map.
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
         let mut seen = vec![false; width];
-        for start in c0..=c1 {
-            if seen[(start - c0) as usize] {
+        for start in 0..width {
+            if seen[start] {
                 continue;
             }
             let mut cycle = Vec::new();
             let mut col = start;
             loop {
-                seen[(col - c0) as usize] = true;
+                seen[col] = true;
                 cycle.push(col);
-                col = block_col(col, from, end, count, to);
+                col = (block_col(c0 + col as u32, from, end, count, to) - c0) as usize;
                 if col == start {
                     break;
                 }
@@ -870,76 +1108,31 @@ impl CellStore {
                 (to_col != col).then_some((col, to_col))
             })
             .collect();
-        // Collect the bands touching the window and count their rows: each row names at most one
-        // cell per window column, so the upper bound reserves the pair list once.
-        let mut keys: Vec<u32> = Vec::new();
-        let mut window_rows = 0usize;
-        for (key, band) in &self.bands {
-            let mut rows = 0usize;
-            for cols in band.rows.values() {
-                if cols.range(c0..=c1).next().is_some() {
-                    rows += 1;
-                }
-            }
-            if rows > 0 {
-                keys.push(*key);
-                window_rows += rows;
-            }
-        }
-        let mut pairs = Vec::with_capacity(window_rows.saturating_mul(width).min(self.len));
-        let mut scratch: Vec<(u32, Cell)> = Vec::new();
-        for key in keys {
-            let Some(slot) = self.bands.get_mut(&key) else { continue };
-            let band = Arc::make_mut(slot);
-            for (row, cols) in band.rows.iter_mut() {
-                let mut cells = 0usize;
-                let mut nonblank = true;
-                for (_, cell) in cols.range(c0..=c1) {
-                    cells += 1;
-                    if cell.is_blank() {
-                        nonblank = false;
-                        break;
-                    }
-                }
-                if cells == 0 {
-                    continue;
-                }
-                if nonblank && cells == width {
-                    for &(col, to_col) in &moved {
-                        pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
-                    }
-                    for cycle in &cycles {
-                        let first = cycle[0];
-                        let Some(slot) = cols.get_mut(&first) else { continue };
-                        let mut holding = std::mem::take(slot);
-                        for &next in &cycle[1..] {
-                            if let Some(slot) = cols.get_mut(&next) {
-                                holding = std::mem::replace(slot, holding);
-                            }
-                        }
-                        if let Some(slot) = cols.get_mut(&first) {
-                            *slot = holding;
-                        }
-                    }
-                    record_move_cols_in_place(1);
-                    continue;
-                }
-                scratch.extend(cols.extract_if(c0..=c1, |_, _| true));
-                for (col, cell) in scratch.drain(..) {
-                    let to_col = block_col(col, from, end, count, to);
-                    if to_col != col {
-                        pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
-                    }
-                    // As `put_rows` did: a blank cell clears its destination instead of landing.
-                    if cell.is_blank() {
-                        self.len -= 1;
-                        continue;
-                    }
-                    cols.insert(to_col, cell);
-                    record_move_cols_reinserted(1);
-                }
+        // A band still shared with a snapshot is probed before the copy, so a band with no cell
+        // in the window stays shared; the touched bands leave the map and come back with their
+        // permuted rows (a large store splits them across workers).
+        let touched: Vec<u32> = self
+            .bands
+            .iter()
+            .filter_map(|(key, slot)| {
+                (Arc::strong_count(slot) == 1 || slot.rows.values().any(|cols| cols.range(c0..=c1).next().is_some())).then_some(*key)
+            })
+            .collect();
+        let mut jobs: Vec<(u32, Arc<Band>)> = Vec::with_capacity(touched.len());
+        for key in touched {
+            if let Some(band) = self.bands.remove(&key) {
+                jobs.push((key, band));
             }
         }
+        let parallel = self.len >= MOVE_COLS_PARALLEL_MIN && jobs.len() > 1;
+        let (pairs, stats) = move_cols_jobs(&mut jobs, from, count, to, c0, c1, width, &cycles, &moved, self.len, parallel);
+        for (key, band) in jobs {
+            self.bands.insert(key, band);
+        }
+        self.len = self.len.saturating_sub(stats.blanks);
+        record_move_cols_fused(stats.fused);
+        record_move_cols_in_place(stats.in_place);
+        record_move_cols_reinserted(stats.reinserted);
         pairs
     }
     /// Deletes the rows in `spans` (`(first, count)`, ascending and disjoint) and closes the gaps
@@ -1564,12 +1757,58 @@ mod tests {
         reset_move_cols_counters();
         let pairs = s.move_cols(1, 2, 6);
         assert_eq!(move_cols_in_place_rows(), 64, "the dense rows rotate their values where they are");
+        assert_eq!(move_cols_fused_rows(), 64, "each dense row gathers its window from one mutable walk");
         assert_eq!(move_cols_reinserted_cells(), 2, "only the sparse row's two cells go back through the tree");
         assert_eq!(pairs.len(), 64 * 7 + 2);
         three_steps::move_cols(&mut old, 1, 2, 6);
         assert_eq!(s, old);
         assert_eq!(s.get(c(70, 6)).map(|x| x.value.clone()), Some(Value::Number(10.0)));
         assert_eq!(s.get(c(70, 5)).map(|x| x.value.clone()), Some(Value::Number(20.0)));
+    }
+
+    /// A window wider than the inline buffer keeps the per-column lookup path for its dense rows:
+    /// the move lands where the three steps do, and no dense row claims the fused walk.
+    #[test]
+    fn a_wide_column_move_keeps_the_lookup_path() {
+        let mut s = CellStore::new();
+        for row in 0..8 {
+            for col in 0..60 {
+                s.set(c(row, col), Cell::value((col as f64).into()));
+            }
+        }
+        let mut old = s.clone();
+        reset_move_cols_counters();
+        let pairs = s.move_cols(1, 2, 40);
+        assert_eq!(move_cols_in_place_rows(), 8, "the dense rows still rotate in place");
+        assert_eq!(move_cols_fused_rows(), 0, "a 41-column window is wider than the inline buffer");
+        assert_eq!(move_cols_reinserted_cells(), 0);
+        assert_eq!(pairs.len(), 8 * 41);
+        three_steps::move_cols(&mut old, 1, 2, 40);
+        assert_eq!(s, old);
+    }
+
+    /// A store above the parallel threshold splits its touched bands across workers: every worker
+    /// contributes its dense rows and pairs in band order, and the result is the three steps'.
+    #[test]
+    fn a_large_column_move_splits_its_bands_across_workers() {
+        let mut s = CellStore::new();
+        for row in 0..360 {
+            for col in 0..12 {
+                s.set(c(row, col), Cell::value((col as f64).into()));
+            }
+        }
+        s.set(c(500, 1), Cell::value(10.0.into()));
+        s.set(c(500, 10), Cell::value(20.0.into()));
+        let mut old = s.clone();
+        reset_move_cols_counters();
+        let pairs = s.move_cols(1, 2, 6);
+        assert!(move_cols_parallel_chunks() > 1, "a 4 320-cell store splits its bands across workers");
+        assert_eq!(move_cols_fused_rows(), 360, "each dense row gathers its window from one mutable walk");
+        assert_eq!(move_cols_in_place_rows(), 360);
+        assert_eq!(move_cols_reinserted_cells(), 1, "only the sparse row's window cell goes back through the tree");
+        assert_eq!(pairs.len(), 360 * 7 + 1);
+        three_steps::move_cols(&mut old, 1, 2, 6);
+        assert_eq!(s, old);
     }
 
     #[test]

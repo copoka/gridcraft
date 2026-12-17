@@ -540,6 +540,12 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
             assert!(read > 0, "the column move reaches formulas");
             assert_eq!(
+                gridcraft_model::move_cols_fused_rows(),
+                rows as usize + 1,
+                "each dense row gathers its window from one mutable walk and rotates those cells among themselves"
+            );
+            assert!(gridcraft_model::move_cols_parallel_chunks() > 1, "the 80 000-formula sheet splits its bands across workers");
+            assert_eq!(
                 gridcraft_model::move_cols_in_place_rows(),
                 rows as usize + 1,
                 "the dense rows of the sheet rotate their window values among the keys already in the row map"
