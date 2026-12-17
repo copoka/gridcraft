@@ -1732,6 +1732,60 @@ mod tests {
         assert_eq!(wb.free_object_ids(0), Vec::<u32>::new());
     }
 
+    /// A large hinted rewrite looks each row of a band up once: a row holding several hinted
+    /// formulas visits all of them through the one row map lookup, in place on the worker's band.
+    #[test]
+    fn a_large_hinted_rewrite_looks_each_band_row_up_once() -> Result<(), Box<dyn std::error::Error>> {
+        use gridcraft_formula::adjust::{Axis, Edit};
+        const ROWS: u32 = 2_000;
+        const COLS: [u32; 3] = [1, 2, 3];
+        let mut wb = Workbook::new();
+        {
+            let sheet = wb.sheet_mut(0).ok_or("a sheet")?;
+            sheet.name = "Data".into();
+            for row in 0..ROWS {
+                sheet.cells.set(gridcraft_core::CellRef::new(row, 0), crate::Cell::value(gridcraft_core::Value::Number(f64::from(row))));
+                for &col in &COLS {
+                    sheet.set_cell(
+                        gridcraft_core::CellRef::new(row, col),
+                        crate::Cell {
+                            value: gridcraft_core::Value::Empty,
+                            formula: Some(Arc::new(Formula::new(&format!("=A{}", row + 1)))),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        wb.sheet_mut(0).ok_or("a sheet")?.cells.shift_rows(0, 1);
+        let mut hinted: Vec<gridcraft_core::CellRef> = (1..=ROWS).flat_map(|row| COLS.map(|col| gridcraft_core::CellRef::new(row, col))).collect();
+        hinted.sort_unstable();
+        let edit = Edit::Insert { axis: Axis::Rows, at: 0, count: 1 };
+        reset_rewrite_formulas_read();
+        reset_rewrite_formulas_adjusted();
+        crate::store::reset_cell_update_calls();
+        crate::store::reset_hinted_rewrite_cells();
+        crate::store::reset_parallel_hint_chunks();
+        crate::store::reset_hinted_row_lookups();
+        wb.rewrite_refs_many_visiting("Data", &[edit], &[hinted.clone()])?;
+        assert!(crate::store::parallel_hint_chunks() > 1, "a large hinted rewrite runs its bands across workers");
+        assert_eq!(rewrite_formulas_read(), hinted.len(), "every hinted formula was read");
+        assert_eq!(rewrite_formulas_adjusted(), hinted.len(), "each changed tree once");
+        assert_eq!(crate::store::hinted_rewrite_cells(), hinted.len(), "the hinted batch stored every changed formula");
+        assert_eq!(crate::store::cell_update_calls(), 0, "without a per-cell update");
+        assert_eq!(crate::store::hinted_row_lookups(), ROWS as usize, "each row of a band is looked up once for its three hinted formulas");
+        let read = |row: u32, col: u32| -> Result<String, Box<dyn std::error::Error>> {
+            let f = wb.sheet(0).and_then(|s| s.cell(gridcraft_core::CellRef::new(row, col))).and_then(|c| c.formula.clone()).ok_or("formula")?;
+            Ok(f.text.as_str().to_owned())
+        };
+        for row in 1..=ROWS {
+            for col in COLS {
+                assert_eq!(read(row, col)?, format!("A{}", row + 1), "row {row} col {col}: the moved reference follows its data");
+            }
+        }
+        Ok(())
+    }
+
     /// A large hinted structural rewrite splits its touched bands across workers: every hinted
     /// formula is read, adjusted and stored once, the new trees match the rows' moved references,
     /// the old snapshot keeps its own formulas, and the worker summary lands in the counters.

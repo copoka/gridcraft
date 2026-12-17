@@ -2446,3 +2446,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6422 tests run, 6422 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 121. A column move re-keys its formula nodes by row, not through the hash table (2026-12-17)
+
+A block column move's graph patch spent most of its 12–14 ms at 80 000 formulas moving 60 000
+formula nodes through the hash map: `extract_if` erased each moved key, a staging list copied
+each node and `insert` hashed it again, while the dependent sets remapped their formula keys
+separately. The node index is now grouped by row (`Nodes`: `(sheet, row)` → sorted
+`(col, node)`): a column move walks the edited sheet's rows once, maps each node's column and
+precedent areas in its row's short list, sorts the list again, and never rehashes a node; only
+nodes the patch cannot place leave the index (`unindex`). `Block` precomputes the window and
+block end and maps columns, spans and areas inline, `FxHasher`'s scalar writes are inline, and a
+moved node goes straight back without a staging list. A parallel hinted rewrite looks each band
+row up once for all its hints (`hinted_row_lookups`).
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the graph patch
+  **12–14 -> 9–10 ms** (nodes 8.1–8.6 -> 5.8–6.0 ms), the command 55–64 ms against 428–477 ms
+  through the wholesale walk and a whole recalculation; the rewrite (~4–5 ms), plan and cell
+  window within host load; the multi-area delete and the line command unchanged.
+- **Correctness.** `a_multi_area_delete_and_a_column_move_follow_the_graph` asserts the direct
+  node reinsert counter (1; the old hash-map path has 0), the model test
+  `a_large_hinted_rewrite_looks_each_band_row_up_once` asserts one row lookup per band row for
+  three hinted formulas; calc/model suites, structural measurements, `.xlsx` commit and the
+  three-steps store oracle are green.
+- **Next.** Remaining at 80 000 formulas: the plan (~6–8 ms), rewrite (~4–5 ms), cell window
+  (~3 ms) and the cell-deps remap (~3 ms); the external item stays the re-pin on the merged
+  `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.

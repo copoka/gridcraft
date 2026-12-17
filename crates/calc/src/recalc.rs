@@ -525,7 +525,7 @@ impl Calc {
                 sh.spill_ranges.clear();
             }
         }
-        let all: Vec<Key> = self.graph.nodes.keys().copied().collect();
+        let all: Vec<Key> = self.graph.nodes.all_keys();
         self.standing = Standing { held: true, keys: held, areas };
         self.run_and_resolve(wb, all, true, retained);
         self.standing = Standing::default();
@@ -899,7 +899,7 @@ impl Calc {
                 // whose references resolved to nothing can find them now (`=Extra!A1` before the
                 // sheet `Extra` existed had no precedent area, and so no edge from it either): it
                 // is resolved again, which both gives it the edge and recalculates it.
-                let again: Vec<Key> = self.graph.nodes.iter().filter(|(_, node)| node.areas.is_empty()).map(|(k, _)| *k).collect();
+                let again: Vec<Key> = self.graph.nodes.keys_where(|_, node| node.areas.is_empty());
                 let seeds = again.clone();
                 for key in again {
                     if let Some(node) = node_at(wb, key) {
@@ -1886,6 +1886,7 @@ pub(crate) mod tests {
         super::graph::take_inline_area_maps();
         super::graph::take_inline_dep_maps();
         super::graph::take_heap_dep_maps();
+        super::graph::take_block_node_direct_inserts();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
         assert_eq!(
             super::graph::take_cell_rows_mapped(),
@@ -1901,6 +1902,11 @@ pub(crate) mod tests {
             super::graph::take_inline_area_maps(),
             super::graph::take_inline_dep_maps(),
             super::graph::take_heap_dep_maps(),
+        );
+        assert_eq!(
+            super::graph::take_block_node_direct_inserts(),
+            1,
+            "the moved formula node goes straight back into the node map from the extraction, without a staging list"
         );
         let mut whole = moved.clone();
         Calc::new().recalc_all(&mut whole);

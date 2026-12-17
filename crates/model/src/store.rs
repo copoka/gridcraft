@@ -41,6 +41,7 @@ thread_local! {
     static MOVE_COLS_PARALLEL_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARALLEL_HINT_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -136,6 +137,27 @@ pub fn parallel_hint_chunks() -> usize {
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_parallel_hint_chunks() {
     PARALLEL_HINT_CHUNKS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_hinted_row_lookups(n: usize) {
+    HINTED_ROW_LOOKUPS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_row_lookups(_: usize) {}
+
+/// Row-map lookups a parallel hinted formula rewrite made on this thread since the last reset:
+/// a worker looks each row of its band up once and visits the hints of that row in place.
+/// Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_row_lookups() -> usize {
+    HINTED_ROW_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_row_lookups`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_row_lookups() {
+    HINTED_ROW_LOOKUPS.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -253,6 +275,7 @@ pub(crate) struct ParallelHintedRewrite {
     pub(crate) read: usize,
     pub(crate) replaced: usize,
     pub(crate) adjusted: usize,
+    row_lookups: usize,
     array_delta: i64,
 }
 
@@ -302,6 +325,7 @@ fn rewrite_jobs(
             stats.read += part.read;
             stats.replaced += part.replaced;
             stats.adjusted += part.adjusted;
+            stats.row_lookups += part.row_lookups;
             stats.array_delta += part.array_delta;
         }
         stats
@@ -323,58 +347,103 @@ fn rewrite_band_parallel(
     if Arc::strong_count(slot) == 1
         && let Some(band) = Arc::get_mut(slot)
     {
-        for &hint in hints {
-            let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) else { continue };
-            let Some(old) = cell.formula.as_ref() else { continue };
-            let old_array = old.array.is_some();
-            let is_probe = probe == Some(hint);
-            if !is_probe {
-                stats.read += 1;
+        // The hints are sorted, so a row's column map is looked up once and the row's hints are
+        // visited together instead of looking the row up for every hint (three times as often when
+        // a row holds three formulas).
+        let mut h = 0;
+        while h < hints.len() {
+            let row = hints[h].row;
+            let mut he = h + 1;
+            while he < hints.len() && hints[he].row == row {
+                he += 1;
             }
-            let next = f(hint, old);
-            if let Some(new) = next {
-                if !is_probe {
-                    stats.adjusted += 1;
+            stats.row_lookups += 1;
+            if let Some(cols) = band.rows.get_mut(&row) {
+                for &hint in &hints[h..he] {
+                    let Some(cell) = cols.get_mut(&hint.col) else { continue };
+                    let Some(old) = cell.formula.as_ref() else { continue };
+                    let old_array = old.array.is_some();
+                    let is_probe = probe == Some(hint);
+                    if !is_probe {
+                        stats.read += 1;
+                    }
+                    let next = f(hint, old);
+                    if let Some(new) = next {
+                        if !is_probe {
+                            stats.adjusted += 1;
+                        }
+                        if old_array != new.array.is_some() {
+                            stats.array_delta += if new.array.is_some() { 1 } else { -1 };
+                        }
+                        cell.formula = Some(Arc::new(new));
+                        stats.replaced += 1;
+                    }
                 }
-                if old_array != new.array.is_some() {
-                    stats.array_delta += if new.array.is_some() { 1 } else { -1 };
-                }
-                cell.formula = Some(Arc::new(new));
-                stats.replaced += 1;
             }
+            h = he;
         }
         return;
     }
     let mut changes: Vec<(CellRef, Formula)> = Vec::new();
     {
         let band: &Band = slot;
-        for &hint in hints {
-            let Some(cell) = band.rows.get(&hint.row).and_then(|cols| cols.get(&hint.col)) else { continue };
-            let Some(formula) = cell.formula.as_ref() else { continue };
-            let is_probe = probe == Some(hint);
-            if !is_probe {
-                stats.read += 1;
+        let mut h = 0;
+        while h < hints.len() {
+            let row = hints[h].row;
+            let mut he = h + 1;
+            while he < hints.len() && hints[he].row == row {
+                he += 1;
             }
-            if let Some(new) = f(hint, formula) {
-                if !is_probe {
-                    stats.adjusted += 1;
+            stats.row_lookups += 1;
+            if let Some(cols) = band.rows.get(&row) {
+                for &hint in &hints[h..he] {
+                    let Some(cell) = cols.get(&hint.col) else { continue };
+                    let Some(formula) = cell.formula.as_ref() else { continue };
+                    let is_probe = probe == Some(hint);
+                    if !is_probe {
+                        stats.read += 1;
+                    }
+                    if let Some(new) = f(hint, formula) {
+                        if !is_probe {
+                            stats.adjusted += 1;
+                        }
+                        changes.push((hint, new));
+                    }
                 }
-                changes.push((hint, new));
             }
+            h = he;
         }
     }
     if changes.is_empty() {
         return;
     }
     let band = Arc::make_mut(slot);
-    for (hint, new) in changes {
-        let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) else { continue };
-        let Some(old) = cell.formula.as_ref() else { continue };
-        if old.array.is_some() != new.array.is_some() {
-            stats.array_delta += if new.array.is_some() { 1 } else { -1 };
+    let mut pending = changes.into_iter().peekable();
+    while let Some((first, first_new)) = pending.next() {
+        let row = first.row;
+        stats.row_lookups += 1;
+        let cols = band.rows.get_mut(&row);
+        let mut store = |hint: CellRef, new: Formula, cols: &mut BTreeMap<u32, Cell>| {
+            let Some(cell) = cols.get_mut(&hint.col) else { return };
+            let Some(old) = cell.formula.as_ref() else { return };
+            if old.array.is_some() != new.array.is_some() {
+                stats.array_delta += if new.array.is_some() { 1 } else { -1 };
+            }
+            cell.formula = Some(Arc::new(new));
+            stats.replaced += 1;
+        };
+        if let Some(cols) = cols {
+            store(first, first_new, cols);
+            while pending.peek().is_some_and(|(c, _)| c.row == row) {
+                if let Some((hint, new)) = pending.next() {
+                    store(hint, new, cols);
+                }
+            }
+        } else {
+            while pending.peek().is_some_and(|(c, _)| c.row == row) {
+                pending.next();
+            }
         }
-        cell.formula = Some(Arc::new(new));
-        stats.replaced += 1;
     }
 }
 
@@ -790,6 +859,7 @@ impl CellStore {
             return ParallelHintedRewrite::default();
         }
         let stats = rewrite_jobs(&mut jobs, hints, probe, f);
+        record_hinted_row_lookups(stats.row_lookups);
         for (key, _range, band) in jobs {
             self.bands.insert(key, band);
         }
