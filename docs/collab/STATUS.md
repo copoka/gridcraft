@@ -2506,3 +2506,29 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 123. A column move remaps each precedent column's rows as contiguous blocks (2026-12-17)
+
+A block column move's cell-deps remap walked every precedent column's row map as a `BTreeMap`
+(~35 ns per row at 80 000 formulas, 3.5 ms of the graph patch): the rows are now a `RowMap` of
+sorted blocks of up to 64 rows, so a column move remaps a column in one pass over contiguous
+memory (`RowMap::remap_block`) while point lookups, insertions, removals and range queries touch
+one short block; `Deps` and its inline one/two-key remap are unchanged.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the graph patch
+  **9–10 -> 7–8 ms**; the profiled split moved the cell-deps remap **3.6 -> 1.1 ms** (~3.3x) with
+  the node patch unchanged (~6 ms). The column-move command 56.0–64.4 -> 56.3–58.7 ms against
+  479–502 ms through the wholesale walk and a whole recalculation; plan, cell window and rewrite
+  within host load.
+- **Correctness.** `a_multi_area_delete_and_a_column_move_follow_the_graph` asserts the new block
+  walk counter (`take_block_dep_maps() > 0`; the old per-row loop never increments it), plus the
+  existing inline/heap and direct-insert counters; calc/model/formula suites, conformance,
+  `.xlsx` commit and the three-steps store oracle are green.
+- **Next.** Remaining at 80 000 formulas: the node patch (~6 ms, §121), the rewrite (~6–8 ms,
+  §117) and the cell window (~5 ms, §120); the external item stays the re-pin on the merged
+  `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
