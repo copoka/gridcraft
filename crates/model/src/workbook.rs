@@ -829,6 +829,9 @@ impl Workbook {
             let host = RefHost { sheet: Some(si), name: &host_name };
             let f = |e: Expr| f(host, e);
             let changes = |t: &str| rewrite_with(&mut t.to_string(), &f, gridcraft_formula::parse);
+            // The sheet a formula lives on is the same sheet for every formula here, so the
+            // edited-sheet name is compared once per rewrite, not once per formula.
+            let same_host = edits.is_some_and(|(target, _)| host_name.eq_ignore_ascii_case(target));
             // A formula the edits change, rewritten from its old one: the structural edits rebuild
             // one owned tree in a single walk (`adjust_clone_many`), every other edit picks its
             // closure. A tree the edits leave alone is not rebuilt and keeps its stored text.
@@ -837,7 +840,7 @@ impl Workbook {
                 let new = match edits {
                     Some((target, edits)) => {
                         counted_in_place();
-                        let adjusted = old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edits))??;
+                        let adjusted = old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many_same_host(e, target, same_host, edits))??;
                         counted_adjusted();
                         adjusted
                     }
@@ -961,11 +964,16 @@ impl Workbook {
                     // single-walk batch, whose closure counts as it goes.
                     let parallel = edits.is_some() && hinted.len() - i >= crate::store::PARALLEL_HINT_MIN && cfg!(not(target_arch = "wasm32"));
                     if parallel && let Some((target, edit_list)) = edits {
-                        let eager = |_: CellRef, old: &Formula| -> Option<Formula> {
-                            let new = old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many(e, &host_name, target, edit_list))??;
+                        // The workers run on parked pool threads, so the closure owns the few
+                        // values it needs instead of borrowing this stack frame.
+                        let spec_target = target.to_owned();
+                        let spec_edits = edit_list.to_vec();
+                        let eager = move |_: CellRef, old: &Formula| -> Option<Formula> {
+                            let new =
+                                old.with_expr(|e| gridcraft_formula::adjust::adjust_clone_many_same_host(e, &spec_target, same_host, &spec_edits))??;
                             Some(Formula { array: old.array, dynamic: old.dynamic, ..Formula::from_expr(new) })
                         };
-                        let stats = sh.cells.rewrite_formulas_hinted_parallel(&hinted[i..], Some(c), &eager);
+                        let stats = sh.cells.rewrite_formulas_hinted_parallel(&hinted[i..], Some(c), eager);
                         record_parallel_hinted_rewrite(stats.read, stats.adjusted);
                         drop(formula);
                     } else {
@@ -1769,8 +1777,10 @@ mod tests {
         crate::store::reset_hinted_row_lookups();
         crate::store::reset_hinted_row_walks();
         crate::store::reset_hinted_queue_claims();
+        crate::store::reset_hinted_pool_jobs();
         wb.rewrite_refs_many_visiting("Data", &[edit], &[hinted.clone()])?;
         assert!(crate::store::parallel_hint_chunks() > 1, "a large hinted rewrite runs its bands across workers");
+        assert!(crate::store::hinted_pool_jobs() > 1, "its workers are jobs on the parked pool, not scoped threads spawned for the call");
         assert_eq!(rewrite_formulas_read(), hinted.len(), "every hinted formula was read");
         assert_eq!(rewrite_formulas_adjusted(), hinted.len(), "each changed tree once");
         assert_eq!(crate::store::hinted_rewrite_cells(), hinted.len(), "the hinted batch stored every changed formula");
@@ -1824,8 +1834,10 @@ mod tests {
         crate::store::reset_cell_update_calls();
         crate::store::reset_hinted_rewrite_cells();
         crate::store::reset_parallel_hint_chunks();
+        crate::store::reset_hinted_pool_jobs();
         wb.rewrite_refs_many_visiting("Data", &[edit], &hints)?;
         assert!(crate::store::parallel_hint_chunks() > 1, "a large hinted rewrite runs its bands across workers");
+        assert!(crate::store::hinted_pool_jobs() > 1, "its workers are jobs on the parked pool, not scoped threads spawned for the call");
         assert_eq!(rewrite_formulas_read(), ROWS as usize, "every hinted formula was read");
         assert_eq!(rewrite_formulas_in_place(), ROWS as usize, "and adjusted by the structural pass");
         assert_eq!(rewrite_formulas_adjusted(), ROWS as usize, "each changed tree once");

@@ -364,8 +364,14 @@ pub fn adjust_in_place(e: &mut Expr, host: &str, target: &str, edit: &Edit) -> b
 /// reference exactly as it is. Several edits are applied in order to each reference, the way
 /// [`adjust_in_place`] applies them to a tree.
 pub fn adjust_clone_many(e: &Expr, host: &str, target: &str, edits: &[Edit]) -> Option<Expr> {
+    adjust_clone_many_same_host(e, target, host.eq_ignore_ascii_case(target), edits)
+}
+
+/// [`adjust_clone_many`] with the formula's own sheet already compared to `target`
+/// (`same_host`): a rewrite of many formulas living on one sheet compares the two names once
+/// instead of on every formula.
+pub fn adjust_clone_many_same_host(e: &Expr, target: &str, same_host: bool, edits: &[Edit]) -> Option<Expr> {
     let mut changed = false;
-    let same_host = host.eq_ignore_ascii_case(target);
     let out = clone_adjusted(e, target, same_host, edits, &mut changed);
     changed.then_some(out)
 }

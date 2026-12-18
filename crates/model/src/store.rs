@@ -46,6 +46,7 @@ thread_local! {
     static HINTED_ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_ROW_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_QUEUE_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_POOL_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -206,6 +207,27 @@ pub fn reset_hinted_queue_claims() {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn record_hinted_pool_jobs(n: usize) {
+    HINTED_POOL_JOBS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_pool_jobs(_: usize) {}
+
+/// Worker jobs a large hinted formula rewrite handed to the parked pool threads on this thread
+/// since the last reset: the rewrite no longer spawns a scoped thread per call. Test-support
+/// only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_pool_jobs() -> usize {
+    HINTED_POOL_JOBS.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_pool_jobs`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_pool_jobs() {
+    HINTED_POOL_JOBS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn record_hinted_rewrite(n: usize) {
     HINTED_REWRITE_CELLS.with(|count| count.set(count.get().saturating_add(n)));
 }
@@ -326,67 +348,105 @@ pub(crate) struct ParallelHintedRewrite {
     array_delta: i64,
 }
 
+impl ParallelHintedRewrite {
+    fn absorb(&mut self, part: ParallelHintedRewrite) {
+        self.read += part.read;
+        self.replaced += part.replaced;
+        self.adjusted += part.adjusted;
+        self.row_lookups += part.row_lookups;
+        self.row_walks += part.row_walks;
+        self.claims += part.claims;
+        self.array_delta += part.array_delta;
+    }
+}
+
 /// One band a parallel hinted rewrite touches: its key, the range of its hints and the band taken
 /// out of the store while the workers run.
 type BandJob = (u32, std::ops::Range<usize>, Arc<Band>);
 
-/// Runs the touched bands of a parallel hinted rewrite (up to sixteen workers, never on wasm):
-/// the workers claim bands one at a time from a shared queue, so a worker the host delays does
-/// not hold a fixed chunk's bands while the others idle. A single worker runs the jobs on this
-/// thread. Each worker owns the band it claims; the stats are summed in join order.
-fn rewrite_jobs(
-    jobs: &mut [BandJob],
-    hints: &[CellRef],
-    probe: Option<CellRef>,
-    f: &(impl Fn(CellRef, &Formula) -> Option<Formula> + Sync),
-) -> ParallelHintedRewrite {
+/// A band a worker of a parallel hinted rewrite hands back: its key and the rewritten band.
+type RewrittenBand = (u32, Arc<Band>);
+
+/// What one parked-pool worker of a hinted rewrite hands back: the bands it claimed and its
+/// summed stats.
+type HintedWorkerDone = (Vec<RewrittenBand>, ParallelHintedRewrite);
+
+/// Runs the touched bands of a parallel hinted rewrite (up to sixteen parked pool workers, never
+/// on wasm): each worker claims bands one at a time from a shared queue, so a worker the host
+/// delays does not hold a fixed chunk's bands while the others idle, and the threads are the
+/// pool's already-parked ones instead of a scoped thread per call. A single worker runs the jobs
+/// on this thread. The caller gets the rewritten bands and the summed stats.
+fn rewrite_jobs<F>(jobs: Vec<BandJob>, hints: &[CellRef], probe: Option<CellRef>, f: F) -> (Vec<RewrittenBand>, ParallelHintedRewrite)
+where
+    F: Fn(CellRef, &Formula) -> Option<Formula> + Send + Sync + 'static,
+{
     #[cfg(target_arch = "wasm32")]
     let workers = 1usize;
     #[cfg(not(target_arch = "wasm32"))]
-    let workers = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16).min(jobs.len());
+    let workers = pool::workers().min(jobs.len());
     if workers <= 1 {
         let mut stats = ParallelHintedRewrite::default();
-        for (_, range, band) in jobs.iter_mut() {
+        let mut rewritten = Vec::with_capacity(jobs.len());
+        for (key, range, mut band) in jobs {
             stats.claims += 1;
-            rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
+            rewrite_band_parallel(&mut band, &hints[range], probe, &f, &mut stats);
+            rewritten.push((key, band));
         }
-        return stats;
+        return (rewritten, stats);
     }
-    record_parallel_chunks(workers);
-    let queue: Vec<std::sync::Mutex<&mut BandJob>> = jobs.iter_mut().map(std::sync::Mutex::new).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let queue = &queue;
-    let next = &next;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut stats = ParallelHintedRewrite::default();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(slot) = queue.get(i) else { break };
-                        let mut job = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let (_, range, band) = &mut **job;
-                        rewrite_band_parallel(band, &hints[range.clone()], probe, f, &mut stats);
-                        stats.claims += 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        record_parallel_chunks(workers);
+        record_hinted_pool_jobs(workers);
+        let hints: Arc<[CellRef]> = Arc::from(hints);
+        let f = Arc::new(f);
+        let queue: Arc<std::sync::Mutex<Vec<BandJob>>> = Arc::new(std::sync::Mutex::new(jobs));
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<HintedWorkerDone>();
+        let mut boxes: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let hints = Arc::clone(&hints);
+            let f = Arc::clone(&f);
+            let result_tx = result_tx.clone();
+            boxes.push(Box::new(move || {
+                let mut rewritten: Vec<RewrittenBand> = Vec::new();
+                let mut stats = ParallelHintedRewrite::default();
+                loop {
+                    let next = {
+                        let mut queue = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        queue.pop()
+                    };
+                    let Some((key, range, mut band)) = next else { break };
+                    // A panic still hands the band back (its cells are not lost) before it
+                    // unwinds; the pool's wrapper catches it and reports the job as done.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        rewrite_band_parallel(&mut band, &hints[range], probe, &*f, &mut stats);
+                    }));
+                    stats.claims += 1;
+                    rewritten.push((key, band));
+                    if let Err(payload) = outcome {
+                        let _ = result_tx.send((rewritten, stats));
+                        std::panic::resume_unwind(payload);
                     }
-                    stats
-                })
-            })
-            .collect();
-        let mut stats = ParallelHintedRewrite::default();
-        for handle in handles {
-            let part = handle.join().unwrap_or_default();
-            stats.read += part.read;
-            stats.replaced += part.replaced;
-            stats.adjusted += part.adjusted;
-            stats.row_lookups += part.row_lookups;
-            stats.row_walks += part.row_walks;
-            stats.claims += part.claims;
-            stats.array_delta += part.array_delta;
+                }
+                let _ = result_tx.send((rewritten, stats));
+            }));
         }
-        stats
-    })
+        drop(result_tx);
+        pool::run(boxes);
+        let mut rewritten = Vec::new();
+        let mut stats = ParallelHintedRewrite::default();
+        for (part, part_stats) in result_rx.try_iter() {
+            rewritten.extend(part);
+            stats.absorb(part_stats);
+        }
+        (rewritten, stats)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (jobs, hints, probe, f);
+        (Vec::new(), ParallelHintedRewrite::default())
+    }
 }
 
 /// One worker's share of a parallel hinted rewrite: probe the band without copying it, collect
@@ -1114,12 +1174,12 @@ fn move_band_cols(
     }
 }
 
-/// Parked worker threads for the large cell-window moves (never on wasm). A column move used to
-/// spawn up to sixteen OS threads per call; on a busy build host creating and joining them cost
-/// more than the bands they copied, so the threads are created once (on the first large move) and
-/// wait on their own channels. Each call hands one job per worker (at most the pool's threads)
-/// and waits for every job to signal completion; no job borrows the caller's stack, chunks and
-/// results travel by channel.
+/// Parked worker threads for the large cell-window moves and hinted formula rewrites (never on
+/// wasm). A column move and a large rewrite used to spawn up to sixteen OS threads per call; on a
+/// busy build host creating and joining them cost more than the bands they processed, so the
+/// threads are created once (on the first large job) and wait on their own channels. Each call
+/// hands one job per worker (at most the pool's threads) and waits for every job to signal
+/// completion; no job borrows the caller's stack, chunks and results travel by channel.
 #[cfg(not(target_arch = "wasm32"))]
 mod pool {
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -1479,18 +1539,17 @@ impl CellStore {
         replaced
     }
     /// [`CellStore::rewrite_formulas_hinted`] for a large hinted rewrite: the hints are grouped by
-    /// band and the bands are split across worker chunks (`std::thread::scope`, never on wasm),
-    /// each worker probing and rewriting its own bands in parallel. The caller's `f` must be
-    /// pure (results do not depend on the thread) and `Sync`; `probe` names the one hinted cell
-    /// the caller already probed and counted (its work is not counted again here). A band stays
-    /// shared with a snapshot unless one of its hinted formulas changes. Returns how many hinted
-    /// formulas were read and how many were replaced.
-    pub(crate) fn rewrite_formulas_hinted_parallel(
-        &mut self,
-        hints: &[CellRef],
-        probe: Option<CellRef>,
-        f: &(impl Fn(CellRef, &Formula) -> Option<Formula> + Sync),
-    ) -> ParallelHintedRewrite {
+    /// band and the bands are claimed one at a time across the parked pool's workers (never on
+    /// wasm), each worker probing and rewriting its own bands in parallel. The caller's `f` must
+    /// be pure (results do not depend on the thread), `Send + Sync` and own the values it reads
+    /// (the workers outlive the call's stack); `probe` names the one hinted cell the caller
+    /// already probed and counted (its work is not counted again here). A band stays shared with a
+    /// snapshot unless one of its hinted formulas changes. Returns how many hinted formulas were
+    /// read and how many were replaced.
+    pub(crate) fn rewrite_formulas_hinted_parallel<F>(&mut self, hints: &[CellRef], probe: Option<CellRef>, f: F) -> ParallelHintedRewrite
+    where
+        F: Fn(CellRef, &Formula) -> Option<Formula> + Send + Sync + 'static,
+    {
         debug_assert!(hints.windows(2).all(|w| w[0] < w[1]), "its hints are sorted and unique");
         let mut ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
         let mut i = 0;
@@ -1505,16 +1564,15 @@ impl CellStore {
         }
         // Take the touched bands out of the map so workers own disjoint bands; untouched bands
         // stay in the map, shared with any snapshot.
-        let mut jobs: Vec<(u32, std::ops::Range<usize>, Arc<Band>)> =
-            ranges.into_iter().filter_map(|(key, range)| Some((key, range, self.bands.remove(&key)?))).collect();
+        let jobs: Vec<BandJob> = ranges.into_iter().filter_map(|(key, range)| Some((key, range, self.bands.remove(&key)?))).collect();
         if jobs.is_empty() {
             return ParallelHintedRewrite::default();
         }
-        let stats = rewrite_jobs(&mut jobs, hints, probe, f);
+        let (rewritten, stats) = rewrite_jobs(jobs, hints, probe, f);
         record_hinted_row_lookups(stats.row_lookups);
         record_hinted_row_walks(stats.row_walks);
         record_hinted_queue_claims(stats.claims);
-        for (key, _range, band) in jobs {
+        for (key, band) in rewritten {
             self.bands.insert(key, band);
         }
         if stats.array_delta != 0

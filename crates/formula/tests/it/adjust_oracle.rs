@@ -5,7 +5,8 @@
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{
-    Axis, Edit, adjust, adjust_clone, adjust_clone_many, adjust_if_changed, adjust_in_place, changes_many, shift_relative,
+    Axis, Edit, adjust, adjust_clone, adjust_clone_many, adjust_clone_many_same_host, adjust_if_changed, adjust_in_place, changes_many,
+    shift_relative,
 };
 use gridcraft_formula::{Expr, parse, print};
 
@@ -550,11 +551,17 @@ fn adjust_clone_many_matches_each_edit_in_turn() {
                 moved,
                 "{src} on {host} after {pair:?}: the borrowed check disagrees with the in-place pass"
             );
+            let same_host = adjust_clone_many_same_host(&e, "S", host.eq_ignore_ascii_case("S"), &pair);
             match adjust_clone_many(&e, host, "S", &pair) {
-                None => assert!(!moved, "{src} on {host} after {pair:?}: the one-pass clone reports unchanged, in place moved"),
+                None => {
+                    assert!(!moved, "{src} on {host} after {pair:?}: the one-pass clone reports unchanged, in place moved");
+                    assert!(same_host.is_none(), "{src} on {host} after {pair:?}: the pre-compared host reports unchanged too");
+                }
                 Some(x) => {
                     assert!(moved, "{src} on {host} after {pair:?}: the one-pass clone reports changed, in place kept it");
                     assert!(x == want, "{src} on {host} after {pair:?}: {} vs {}", print(&x), print(&want));
+                    let same = same_host.expect("the pre-compared host reports the change");
+                    assert!(same == x, "{src} on {host} after {pair:?}: the pre-compared host gives {} vs {}", print(&same), print(&x));
                 }
             }
             cases += 1;
