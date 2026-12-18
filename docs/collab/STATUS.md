@@ -2558,3 +2558,31 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6424 tests run, 6424 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 125. A row's cells stay packed inline and the column-move workers stay parked (2026-12-18)
+
+A shared cell store copied every band through `Arc::make_mut` for each column move: `Band.rows` held a
+`BTreeMap<u32, Cell>` per row, so the copy allocated a tree node for all 20 000 rows while the workers
+contended for the allocator. A row's cells are now a `RowCols`: up to twelve columns packed inline, a
+`BTreeMap` beyond (returning to inline at half capacity), the same logical map and JSON shape; the
+80 000-formula dense row copies inside its band node with no per-row allocation. The window's workers
+were spawned with `std::thread::scope` per call; a small pool of parked threads (created on the first
+large move, one channel per worker, never on wasm) takes the band chunks by value and returns pairs,
+stats and bands over channels, so a call no longer pays thread creation.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after binaries
+  interleaved on one host, load ~6, 10k–80k formulas): the cell window **3.8 -> 2.6 ms** at 80 000
+  formulas (40k: 3.5 -> 1.3, 20k: 1.2 -> 0.5, 10k: 0.7 -> 0.3 ms); the command's own cell-window phase
+  **5.1–6.4 -> 3.6–4.0 ms**; the command, plan and rewrite within host load. A focused 80-round
+  shared-store CPU run (20 000 rows x 10 columns) went from 251–261 to 209–214 ticks (~18%).
+- **Correctness.** `row_cols_pack_small_rows_and_spill_wide_ones`,
+  `row_cols_split_extract_and_retain_keep_columns_in_order`,
+  `row_cols_forms_compare_and_serialize_alike` and `a_column_move_keeps_ten_column_rows_packed_inline`
+  hold the inline/heap forms, ranges, split, extract, retain, equality and JSON shape; calc/model/
+  formula suites, conformance, `.xlsx` commit and the three-steps store oracle are green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~6 ms, §117); the external item stays the re-pin
+  on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6428 tests run, 6428 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
