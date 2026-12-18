@@ -2740,3 +2740,30 @@ backstage/format dialog/ribbon, `docs/dax-functions.md`, `docs/ui-parity.md`).
 - **State.** `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain
   `mergeable=true` (API); `.opencode/agents/gridcraft-envoy.md` refreshed for
   the current phase and drift. Pushed to `fork:collab/integration`.
+
+## 132. A formula's tree lives inline and an expression node is 56 bytes (2026-12-18)
+
+The column move's rewrite paid ~3.0–3.2 ms at 80 000 formulas: each changed formula allocated
+its `Formula` and tree behind two `Arc`s, and `Expr` was 96 bytes because the rare `Expr::Struct`
+and `SheetSel::Span` payloads sat inline. `FormulaText` now owns the parsed tree inline (no
+`Arc<Expr>`), `Expr::Struct` and `SheetSel::Span` are boxed (`Expr` 96 -> 56 bytes, `Formula`
+112), and the recalculation pass borrows each tree (`Formula::expr_ref`; text-only formulas parse
+once per round) instead of cloning an `Arc` per dirty formula.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved, 20 000 rows / 80 000 formulas, load ~2.4–3.3): rewrite **3.0–3.2 ->
+  2.1–2.5 ms** (~30%), command 32.2–32.6 -> 27.4–27.8 ms (rewrite phase 3.0–3.3 -> 2.2–2.7 ms),
+  first read unchanged (0.5–0.6 ms).
+- **Correctness.** Formula/model/calc/xlsx suites, conformance, `.xlsx` commit and the three-steps
+  store oracle are green. The new drift command set exposed a line-edit patch gap: a bare
+  `ROW()`/`COLUMN()` formula has no precedent area, so moving its cell kept a stale value (fuzz
+  seed 0, `sales`, `deleteRows 7:8`). A graph `positioned` set carries those keys with the cells
+  and reseeds the ones the shift moved; `SHEET`/`SHEETS` and names holding bare `ROW()`/`COLUMN()`
+  stay dynamic. New engine case `a_moved_position_formula_recalculates_on_a_line_edit`; fuzz green.
+- **Drift.** `origin/main` `d72108677` (+21: #2937 border presets, #3349, #3335 default zoom and
+  macro rollback #1476) merged as `8cfe435a6`: no conflicts; pins/Cargo/`.github` untouched.
+- **Next.** Remaining at 80 000 formulas: cell window (~2 ms, §125), operand boxes; external item
+  stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6499 tests run, 6499 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d72108677` (0
+behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched. Pushed to `fork:collab/integration`.
