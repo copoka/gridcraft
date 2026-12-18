@@ -5,6 +5,7 @@ use gridcraft_formula::adjust::{Axis, map_index, map_span};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// A fast, non-cryptographic hasher for cell keys (FxHash-style multiply-rotate).
 #[derive(Default, Clone, Copy)]
@@ -57,6 +58,16 @@ thread_local! {
     static BLOCK_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_ROW_COLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_ROW_ROTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+static BLOCK_PATCH_PARALLEL_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts the row chunks a large column move patched across workers (0 when the patch ran on the
+/// calling thread). Test-only.
+#[cfg(test)]
+pub(super) fn take_block_patch_parallel_chunks() -> usize {
+    BLOCK_PATCH_PARALLEL_CHUNKS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -194,35 +205,30 @@ fn note_block_row_rotation() {
 
 /// Precedent areas a formula usually keeps in hand: most formulas read one or two cells or ranges,
 /// so the first two areas live in the node itself instead of an allocation the graph walk chases
-/// across memory every structural edit.
-const INLINE_AREAS: usize = 2;
-
-const EMPTY_AREA: Area = Area { sheet: 0, range: RangeRef { start: CellRef { row: 0, col: 0 }, end: CellRef { row: 0, col: 0 } } };
-
-/// A node's precedent areas: up to [`INLINE_AREAS`] inline, more in a vector.
-#[derive(Clone, Debug)]
+/// across memory every structural edit. Separate one- and two-area variants keep the inline node
+/// at 48 bytes of payload (the enum tag and the dynamic-formula bit share the variants) instead of
+/// an inline array with a length byte, which made every row entry a third larger.
+#[derive(Clone, Debug, Default)]
 pub(super) enum Areas {
-    Inline { len: u8, items: [Area; INLINE_AREAS] },
-    Heap(Vec<Area>),
-}
-
-impl Default for Areas {
-    fn default() -> Self {
-        Areas::Inline { len: 0, items: [EMPTY_AREA; INLINE_AREAS] }
-    }
+    #[default]
+    Empty,
+    One(Area),
+    Two([Area; 2]),
+    Many(Vec<Area>),
+    DynEmpty,
+    DynOne(Area),
+    DynTwo([Area; 2]),
+    DynMany(Vec<Area>),
 }
 
 impl From<Vec<Area>> for Areas {
     fn from(mut areas: Vec<Area>) -> Self {
-        if areas.len() > INLINE_AREAS {
-            return Areas::Heap(areas);
+        match areas.len() {
+            0 => Areas::Empty,
+            1 => Areas::One(areas.remove(0)),
+            2 => Areas::Two([areas[0], areas[1]]),
+            _ => Areas::Many(areas),
         }
-        let len = areas.len() as u8;
-        let mut items = [EMPTY_AREA; INLINE_AREAS];
-        for (slot, area) in items.iter_mut().zip(areas.drain(..)) {
-            *slot = area;
-        }
-        Areas::Inline { len, items }
     }
 }
 
@@ -230,8 +236,10 @@ impl Deref for Areas {
     type Target = [Area];
     fn deref(&self) -> &[Area] {
         match self {
-            Areas::Inline { len, items } => &items[..usize::from(*len)],
-            Areas::Heap(areas) => areas,
+            Areas::Empty | Areas::DynEmpty => &[],
+            Areas::One(area) | Areas::DynOne(area) => std::slice::from_ref(area),
+            Areas::Two(items) | Areas::DynTwo(items) => items,
+            Areas::Many(areas) | Areas::DynMany(areas) => areas,
         }
     }
 }
@@ -239,8 +247,10 @@ impl Deref for Areas {
 impl DerefMut for Areas {
     fn deref_mut(&mut self) -> &mut [Area] {
         match self {
-            Areas::Inline { len, items } => &mut items[..usize::from(*len)],
-            Areas::Heap(areas) => areas,
+            Areas::Empty | Areas::DynEmpty => &mut [],
+            Areas::One(area) | Areas::DynOne(area) => std::slice::from_mut(area),
+            Areas::Two(items) | Areas::DynTwo(items) => items,
+            Areas::Many(areas) | Areas::DynMany(areas) => areas,
         }
     }
 }
@@ -248,24 +258,56 @@ impl DerefMut for Areas {
 impl Areas {
     #[cfg(test)]
     pub(super) fn is_inline(&self) -> bool {
-        matches!(self, Areas::Inline { .. })
+        !matches!(self, Areas::Many(_) | Areas::DynMany(_))
+    }
+
+    #[inline]
+    pub(super) fn is_dynamic(&self) -> bool {
+        matches!(self, Areas::DynEmpty | Areas::DynOne(_) | Areas::DynTwo(_) | Areas::DynMany(_))
+    }
+
+    #[inline]
+    pub(super) fn set_dynamic(&mut self, on: bool) {
+        if self.is_dynamic() == on {
+            return;
+        }
+        let old = std::mem::replace(self, Areas::Empty);
+        *self = match old {
+            Areas::Empty => Areas::DynEmpty,
+            Areas::One(area) => Areas::DynOne(area),
+            Areas::Two(items) => Areas::DynTwo(items),
+            Areas::Many(areas) => Areas::DynMany(areas),
+            Areas::DynEmpty => Areas::Empty,
+            Areas::DynOne(area) => Areas::One(area),
+            Areas::DynTwo(items) => Areas::Two(items),
+            Areas::DynMany(areas) => Areas::Many(areas),
+        };
     }
 
     pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut Area) -> bool) {
+        let dynamic = self.is_dynamic();
         match self {
-            Areas::Inline { len, items } => {
-                let mut kept = 0usize;
-                for i in 0..usize::from(*len) {
-                    if f(&mut items[i]) {
-                        if kept != i {
-                            items[kept] = items[i];
-                        }
-                        kept += 1;
-                    }
+            Areas::Empty | Areas::DynEmpty => {}
+            Areas::One(area) | Areas::DynOne(area) => {
+                if !f(area) {
+                    *self = if dynamic { Areas::DynEmpty } else { Areas::Empty };
                 }
-                *len = kept as u8;
             }
-            Areas::Heap(areas) => areas.retain_mut(f),
+            Areas::Two(items) | Areas::DynTwo(items) => {
+                let keep_first = f(&mut items[0]);
+                let keep_second = f(&mut items[1]);
+                *self = match (keep_first, keep_second, dynamic) {
+                    (true, true, false) => Areas::Two(*items),
+                    (true, true, true) => Areas::DynTwo(*items),
+                    (true, false, false) => Areas::One(items[0]),
+                    (true, false, true) => Areas::DynOne(items[0]),
+                    (false, true, false) => Areas::One(items[1]),
+                    (false, true, true) => Areas::DynOne(items[1]),
+                    (false, false, false) => Areas::Empty,
+                    (false, false, true) => Areas::DynEmpty,
+                };
+            }
+            Areas::Many(areas) | Areas::DynMany(areas) => areas.retain_mut(f),
         }
     }
 }
@@ -292,18 +334,22 @@ impl Block {
         Block { from, count, to, end, lo, far }
     }
 
+    /// Where column `v` inside the window (`lo..far`) lands under the block's permutation.
+    #[inline(always)]
+    fn col_mapped(&self, v: u32) -> u32 {
+        if v >= self.from && v < self.end {
+            self.to + (v - self.from)
+        } else if self.to > self.from {
+            v - self.count
+        } else {
+            v + self.count
+        }
+    }
+
     /// Where column `v` lands under the block's permutation.
     #[inline(always)]
     fn col(&self, v: u32) -> u32 {
-        if v >= self.from && v < self.end {
-            self.to + (v - self.from)
-        } else if self.to > self.from && v >= self.end && v < self.to.saturating_add(self.count) {
-            v - self.count
-        } else if self.to < self.from && v >= self.to && v < self.from {
-            v + self.count
-        } else {
-            v
-        }
+        if v < self.lo || v >= self.far { v } else { self.col_mapped(v) }
     }
 
     /// Where a column span lands; `None` when it crosses a boundary between the block, the
@@ -323,9 +369,10 @@ impl Block {
         }
     }
 
-    /// [`map_area_block`] with the window precomputed and inlined.
+    /// [`map_area_block`] with the window precomputed and inlined; `mapped` holds the new column
+    /// of every column in the window, indexed by `col - lo`.
     #[inline(always)]
-    fn area(&self, area: Area, edited: usize) -> Option<Area> {
+    fn area(&self, area: Area, edited: usize, mapped: &[u32]) -> Option<Area> {
         if area.sheet != edited {
             return Some(area);
         }
@@ -334,11 +381,435 @@ impl Block {
             return Some(area);
         }
         if range.start.col == range.end.col {
-            let col = self.col(range.start.col);
+            let col = mapped[(range.start.col - self.lo) as usize];
             return Some(Area { sheet: edited, range: RangeRef { start: CellRef { col, ..range.start }, end: CellRef { col, ..range.end } } });
         }
         let (lo, hi) = self.span(range.start.col, range.end.col)?;
         Some(Area { sheet: edited, range: RangeRef { start: CellRef { col: lo, ..range.start }, end: CellRef { col: hi, ..range.end } } })
+    }
+}
+
+/// The window part of a sorted formula row: the count of columns before the window (`lo`), before
+/// `split_col` and before the window's far end (`far`), in one pass over the row's short list.
+#[inline]
+fn block_row_counts(row_cols: &[(u32, Node)], lo: u32, far: u32, split_col: u32) -> (usize, usize, usize) {
+    let (mut start, mut split, mut end) = (0usize, 0usize, 0usize);
+    for &(col, _) in row_cols {
+        if col >= far {
+            break;
+        }
+        end += 1;
+        if col < lo {
+            start += 1;
+        }
+        if col < split_col {
+            split += 1;
+        }
+    }
+    (start, split, end)
+}
+
+/// Parked worker threads for a large column move's graph patch (never on wasm). The node rows of
+/// a sheet and the precedent column maps are independent; the threads are created once (on the
+/// first large patch) and wait on their own channels, so a busy host does not pay for new threads
+/// on every command. A job owns the rows or maps it processes and sends them back over the call's
+/// return channel.
+#[cfg(not(target_arch = "wasm32"))]
+mod pool {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Pool {
+        senders: Mutex<Vec<Sender<Job>>>,
+        workers: usize,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let want = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16);
+            let mut senders = Vec::with_capacity(want);
+            for index in 0..want {
+                let (tx, rx) = mpsc::channel::<Job>();
+                if std::thread::Builder::new().name(format!("gridcraft-graph-{index}")).spawn(move || worker(rx)).is_ok() {
+                    senders.push(tx);
+                }
+            }
+            let workers = senders.len();
+            Pool { senders: Mutex::new(senders), workers }
+        })
+    }
+
+    fn worker(rx: Receiver<Job>) {
+        while let Ok(job) = rx.recv() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+
+    /// The threads the pool keeps parked.
+    pub(super) fn workers() -> usize {
+        pool().workers
+    }
+
+    /// Runs each job on its own parked thread (any job past the pool's threads runs here) and waits
+    /// until every job signalled completion or its thread went away.
+    pub(super) fn run(jobs: Vec<Job>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let senders: Vec<Sender<Job>> = {
+            let guard = pool().senders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mut pending = 0usize;
+        for (index, job) in jobs.into_iter().enumerate() {
+            let done = done_tx.clone();
+            let wrapped: Job = Box::new(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = done.send(());
+            });
+            pending += 1;
+            match senders.get(index) {
+                Some(sender) => {
+                    if let Err(mpsc::SendError(job)) = sender.send(wrapped) {
+                        job();
+                    }
+                }
+                None => wrapped(),
+            }
+        }
+        drop(done_tx);
+        for _ in 0..pending {
+            if done_rx.recv().is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Rows of a sheet's node table a large column move patches in parallel: a row is independent of
+/// every other row, so the chunked table is split at chunk boundaries and each worker returns its
+/// moved keys, dropped sets and the highest precedent end.
+const BLOCK_PARALLEL_MIN_NODES: usize = 4096;
+const BLOCK_PATCH_WORKERS: usize = 8;
+
+/// One row chunk of a sheet's node table, as a parked worker receives and hands it back.
+type BlockChunk = Option<Box<[RowCols]>>;
+type BlockChunkGroup = (usize, Vec<BlockChunk>);
+type BlockChunkDone = (usize, Vec<BlockChunk>, BlockPatchOut);
+
+/// What one worker of [`patch_block_chunks`] collected: the nodes that go back for resolution, the
+/// dropped keys whose dependent sets take the slow path, the removed node count and the highest
+/// precedent end the patch left behind.
+struct BlockPatchOut {
+    rederive: Vec<Key>,
+    dropped: HashSet<Key>,
+    again: Vec<(Key, Vec<Area>)>,
+    removed: usize,
+    end_row: u32,
+    end_col: u32,
+    any_end: bool,
+}
+
+impl BlockPatchOut {
+    fn new() -> Self {
+        BlockPatchOut { rederive: Vec::new(), dropped: HashSet::default(), again: Vec::new(), removed: 0, end_row: 0, end_col: 0, any_end: false }
+    }
+}
+
+/// Patches the formula rows of `chunks` (starting at chunk index `origin`) for a block column move:
+/// the moved nodes' columns are permuted in place and their areas mapped, stationary nodes reading
+/// a moved column have their areas mapped too.
+fn patch_block_chunks(
+    chunks: &mut [BlockChunk],
+    origin: usize,
+    edited_sheet: usize,
+    block: Block,
+    split_col: u32,
+    mapped: &[u32],
+    out: &mut BlockPatchOut,
+) {
+    let mut bad_stationary: Vec<usize> = Vec::new();
+    let mut bad_window: Vec<(usize, u32, u32)> = Vec::new();
+    for (local_chunk, chunk) in chunks.iter_mut().enumerate() {
+        let Some(chunk) = chunk else { continue };
+        let chunk_at = origin + local_chunk;
+        for (offset, cols) in chunk.iter_mut().enumerate() {
+            if cols.is_empty() {
+                continue;
+            }
+            let row = (chunk_at * ROW_CHUNK + offset) as u32;
+            patch_block_row(row, cols, edited_sheet, block, split_col, mapped, out, &mut bad_stationary, &mut bad_window);
+        }
+    }
+}
+
+/// Maps the stationary formulas of a row (outside the window `start..end`) that read the moved
+/// columns; one whose range crosses the window's edge is listed in `bad_stationary` and handled
+/// by the caller. Returns whether any area was mapped.
+#[allow(clippy::too_many_arguments)]
+fn map_stationary_rows(
+    row_cols: &mut [(u32, Node)],
+    edited_sheet: usize,
+    block: Block,
+    mapped: &[u32],
+    start: usize,
+    end: usize,
+    len: usize,
+    out: &mut BlockPatchOut,
+    bad_stationary: &mut Vec<usize>,
+) {
+    for (side_start, side_end) in [(0, start), (end, len)] {
+        for (i, (_, node)) in row_cols.iter_mut().enumerate().take(side_end).skip(side_start) {
+            let intersects;
+            let boundary;
+            if node.areas.len() == 1 {
+                let area = node.areas[0];
+                intersects = area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far;
+                boundary = intersects && area.range.start.col != area.range.end.col && block.span(area.range.start.col, area.range.end.col).is_none();
+            } else {
+                intersects = node.areas.iter().any(|a| a.sheet == edited_sheet && a.range.end.col >= block.lo && a.range.start.col < block.far);
+                boundary = node.areas.iter().any(|a| {
+                    a.sheet == edited_sheet
+                        && a.range.end.col >= block.lo
+                        && a.range.start.col < block.far
+                        && a.range.start.col != a.range.end.col
+                        && block.span(a.range.start.col, a.range.end.col).is_none()
+                });
+            }
+            if boundary {
+                bad_stationary.push(i);
+                continue;
+            }
+            if !intersects {
+                continue;
+            }
+            for area in node.areas.iter_mut() {
+                if area.sheet != edited_sheet {
+                    continue;
+                }
+                if let Some(mapped_area) = block.area(*area, edited_sheet, mapped) {
+                    out.any_end = true;
+                    out.end_row = out.end_row.max(mapped_area.range.end.row);
+                    out.end_col = out.end_col.max(mapped_area.range.end.col);
+                    *area = mapped_area;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_block_row(
+    row: u32,
+    cols: &mut RowCols,
+    edited_sheet: usize,
+    block: Block,
+    split_col: u32,
+    mapped: &[u32],
+    out: &mut BlockPatchOut,
+    bad_stationary: &mut Vec<usize>,
+    bad_window: &mut Vec<(usize, u32, u32)>,
+) {
+    #[cfg(test)]
+    if cols.is_inline() {
+        note_inline_row_cols();
+    }
+    let len = cols.len();
+    if len == 0 {
+        return;
+    }
+    let (mut start, mut split, mut end) = {
+        let row_cols: &[(u32, Node)] = cols;
+        block_row_counts(row_cols, block.lo, block.far, split_col)
+    };
+    // Stationary formulas outside the window: one reading the moved columns has its areas mapped;
+    // one whose range crosses the window's edge goes back for resolution from the workbook.
+    bad_stationary.clear();
+    {
+        let row_cols: &mut [(u32, Node)] = cols;
+        map_stationary_rows(row_cols, edited_sheet, block, mapped, start, end, len, out, bad_stationary);
+    }
+    if !bad_stationary.is_empty() {
+        for &i in bad_stationary.iter().rev() {
+            let (col, node) = cols.remove_at(i);
+            let areas = node.areas.to_vec();
+            out.again.push(((edited_sheet, CellRef::new(row, col)), areas));
+            out.removed += 1;
+        }
+        let row_cols: &[(u32, Node)] = cols;
+        (start, split, end) = block_row_counts(row_cols, block.lo, block.far, split_col);
+    }
+    // Moved formulas in the window: their keys take the new columns and their areas move with the
+    // block. A range crossing the window's edge sends its node back for resolution from the
+    // workbook.
+    bad_window.clear();
+    if end > start {
+        let row_cols: &mut [(u32, Node)] = cols;
+        for (offset, (col, node)) in row_cols[start..end].iter_mut().enumerate() {
+            #[cfg(test)]
+            if node.areas.is_inline() {
+                note_inline_area_map();
+            }
+            let mut bad = false;
+            for area in node.areas.iter_mut() {
+                match block.area(*area, edited_sheet, mapped) {
+                    Some(mapped_area) => {
+                        if mapped_area.sheet == edited_sheet {
+                            out.any_end = true;
+                            out.end_row = out.end_row.max(mapped_area.range.end.row);
+                            out.end_col = out.end_col.max(mapped_area.range.end.col);
+                        }
+                        *area = mapped_area;
+                    }
+                    None => {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            if bad {
+                let old = *col;
+                let new_col = mapped[(old - block.lo) as usize];
+                bad_window.push((start + offset, old, new_col));
+                continue;
+            }
+            #[cfg(test)]
+            note_block_node_direct_insert();
+        }
+    }
+    if !bad_window.is_empty() {
+        for &(_, col, new_col) in bad_window.iter() {
+            out.dropped.insert((edited_sheet, CellRef::new(row, col)));
+            out.rederive.push((edited_sheet, CellRef::new(row, new_col)));
+        }
+        for &(i, _, _) in bad_window.iter().rev() {
+            cols.remove_at(i);
+            out.removed += 1;
+        }
+        let row_cols: &[(u32, Node)] = cols;
+        (start, split, end) = block_row_counts(row_cols, block.lo, block.far, split_col);
+    }
+    if end > start {
+        // The window's columns swap their two ascending segments: a rotation puts the row back in
+        // column order, then the columns take their new values without a per-node lookup.
+        let displaced_len = if block.to > block.from { end - split } else { split - start };
+        let block_len = if block.to > block.from { split - start } else { end - split };
+        let first_len = if block.to > block.from { block_len } else { displaced_len };
+        let row_len = {
+            let row_cols: &[(u32, Node)] = cols;
+            row_cols.len()
+        };
+        let row_cols: &mut [(u32, Node)] = cols;
+        let window = &mut row_cols[start..end];
+        if row_len > 1 && first_len > 0 && first_len < window.len() {
+            window.rotate_left(first_len);
+            #[cfg(test)]
+            note_block_row_rotation();
+        }
+        if block.to > block.from {
+            let (displaced, blockpart) = window.split_at_mut(displaced_len);
+            for (col, _) in displaced.iter_mut() {
+                *col -= block.count;
+            }
+            for (col, _) in blockpart.iter_mut() {
+                *col = block.to + (*col - block.from);
+            }
+        } else {
+            let (blockpart, displaced) = window.split_at_mut(block_len);
+            for (col, _) in blockpart.iter_mut() {
+                *col = block.to + (*col - block.from);
+            }
+            for (col, _) in displaced.iter_mut() {
+                *col += block.count;
+            }
+        }
+    }
+}
+
+/// A precedent map handed to a worker or remapped in place: its column key and rows.
+type BlockMap = ((usize, u32), RowMap);
+
+/// Remaps every precedent column's dependent rows through a block move: one parked-pool job per
+/// run of row maps for a large sheet (each map independent), or one pass with `scratch` on the
+/// calling thread for a small one. The block permutation carries the moving column keys too.
+fn remap_block_maps(
+    cell_deps: &mut HashMap<(usize, u32), RowMap>,
+    edited: usize,
+    block: &Block,
+    mapped: &Arc<[u32]>,
+    parallel: bool,
+    scratch: &mut Vec<Key>,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel && cell_deps.len() > 1 {
+        let entries: Vec<BlockMap> = std::mem::take(cell_deps).into_iter().collect();
+        let workers = pool::workers().clamp(1, BLOCK_PATCH_WORKERS).min(entries.len().max(1));
+        let per = entries.len().div_ceil(workers).max(1);
+        let mut groups: Vec<Vec<BlockMap>> = Vec::new();
+        for (i, entry) in entries.into_iter().enumerate() {
+            if i % per == 0 {
+                groups.push(Vec::with_capacity(per));
+            }
+            if let Some(group) = groups.last_mut() {
+                group.push(entry);
+            }
+        }
+        let jobs_len = groups.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut jobs: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(jobs_len);
+        for group in groups {
+            let tx = tx.clone();
+            let mapped = Arc::clone(mapped);
+            let block = *block;
+            jobs.push(Box::new(move || {
+                let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut scratch: Vec<Key> = Vec::new();
+                    let mut out: Vec<BlockMap> = Vec::with_capacity(group.len());
+                    for ((sheet, col), mut rows) in group {
+                        rows.remap_block(edited, &block, &mapped, &mut scratch);
+                        let new_col = if sheet == edited { block.col(col) } else { col };
+                        out.push(((sheet, new_col), rows));
+                    }
+                    out
+                }));
+                let _ = tx.send(payload);
+            }));
+        }
+        drop(tx);
+        pool::run(jobs);
+        let mut remapped: Vec<BlockMap> = Vec::new();
+        let mut panic = None;
+        for _ in 0..jobs_len {
+            match rx.recv() {
+                Ok(Ok(mut part)) => remapped.append(&mut part),
+                Ok(Err(payload)) => panic = Some(payload),
+                Err(_) => {}
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+        for (key, rows) in remapped {
+            if !rows.is_empty() {
+                cell_deps.insert(key, rows);
+            }
+        }
+        return;
+    }
+    let moving = take_where(cell_deps, |&(sheet, col)| sheet == edited && block.col(col) != col);
+    for rows in cell_deps.values_mut() {
+        rows.remap_block(edited, block, mapped, scratch);
+    }
+    for ((sheet, col), mut rows) in moving {
+        rows.remap_block(edited, block, mapped, scratch);
+        let new_col = block.col(col);
+        if !rows.is_empty() {
+            cell_deps.insert((sheet, new_col), rows);
+        }
     }
 }
 
@@ -567,16 +1038,16 @@ impl Deps {
     /// Moves this row's dependent keys through a block column move: an inline key's column is
     /// assigned in place (no hash set rebuild), a larger set keeps the set remap.
     #[inline(always)]
-    fn remap_block(&mut self, edited: usize, block: &Block, scratch: &mut Vec<Key>) {
+    fn remap_block(&mut self, edited: usize, block: &Block, mapped: &[u32], scratch: &mut Vec<Key>) {
         match self {
             Deps::None => {}
             Deps::One(k) => {
                 #[cfg(test)]
                 note_inline_dep_map();
                 if k.0 == edited {
-                    let col = block.col(k.1.col);
-                    if col != k.1.col {
-                        k.1.col = col;
+                    let col = k.1.col;
+                    if col >= block.lo && col < block.far {
+                        k.1.col = mapped[(col - block.lo) as usize];
                     }
                 }
             }
@@ -584,22 +1055,22 @@ impl Deps {
                 #[cfg(test)]
                 note_inline_dep_map();
                 if a.0 == edited {
-                    let col = block.col(a.1.col);
-                    if col != a.1.col {
-                        a.1.col = col;
+                    let col = a.1.col;
+                    if col >= block.lo && col < block.far {
+                        a.1.col = mapped[(col - block.lo) as usize];
                     }
                 }
                 if b.0 == edited {
-                    let col = block.col(b.1.col);
-                    if col != b.1.col {
-                        b.1.col = col;
+                    let col = b.1.col;
+                    if col >= block.lo && col < block.far {
+                        b.1.col = mapped[(col - block.lo) as usize];
                     }
                 }
             }
             Deps::Many(set) => {
                 #[cfg(test)]
                 note_heap_dep_map();
-                remap_set_block(set, edited, block, scratch);
+                remap_set_block(set, edited, block, mapped, scratch);
             }
         }
     }
@@ -749,11 +1220,11 @@ impl RowMap {
 
     /// Moves every dependent key of this column through a block column move in one pass over its
     /// rows: the column's key moved whole, the sets' formula keys follow the permutation.
-    fn remap_block(&mut self, edited: usize, block: &Block, scratch: &mut Vec<Key>) {
+    fn remap_block(&mut self, edited: usize, block: &Block, mapped: &[u32], scratch: &mut Vec<Key>) {
         #[cfg(test)]
         BLOCK_DEP_MAPS.with(|maps| maps.set(maps.get() + 1));
         for (_, deps) in self.blocks.iter_mut().flat_map(|rows| rows.iter_mut()) {
-            deps.remap_block(edited, block, scratch);
+            deps.remap_block(edited, block, mapped, scratch);
         }
     }
 }
@@ -770,7 +1241,20 @@ impl IntoIterator for RowMap {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Node {
     pub(super) areas: Areas,
-    pub(super) dynamic: bool,
+}
+
+impl Node {
+    #[inline]
+    pub(super) fn new(areas: Areas, dynamic: bool) -> Self {
+        let mut areas = areas;
+        areas.set_dynamic(dynamic);
+        Node { areas }
+    }
+
+    #[inline]
+    pub(super) fn is_dynamic(&self) -> bool {
+        self.areas.is_dynamic()
+    }
 }
 
 /// Rows a sheet's node map keeps in one chunk pointer: the rows of a sheet live in dense chunks
@@ -1275,7 +1759,7 @@ impl Graph {
             self.wide_deps.entry(s).or_default().insert(r.start.row, r.end.row, (r.start.col, r.end.col, k));
             self.unsettled_wide.insert(s);
         }
-        if node.dynamic {
+        if node.is_dynamic() {
             self.dynamic.insert(k);
         }
         self.nodes.insert(k, node);
@@ -1709,16 +2193,23 @@ fn remap_set(set: &mut HashSet<Key>, shift: &Shift, dropped: &HashSet<Key>, scra
 /// [`remap_set`] for a block column move with no key dropped: a dependent moves iff it sits on
 /// the edited sheet and its formula's column maps to another one. No sheet lookup, hash lookup or
 /// shift dispatch per key.
-fn remap_set_block(set: &mut HashSet<Key>, edited: usize, block: &Block, scratch: &mut Vec<Key>) {
+fn remap_set_block(set: &mut HashSet<Key>, edited: usize, block: &Block, mapped: &[u32], scratch: &mut Vec<Key>) {
+    let mapped_key = |k: Key| -> Option<Key> {
+        if k.0 != edited {
+            return None;
+        }
+        let col = k.1.col;
+        if col < block.lo || col >= block.far {
+            return None;
+        }
+        Some((k.0, CellRef { col: mapped[(col - block.lo) as usize], ..k.1 }))
+    };
     if set.len() == 1 {
         if let Some(&k) = set.iter().next()
-            && k.0 == edited
+            && let Some(moved) = mapped_key(k)
         {
-            let col = block.col(k.1.col);
-            if col != k.1.col {
-                set.clear();
-                set.insert((k.0, CellRef { col, ..k.1 }));
-            }
+            set.clear();
+            set.insert(moved);
         }
         return;
     }
@@ -1728,13 +2219,10 @@ fn remap_set_block(set: &mut HashSet<Key>, edited: usize, block: &Block, scratch
     scratch.clear();
     let mut changed = false;
     for &k in set.iter() {
-        if k.0 == edited {
-            let col = block.col(k.1.col);
-            if col != k.1.col {
-                changed = true;
-                scratch.push((k.0, CellRef { col, ..k.1 }));
-                continue;
-            }
+        if let Some(moved) = mapped_key(k) {
+            changed = true;
+            scratch.push(moved);
+            continue;
         }
         scratch.push(k);
     }
@@ -1764,7 +2252,12 @@ impl Graph {
             Shift::Lines { sheet, .. } | Shift::Block { sheet, .. } => Some(*sheet),
             Shift::Sheets(_) => None,
         };
+        let prof = std::env::var_os("GRIDCRAFT_PROFILE").is_some();
+        let tp = prof.then(prof_now);
         let (moved, dropped, edited_end, ends) = self.restructure_nodes(shift, sheets_shift, edited);
+        if prof && let Some(tp) = tp {
+            eprintln!("    graph patch: nodes {:.2} ms", prof_now() - tp);
+        }
         if sheets_shift {
             self.apply_ends(shift, ends);
         } else if let (Some(sheet), Some((row, col))) = (edited, edited_end) {
@@ -1776,10 +2269,15 @@ impl Graph {
         // Cell precedents: the column and row keys move with their cell, the dependent keys with
         // their formulas.
         let mut scratch: Vec<Key> = Vec::new();
+        let tp = prof.then(prof_now);
         self.restructure_cell_deps(shift, &dropped, &mut scratch);
+        if prof && let Some(tp) = tp {
+            eprintln!("    graph patch: cell deps {:.2} ms", prof_now() - tp);
+        }
 
         // Column intervals: a column key moves only on a column edit; the rows of every interval
         // and every dependent on the edited sheet move either way.
+        let tp = prof.then(prof_now);
         let moving = take_where(&mut self.col_deps, |k| match shift {
             Shift::Lines { sheet, axis: Axis::Cols, .. } | Shift::Block { sheet, .. } => k.0 == *sheet,
             Shift::Sheets(_) => true,
@@ -1839,7 +2337,11 @@ impl Graph {
             }
         }
 
+        if prof && let Some(tp) = tp {
+            eprintln!("    graph patch: col/wide deps {:.2} ms", prof_now() - tp);
+        }
         // Formulas with references only known while evaluating keep moving with their cells.
+        let tp = prof.then(prof_now);
         let dynamic = std::mem::take(&mut self.dynamic);
         for k in dynamic {
             if dropped.contains(&k) {
@@ -1854,9 +2356,20 @@ impl Graph {
         // merge them and drop the indexes left empty.
         self.col_deps.retain(|_, v| !v.is_empty());
         self.wide_deps.retain(|_, v| !v.is_empty());
-        self.unsettled_cols = self.col_deps.keys().copied().collect();
-        self.unsettled_wide = self.wide_deps.keys().copied().collect();
+        if self.col_deps.is_empty() {
+            self.unsettled_cols.clear();
+        } else {
+            self.unsettled_cols = self.col_deps.keys().copied().collect();
+        }
+        if self.wide_deps.is_empty() {
+            self.unsettled_wide.clear();
+        } else {
+            self.unsettled_wide = self.wide_deps.keys().copied().collect();
+        }
         self.settle();
+        if prof && let Some(tp) = tp {
+            eprintln!("    graph patch: dynamic/settle {:.2} ms", prof_now() - tp);
+        }
         moved
     }
 
@@ -1984,141 +2497,99 @@ impl Graph {
         moved: &mut Moved,
         dropped: &mut HashSet<Key>,
     ) -> Option<(u32, u32)> {
-        let mut edited_end: Option<(u32, u32)> = None;
         let block = Block::new(from, count, to);
-        let mut again: Vec<(Key, Vec<Area>)> = Vec::new();
-        let mut removed = 0usize;
+        let split_col = if to > from { block.end } else { block.from };
+        let mapped: Arc<[u32]> = (block.lo..block.far).map(|col| block.col_mapped(col)).collect::<Vec<_>>().into();
+        let total_nodes = self.nodes.len;
+        let mut patch = BlockPatchOut::new();
+        let mut parallel_chunks = 0usize;
         {
             let rows = self.nodes.sheets.get_mut(edited_sheet)?;
-            // The mapped columns inside the window (`lo..far`) are two ascending segments swapped:
-            // the split is the column where the second segment starts in old coordinates.
-            let split_col = if to > from { block.end } else { block.from };
-            for (row, cols) in rows.rows_mut() {
-                #[cfg(test)]
-                if cols.is_inline() {
-                    note_inline_row_cols();
+            #[cfg(not(target_arch = "wasm32"))]
+            if total_nodes >= BLOCK_PARALLEL_MIN_NODES && rows.chunks.len() > 1 {
+                enum ChunkMsg {
+                    Done(BlockChunkDone),
+                    Panic(Box<dyn std::any::Any + Send>),
                 }
-                let mut i = 0;
-                let mut row_changed = false;
-                while i < cols.len() {
-                    let col = cols[i].0;
-                    let new_col = block.col(col);
-                    if new_col != col {
-                        let key = (edited_sheet, CellRef::new(row, new_col));
-                        let mut bad = false;
-                        {
-                            let node = &mut cols[i].1;
-                            #[cfg(test)]
-                            if node.areas.is_inline() {
-                                note_inline_area_map();
-                            }
-                            for area in node.areas.iter_mut() {
-                                match block.area(*area, edited_sheet) {
-                                    Some(mapped) => {
-                                        if mapped.sheet == edited_sheet {
-                                            let slot = edited_end.get_or_insert((0, 0));
-                                            slot.0 = slot.0.max(mapped.range.end.row);
-                                            slot.1 = slot.1.max(mapped.range.end.col);
-                                        }
-                                        *area = mapped;
-                                    }
-                                    None => {
-                                        bad = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if bad {
-                            dropped.insert((edited_sheet, CellRef::new(row, col)));
-                            moved.rederive.push(key);
-                            cols.remove_at(i);
-                            removed += 1;
-                            continue;
-                        }
-                        #[cfg(test)]
-                        note_block_node_direct_insert();
-                        row_changed = true;
-                        i += 1;
-                        continue;
+                let chunks = std::mem::take(&mut rows.chunks);
+                let total_chunks = chunks.len();
+                let workers = pool::workers().clamp(1, BLOCK_PATCH_WORKERS).min(total_chunks.max(1));
+                let per = total_chunks.div_ceil(workers).max(1);
+                let mut groups: Vec<BlockChunkGroup> = Vec::new();
+                for (i, chunk) in chunks.into_iter().enumerate() {
+                    if i % per == 0 {
+                        groups.push((i, Vec::with_capacity(per)));
                     }
-                    // A node whose key stayed can still read the edited sheet (a formula outside the
-                    // window reading a moved column): its areas on it move too. An area crossing the
-                    // block's edge sends the node back for resolution from the workbook.
-                    let node = &cols[i].1;
-                    let mut boundary = false;
-                    let mut intersects = false;
-                    if node.areas.len() == 1 {
-                        let area = node.areas[0];
-                        intersects = area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far;
-                        boundary = intersects
-                            && area.range.start.col != area.range.end.col
-                            && block.span(area.range.start.col, area.range.end.col).is_none();
-                    } else {
-                        for area in node.areas.iter() {
-                            if area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far {
-                                intersects = true;
-                                if area.range.start.col != area.range.end.col && block.span(area.range.start.col, area.range.end.col).is_none() {
-                                    boundary = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if boundary {
-                        let key = (edited_sheet, CellRef::new(row, col));
-                        let areas = cols[i].1.areas.to_vec();
-                        again.push((key, areas));
-                        cols.remove_at(i);
-                        removed += 1;
-                        continue;
-                    }
-                    if intersects {
-                        let node = &mut cols[i].1;
-                        for area in node.areas.iter_mut() {
-                            if area.sheet != edited_sheet {
-                                continue;
-                            }
-                            if let Some(mapped) = block.area(*area, edited_sheet) {
-                                let slot = edited_end.get_or_insert((0, 0));
-                                slot.0 = slot.0.max(mapped.range.end.row);
-                                slot.1 = slot.1.max(mapped.range.end.col);
-                                *area = mapped;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                if row_changed {
-                    // The row stayed sorted by its old columns while the nodes were mapped; the
-                    // window's two segments swap, which a rotation restores in place, then the
-                    // window's keys take their new columns. No sort of the row's nodes.
-                    let start = cols.partition_point(|&(col, _)| col < block.lo);
-                    let end = cols.partition_point(|&(col, _)| col < block.far);
-                    if cols.len() > 1 {
-                        let split = cols.partition_point(|&(col, _)| col < split_col);
-                        let first = split.clamp(start, end) - start;
-                        if first > 0 && first < end - start {
-                            cols[start..end].rotate_left(first);
-                            #[cfg(test)]
-                            note_block_row_rotation();
-                        }
-                    }
-                    for pair in cols[start..end].iter_mut() {
-                        let old = pair.0;
-                        pair.0 = block.col(old);
+                    if let Some((_, group)) = groups.last_mut() {
+                        group.push(chunk);
                     }
                 }
+                let jobs_len = groups.len();
+                let (tx, rx) = std::sync::mpsc::channel::<ChunkMsg>();
+                let mut jobs: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(jobs_len);
+                for (origin, mut group) in groups {
+                    let tx = tx.clone();
+                    let mapped = Arc::clone(&mapped);
+                    jobs.push(Box::new(move || {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut out = BlockPatchOut::new();
+                            patch_block_chunks(&mut group, origin, edited_sheet, block, split_col, &mapped, &mut out);
+                            (group, out)
+                        }));
+                        let msg = match outcome {
+                            Ok((group, out)) => ChunkMsg::Done((origin, group, out)),
+                            Err(payload) => ChunkMsg::Panic(payload),
+                        };
+                        let _ = tx.send(msg);
+                    }));
+                }
+                drop(tx);
+                pool::run(jobs);
+                let mut done: Vec<BlockChunkDone> = Vec::with_capacity(jobs_len);
+                let mut panic = None;
+                for _ in 0..jobs_len {
+                    match rx.recv() {
+                        Ok(ChunkMsg::Done(entry)) => done.push(entry),
+                        Ok(ChunkMsg::Panic(payload)) => panic = Some(payload),
+                        Err(_) => {}
+                    }
+                }
+                if let Some(payload) = panic {
+                    std::panic::resume_unwind(payload);
+                }
+                done.sort_by_key(|(origin, _, _)| *origin);
+                let mut rebuilt: Vec<BlockChunk> = Vec::with_capacity(total_chunks);
+                for (_, group, out) in done {
+                    rebuilt.extend(group);
+                    patch.rederive.extend(out.rederive);
+                    patch.dropped.extend(out.dropped);
+                    patch.again.extend(out.again);
+                    patch.removed += out.removed;
+                    patch.any_end |= out.any_end;
+                    patch.end_row = patch.end_row.max(out.end_row);
+                    patch.end_col = patch.end_col.max(out.end_col);
+                }
+                rows.chunks = rebuilt;
+                parallel_chunks = total_chunks;
+            }
+            if parallel_chunks == 0 {
+                patch_block_chunks(&mut rows.chunks, 0, edited_sheet, block, split_col, &mapped, &mut patch);
             }
         }
-        if removed > 0 {
-            self.nodes.len -= removed;
+        #[cfg(test)]
+        if parallel_chunks > 0 {
+            BLOCK_PATCH_PARALLEL_CHUNKS.fetch_add(parallel_chunks, std::sync::atomic::Ordering::Relaxed);
         }
-        for (k, areas) in again {
+        if patch.removed > 0 {
+            self.nodes.len -= patch.removed;
+        }
+        dropped.extend(patch.dropped);
+        moved.rederive.extend(patch.rederive);
+        for (k, areas) in patch.again {
             self.unindex(k, &areas);
             moved.rederive.push(k);
         }
-        edited_end
+        patch.any_end.then_some((patch.end_row, patch.end_col))
     }
 
     /// Moves the single-cell precedent index for `shift`: each column's row map is carried whole,
@@ -2135,29 +2606,27 @@ impl Graph {
             // lookup per key.
             let fast = dropped.is_empty();
             let block = Block::new(from, count, to);
-            let moving = take_where(&mut self.cell_deps, |&(sheet, col)| sheet == edited_sheet && block.col(col) != col);
-            for rows in self.cell_deps.values_mut() {
-                if fast {
-                    rows.remap_block(edited_sheet, &block, scratch);
-                } else {
+            let mapped: Arc<[u32]> = (block.lo..block.far).map(|col| block.col_mapped(col)).collect::<Vec<_>>().into();
+            let parallel = self.nodes.len >= BLOCK_PARALLEL_MIN_NODES;
+            if fast {
+                remap_block_maps(&mut self.cell_deps, edited_sheet, &block, &mapped, parallel, scratch);
+            } else {
+                let moving = take_where(&mut self.cell_deps, |&(sheet, col)| sheet == edited_sheet && block.col(col) != col);
+                for rows in self.cell_deps.values_mut() {
                     rows.retain(|_, set| {
                         set.remap(shift, dropped, scratch);
                         !set.is_empty()
                     });
                 }
-            }
-            for ((sheet, col), mut rows) in moving {
-                let new_col = block.col(col);
-                if fast {
-                    rows.remap_block(edited_sheet, &block, scratch);
-                } else {
+                for ((sheet, col), mut rows) in moving {
                     rows.retain(|_, set| {
                         set.remap(shift, dropped, scratch);
                         !set.is_empty()
                     });
-                }
-                if !rows.is_empty() {
-                    self.cell_deps.insert((sheet, new_col), rows);
+                    let new_col = block.col(col);
+                    if !rows.is_empty() {
+                        self.cell_deps.insert((sheet, new_col), rows);
+                    }
                 }
             }
             return;
@@ -2214,6 +2683,13 @@ impl Graph {
             }
         }
     }
+}
+
+fn prof_now() -> f64 {
+    if cfg!(target_arch = "wasm32") {
+        return 0.0;
+    }
+    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs_f64() * 1000.0
 }
 
 /// Where a key went under a [`Shift`]; `None` when its line or sheet was deleted.

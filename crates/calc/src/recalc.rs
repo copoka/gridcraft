@@ -106,9 +106,9 @@ fn node_at(wb: &Workbook, (si, c): Key) -> Option<Node> {
     let cell = wb.sheet(si)?.cell(c)?;
     if let Some(formula) = &cell.formula {
         let (areas, dynamic) = formula.with_expr(|e| precedents(wb, si, e))?;
-        return Some(Node { areas: areas.into(), dynamic });
+        return Some(Node::new(areas.into(), dynamic));
     }
-    cell.py.is_some().then_some(Node { areas: Areas::default(), dynamic: false })
+    cell.py.is_some().then_some(Node::new(Areas::default(), false))
 }
 
 /// `cell` as `lines` carry a cell of the edited sheet: each edit moves the index on `axis`, and a
@@ -388,14 +388,14 @@ impl Calc {
                     self.spill_errors.insert((si, c));
                 }
                 if let Some((areas, dynamic)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
-                    self.graph.insert((si, c), Node { areas: areas.into(), dynamic });
+                    self.graph.insert((si, c), Node::new(areas.into(), dynamic));
                     if cell.value == Value::Error(CellError::Circ) {
                         circ.push((si, c));
                     }
                 } else if cell.py.is_some() {
                     // A Python cell lays out its kept result, so it is calculated like a formula
                     // that reads nothing: its spill is blocked and unblocked like a formula's.
-                    self.graph.insert((si, c), Node { areas: Areas::default(), dynamic: false });
+                    self.graph.insert((si, c), Node::new(Areas::default(), false));
                 }
             }
         }
@@ -587,7 +587,7 @@ impl Calc {
         for &k in keys {
             let Some(f) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_deref()) else { continue };
             match self.resolve_charged(&mut names, wb, k, Some(f)) {
-                Some((areas, dynamic)) => self.graph.insert(k, Node { areas: areas.into(), dynamic }),
+                Some((areas, dynamic)) => self.graph.insert(k, Node::new(areas.into(), dynamic)),
                 None => self.graph.remove(k),
             }
         }
@@ -634,11 +634,11 @@ impl Calc {
             let spills = py.and_then(|p| p.result_value()).is_some_and(|v| matches!(v, Value::Array(_)));
             match precedent {
                 Some((areas, dynamic)) => {
-                    self.graph.insert(k, Node { areas: areas.into(), dynamic });
+                    self.graph.insert(k, Node::new(areas.into(), dynamic));
                 }
                 // See `rebuild`: its spill is laid out again from its result when it is calculated.
                 None if python => {
-                    self.graph.insert(k, Node { areas: Areas::default(), dynamic: false });
+                    self.graph.insert(k, Node::new(Areas::default(), false));
                     // New code has no result yet: the spill the cell had (its old result's, or a
                     // formula's) goes, and what read it is recalculated, as for a formula
                     // replaced by a constant.
@@ -872,7 +872,7 @@ impl Calc {
             let Some(list) = plan.get_mut(si) else { return };
             let start = list.len();
             for &(col, ref node) in cols {
-                let reached = node.dynamic || node.areas.iter().any(|a| a.sheet == sheet && a.range.start.col <= hi && lo <= a.range.end.col);
+                let reached = node.is_dynamic() || node.areas.iter().any(|a| a.sheet == sheet && a.range.start.col <= hi && lo <= a.range.end.col);
                 if reached {
                     let col = if si == sheet { map_block(col, from, count, to) } else { col };
                     list.push(CellRef::new(row, col));
@@ -2055,6 +2055,101 @@ pub(crate) mod tests {
         assert_eq!(moved.sheet(0).expect("Data").value(at("D2")), Value::Number(42.0), "a moved formula reads the edited cell after the row rotated");
     }
 
+    /// The inline precedent areas keep their order and the dynamic-formula bit across a retain,
+    /// and a large column move patches its rows and precedent maps across workers instead of on
+    /// the calling thread; the document still matches a whole recalculation and the moved reverse
+    /// index still answers an edit.
+    #[test]
+    fn a_large_column_move_patches_its_rows_across_workers() {
+        use super::Edit;
+        use crate::eval::Area;
+        use gridcraft_formula::adjust::Edit as Rewrite;
+        use std::sync::Arc;
+        let at = |s: &str| CellRef::parse(s).expect("a cell");
+
+        // Compact precedent areas: one and two inline, the dynamic bit on the variant, and the
+        // heap form `From<Vec>` keeps for more than two areas.
+        {
+            use super::graph::Areas;
+            let a = Area { sheet: 0, range: RangeRef::new(CellRef::new(0, 0), CellRef::new(0, 0)) };
+            let b = Area { sheet: 0, range: RangeRef::new(CellRef::new(1, 0), CellRef::new(1, 0)) };
+            let mut empty: Areas = Vec::new().into();
+            assert_eq!(empty.len(), 0);
+            assert!(empty.is_inline());
+            assert!(!empty.is_dynamic());
+            empty.set_dynamic(true);
+            assert!(empty.is_dynamic());
+            let mut one: Areas = vec![a].into();
+            assert_eq!(&*one, &[a]);
+            assert!(one.is_inline());
+            let mut two: Areas = vec![a, b].into();
+            assert!(two.is_inline());
+            two.set_dynamic(true);
+            assert!(two.is_dynamic());
+            assert_eq!(&*two, &[a, b], "the dynamic flag does not reorder the areas");
+            two.retain_mut(|area| *area == b);
+            assert_eq!(&*two, &[b], "a retained two-area node lands in the one-area form");
+            assert!(two.is_dynamic());
+            assert!(two.is_inline());
+            one.set_dynamic(true);
+            assert!(one.is_dynamic());
+            one.set_dynamic(false);
+            assert!(!one.is_dynamic());
+            let mut many: Areas = vec![a, b, a].into();
+            assert!(!many.is_inline());
+            many.set_dynamic(true);
+            assert!(many.is_dynamic());
+            many.retain_mut(|area| *area == a);
+            assert_eq!(many.len(), 2, "the heap area list keeps its entries and its form");
+            assert!(many.is_dynamic());
+            assert!(!many.is_inline());
+        }
+
+        // Enough formulas (4 800) to take the worker path for the row patch and the precedent maps.
+        let rows = 1_200u32;
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        {
+            let sheet = wb.sheet_mut(0).expect("Data");
+            for row in 1..=rows {
+                let r = row;
+                sheet.cells.set(CellRef::new(r, 1), Cell::value(Value::Number(f64::from(r))));
+                sheet.cells.set(CellRef::new(r, 2), Cell::formula(Formula::new(&format!("=B{}*1.1", r + 1))));
+                sheet.cells.set(CellRef::new(r, 4), Cell::formula(Formula::new(&format!("=C{}-B{}", r + 1, r + 1))));
+                sheet.cells.set(CellRef::new(r, 5), Cell::value(Value::Number(f64::from(r % 97))));
+                sheet.cells.set(CellRef::new(r, 6), Cell::formula(Formula::new(&format!("=F{}*2", r + 1))));
+                sheet.cells.set(CellRef::new(r, 8), Cell::value(Value::Number(f64::from(r) * 0.5)));
+                sheet.cells.set(CellRef::new(r, 9), Cell::formula(Formula::new(&format!("=I{}+1", r + 1))));
+            }
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        let (from, count, before) = (1u32, 2u32, 8u32);
+        let to = before - count;
+        let mut moved = wb.clone();
+        moved.sheet_mut(0).expect("Data").cells.move_cols(from, count, to);
+        moved.rewrite_refs_many("Data", &[Rewrite::MoveColumns { from, count, before }]).expect("the rewrite");
+        let _ = super::graph::take_block_patch_parallel_chunks();
+        assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to }), "the graph follows the large column move");
+        assert!(super::graph::take_block_patch_parallel_chunks() > 0, "a large column move patches its row chunks across workers");
+        let mut whole = moved.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&moved), all_values(&whole), "the parallel patch leaves what a whole recalculation gives");
+
+        // An edit after the move reaches the moved formula through the remapped precedent map:
+        // F (column 5) lands at D (column 3), and the formula that read it moved to E (column 4).
+        let read = at("E2");
+        assert_eq!(moved.sheet(0).expect("Data").value(read), Value::Number(2.0), "row 2 reads the moved factor column");
+        moved.sheet_mut(0).expect("Data").cells.set(at("D2"), Cell::value(Value::Number(42.0)));
+        calc.cells_changed(&mut moved, &[(0, at("D2"))]);
+        assert_eq!(
+            moved.sheet(0).expect("Data").value(read),
+            Value::Number(84.0),
+            "the reverse index points the moved formula at its moved precedent"
+        );
+    }
+
     /// A sheet move re-indexes the graph's sheets: the same cells under their new sheet numbers
     /// point at each other, and the values follow an edit across the move.
     #[test]
@@ -2375,7 +2470,7 @@ pub(crate) mod tests {
                 if let Some(sh) = wb.sheet_mut(0) {
                     sh.cells.set(k.1, Cell::formula(Formula::new("=1")));
                 }
-                calc.graph.insert(k, Node { areas: areas.into(), dynamic: false });
+                calc.graph.insert(k, Node::new(areas.into(), false));
                 keys.push(k);
                 if rng(&mut s).is_multiple_of(7) {
                     calc.graph.settle();
