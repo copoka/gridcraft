@@ -1699,6 +1699,10 @@ pub struct Graph {
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
     wide_deps: HashMap<usize, Intervals<(u32, u32, Key)>>,
     pub(super) dynamic: HashSet<Key>,
+    /// Formulas that read their own cell's position (`ROW()`/`COLUMN()` with no argument): they
+    /// have no precedent area to carry a structural edit, so the patch moves their keys with the
+    /// cells and recalculates the ones the edit moves to a new seat.
+    positioned: HashSet<Key>,
     /// Per sheet, the furthest row and column any precedent area reaches. An edit only raises it
     /// (a removal leaves it high, which costs a walk at worst), so a line past it reads nothing.
     ends: HashMap<usize, (u32, u32)>,
@@ -1765,6 +1769,15 @@ impl Graph {
         self.nodes.insert(k, node);
     }
 
+    /// Marks `k` as reading its own cell's position (or clears the mark when it no longer does).
+    pub(super) fn set_positioned(&mut self, k: Key, on: bool) {
+        if on {
+            self.positioned.insert(k);
+        } else {
+            self.positioned.remove(&k);
+        }
+    }
+
     pub(super) fn remove(&mut self, k: Key) {
         let Some(old) = self.nodes.remove(&k) else { return };
         self.unindex(k, &old.areas);
@@ -1806,6 +1819,7 @@ impl Graph {
             }
         }
         self.dynamic.remove(&k);
+        self.positioned.remove(&k);
     }
 
     /// Tidies the range indexes changed by `insert`/`remove` (queries stay correct without it,
@@ -2254,7 +2268,7 @@ impl Graph {
         };
         let prof = std::env::var_os("GRIDCRAFT_PROFILE").is_some();
         let tp = prof.then(prof_now);
-        let (moved, dropped, edited_end, ends) = self.restructure_nodes(shift, sheets_shift, edited);
+        let (mut moved, dropped, edited_end, ends) = self.restructure_nodes(shift, sheets_shift, edited);
         if prof && let Some(tp) = tp {
             eprintln!("    graph patch: nodes {:.2} ms", prof_now() - tp);
         }
@@ -2349,6 +2363,21 @@ impl Graph {
             }
             if let Some(k) = map_key(shift, k) {
                 self.dynamic.insert(k);
+            }
+        }
+        // A position-dependent formula holds no area that moves, Yet its value changes when the
+        // edit moves its own cell: carry the keys with the sheet and recalculate the ones the
+        // shift put on a new seat.
+        let positioned = std::mem::take(&mut self.positioned);
+        for k in positioned {
+            if dropped.contains(&k) {
+                continue;
+            }
+            if let Some(mapped) = map_key(shift, k) {
+                if mapped != k {
+                    moved.eval.push(mapped);
+                }
+                self.positioned.insert(mapped);
             }
         }
 

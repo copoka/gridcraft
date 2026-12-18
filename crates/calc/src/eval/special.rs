@@ -50,7 +50,8 @@ pub fn resized_sum_range(sum: RangeRef, height: u32, width: u32) -> RangeRef {
 /// that spelling whatever the caller binds, and a name's areas don't depend on its caller.
 ///
 /// The cases that stay dynamic, in one list (docs/target-app-parity.md points here):
-/// - INDIRECT, OFFSET and the volatile functions (`call_reads`), in a formula or a name;
+/// - INDIRECT, OFFSET, SHEET/SHEETS and the volatile functions (`call_reads`), in a formula or a
+///   name;
 /// - tables (structured references, and a name that is not defined, as a table name is);
 /// - names with relative references, and unparsable names;
 /// - a sheet prefix naming no sheet, and a sheet-scoped name used from another sheet;
@@ -720,9 +721,37 @@ fn call_reads(wb: &Workbook, sheet: usize, written: &str, args: &[Expr], in_defi
             _ => *dynamic = true,
         }
     }
-    if matches!(n, "INDIRECT" | "OFFSET" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO") {
+    // SHEET/SHEETS read the workbook's tab order and count: a sheet added, removed or moved
+    // changes them with no reference area to follow it.
+    if matches!(n, "INDIRECT" | "OFFSET" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO" | "SHEET" | "SHEETS") {
         *dynamic = true;
     }
+    // A name holding a bare `ROW()`/`COLUMN()` reads the position of the cell that resolves it,
+    // so its value is not the name's own: it stays dynamic. A direct formula keeps the position
+    // marker the graph moves with the cells (`position_dependent`).
+    if in_definition && own_position_call(n, args) {
+        *dynamic = true;
+    }
+}
+
+/// Whether a call reads the position of the cell holding the formula: `ROW()` or `COLUMN()` with
+/// no argument (an omitted argument counts as none). A formula with one has no reference area to
+/// carry a structural move, so the graph keeps it in its position-dependent set and recalculates
+/// it when a line edit or column move changes its own cell.
+fn own_position_call(n: &str, args: &[Expr]) -> bool {
+    matches!(n, "ROW" | "COLUMN") && (args.is_empty() || matches!(args.first(), Some(Expr::Missing)))
+}
+
+/// Whether `e` calls a bare `ROW()`/`COLUMN()` that reads the formula's own cell.
+pub(crate) fn position_dependent(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| {
+        if let Expr::Call(n, args) = x {
+            let n = gridcraft_functions::lookup(n).map_or(n.as_str(), |f| f.name);
+            found |= own_position_call(n, args);
+        }
+    });
+    found
 }
 
 #[cfg(test)]

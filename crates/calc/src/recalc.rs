@@ -102,13 +102,16 @@ fn sheet_after_move(i: usize, from: usize, to: usize) -> usize {
 
 /// The graph node the cell at `key` has in `wb` now: its precedent areas, or none when the cell
 /// holds neither a formula nor Python code any more.
-fn node_at(wb: &Workbook, (si, c): Key) -> Option<Node> {
+fn node_at(wb: &Workbook, (si, c): Key) -> Option<(Node, bool)> {
     let cell = wb.sheet(si)?.cell(c)?;
     if let Some(formula) = &cell.formula {
-        let (areas, dynamic) = formula.with_expr(|e| precedents(wb, si, e))?;
-        return Some(Node::new(areas.into(), dynamic));
+        let (areas, dynamic, positioned) = formula.with_expr(|e| {
+            let (areas, dynamic) = precedents(wb, si, e);
+            (areas, dynamic, crate::eval::position_dependent(e))
+        })?;
+        return Some((Node::new(areas.into(), dynamic), positioned));
     }
-    cell.py.is_some().then_some(Node::new(Areas::default(), false))
+    cell.py.is_some().then_some((Node::new(Areas::default(), false), false))
 }
 
 /// `cell` as `lines` carry a cell of the edited sheet: each edit moves the index on `axis`, and a
@@ -387,8 +390,9 @@ impl Calc {
                 if cell.value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert((si, c));
                 }
-                if let Some((areas, dynamic)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
+                if let Some((areas, dynamic, positioned)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
                     self.graph.insert((si, c), Node::new(areas.into(), dynamic));
+                    self.graph.set_positioned((si, c), positioned);
                     if cell.value == Value::Error(CellError::Circ) {
                         circ.push((si, c));
                     }
@@ -422,7 +426,7 @@ impl Calc {
     /// parse) against `names`, giving back what the cell was charged before (a key met twice in one
     /// batch) and recording what it is charged now, so the running total in `names` stays the sum
     /// of the charges in `name_charges`.
-    fn resolve_charged(&mut self, names: &mut NameCache, wb: &Workbook, k: Key, formula: Option<&Formula>) -> Option<(Vec<Area>, bool)> {
+    fn resolve_charged(&mut self, names: &mut NameCache, wb: &Workbook, k: Key, formula: Option<&Formula>) -> Option<(Vec<Area>, bool, bool)> {
         // Most workbooks charge no formula: then nothing is looked up.
         if !self.name_charges.is_empty()
             && let Some(old) = self.name_charges.remove(&k)
@@ -430,7 +434,12 @@ impl Calc {
             names.give_back(old);
         }
         let before = names.stored();
-        let resolved = formula.and_then(|f| f.with_expr(|e| precedents_with(wb, k.0, e, names)))?;
+        let resolved = formula.and_then(|f| {
+            f.with_expr(|e| {
+                let (areas, dynamic) = precedents_with(wb, k.0, e, names);
+                (areas, dynamic, crate::eval::position_dependent(e))
+            })
+        })?;
         let charge = names.stored().saturating_sub(before);
         if charge > 0 {
             self.name_charges.insert(k, charge);
@@ -587,7 +596,10 @@ impl Calc {
         for &k in keys {
             let Some(f) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_deref()) else { continue };
             match self.resolve_charged(&mut names, wb, k, Some(f)) {
-                Some((areas, dynamic)) => self.graph.insert(k, Node::new(areas.into(), dynamic)),
+                Some((areas, dynamic, positioned)) => {
+                    self.graph.insert(k, Node::new(areas.into(), dynamic));
+                    self.graph.set_positioned(k, positioned);
+                }
                 None => self.graph.remove(k),
             }
         }
@@ -633,8 +645,9 @@ impl Calc {
             // A Python cell whose result (if any) is not an array spills nothing.
             let spills = py.and_then(|p| p.result_value()).is_some_and(|v| matches!(v, Value::Array(_)));
             match precedent {
-                Some((areas, dynamic)) => {
+                Some((areas, dynamic, positioned)) => {
                     self.graph.insert(k, Node::new(areas.into(), dynamic));
+                    self.graph.set_positioned(k, positioned);
                 }
                 // See `rebuild`: its spill is laid out again from its result when it is calculated.
                 None if python => {
@@ -945,8 +958,9 @@ impl Calc {
                 let again: Vec<Key> = self.graph.nodes.keys_where(|_, node| node.areas.is_empty());
                 let seeds = again.clone();
                 for key in again {
-                    if let Some(node) = node_at(wb, key) {
+                    if let Some((node, positioned)) = node_at(wb, key) {
                         self.graph.insert(key, node);
+                        self.graph.set_positioned(key, positioned);
                     }
                 }
                 self.recalculate(wb, seeds);
@@ -989,8 +1003,9 @@ impl Calc {
         // reference is `#REF!` now, or the sheet it read went) is resolved from the workbook.
         let mut seeds = moved.eval;
         for key in moved.rederive {
-            if let Some(node) = node_at(wb, key) {
+            if let Some((node, positioned)) = node_at(wb, key) {
                 self.graph.insert(key, node);
+                self.graph.set_positioned(key, positioned);
             }
             seeds.push(key);
         }

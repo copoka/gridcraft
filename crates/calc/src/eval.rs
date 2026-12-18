@@ -27,7 +27,7 @@ pub(crate) use special::{
     AREAS_SIFTED, BOUND_NAMES_COMPARED, BOXES_LOOKED_AT, MAX_BUILD_NAME_AREAS, MAX_BUILD_NAME_TEXT, MAX_NAME_AREAS, NAME_DEPTH, NAME_INDEXES_BUILT,
     NAME_LOOKUPS_SCANNED, SCANNED_UP_TO,
 };
-pub(crate) use special::{NameCache, NameLookup, precedents_with};
+pub(crate) use special::{NameCache, NameLookup, position_dependent, precedents_with};
 pub use special::{SPECIAL_FUNCTIONS, is_known_function, precedents, references_in_order, resized_sum_range};
 
 /// Largest array a reference may expand to.

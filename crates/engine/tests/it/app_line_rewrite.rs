@@ -243,6 +243,22 @@ fn a_line_below_the_data_reads_no_cell_formula() {
     assert_eq!(read, 1, "only the dynamic formula, whose references are known while evaluating");
 }
 
+/// A formula that reads its own cell (`ROW()+COLUMN()`) holds no precedent area: a line edit that
+/// moves it must recalculate it, as the wholesale path does.
+#[test]
+fn a_moved_position_formula_recalculates_on_a_line_edit() {
+    let mut ws = plain();
+    if let Some(sheet) = ws.sheet_mut(0) {
+        formula(sheet, "F20", "=ROW()+COLUMN()");
+    }
+    let (moved, evaluated) = app_recalc(&ws, "home.deleteRows", "7:8");
+    let whole = wholesale(&ws, 0, Axis::Rows, &[(6, 2)], false);
+    assert_eq!(cells(&moved), cells(&whole), "the moved position formula recalculates as the wholesale path does");
+    let value = moved.sheet(0).and_then(|s| s.cell(CellRef::parse("F18").expect("a cell"))).map(|c| c.value.clone());
+    assert_eq!(value, Some(Value::Number(24.0)), "F18: ROW() 18 + COLUMN() 6");
+    assert!(evaluated < formulas(&ws), "only the formulas the line reaches are evaluated ({evaluated} of {})", formulas(&ws));
+}
+
 /// [`workbook`] without its dynamic array: no spill area is laid out, so the recalculation that
 /// follows a line edit can follow the graph instead of running the wholesale pass.
 fn plain() -> Workbook {
