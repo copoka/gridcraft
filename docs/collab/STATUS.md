@@ -2671,3 +2671,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6429 tests run, 6429 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d7a994a35` (0 behind);
 `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
 `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 129. A column move's graph patch patches its rows in one pass and across parked workers (2026-12-18)
+
+A column move's graph patch walked every formula row with a pre-check pass, paid a per-node
+column lookup twice and copied the 72-byte node of every moved formula; at 80 000 formulas that
+was ~3.8 ms. `Areas` now has one-, two- and many-area variants (the dynamic-formula bit is the
+`Dyn…` variants), so `Node` is 56 bytes and a formula row 288 instead of 352; a large patch
+(`>= 4096` nodes) splits the chunked row table into groups run as jobs on a parked pool
+(`gridcraft-graph-*`, never on wasm), each owning its chunks and returning moved keys, dropped
+sets and the highest precedent end, and the precedent row maps (`RowMap`) travel the same way
+with their permuted column keys. A row is patched in one pass: `block_row_counts` finds the
+window bounds, stationary nodes look only at their stretches, the window maps areas through a
+`mapped[col - lo]` table, a crossing range is found on the lazy map path, and the rotation writes
+each column's new value from its segment without a per-node lookup.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, load ~6–7, 20 000 rows / 80 000 formulas): the node patch
+  **2.78 -> 0.77 ms** (3.6x), the `cell_deps` remap **1.07 -> 0.47 ms** (2.3x), the whole graph
+  patch **~3.8 -> 1.2 ms** (3x); the command 48.3 -> 44.3 ms (medians) against ~490–520 ms
+  through the wholesale walk and a whole recalculation.
+- **Correctness.** `a_large_column_move_patches_its_rows_across_workers` (4 800 formulas) holds
+  the parallel path, the compact areas with their dynamic bit across retain, `all_values`
+  against a whole recalculation and an edit after the move through the remapped reverse index;
+  calc/model/formula suites, conformance, `.xlsx` commit, the three-steps store oracle and
+  sequence fuzz are green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~3.4–3.8 ms, §126) and the cell window
+  (~2.5 ms, §125); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6430 tests run, 6430 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
