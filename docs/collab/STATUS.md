@@ -2586,3 +2586,33 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6428 tests run, 6428 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 126. A column move's rewrite runs on the parked pool instead of scoped threads (2026-12-18)
+
+A large hinted rewrite spawned up to sixteen `std::thread::scope` threads per call and boxed a
+`Mutex` per touched band; on a busy host creating and waking them cost more than the bands they
+adjusted, and the workers started late. The rewrite's bands now sit in one shared queue popped
+by jobs on the same parked pool the cell window uses (`hinted_pool_jobs` counts them), each job
+handing its claimed bands and summed stats back; the hints are copied once into an `Arc` and the
+pure adjust closure is owned (`Send + Sync + 'static`), so the workers outlive the caller's stack.
+A panic hands its band back before it unwinds. `adjust_clone_many_same_host` lets the workbook
+compare a formula's own sheet with the edited sheet once per sheet instead of once per formula,
+on both the parallel batch and the one-walk small path.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 10k–80k formulas): the column move's rewrite **9.0–9.8 ->
+  5.2–5.9 ms** at 80 000 formulas (10k rows: 4.9–12.9 -> 3.3–3.8; 5k: 2.9–3.4 -> 1.2–2.3; 2.5k:
+  1.8–2.1 -> 0.6–0.8 ms); the command 54.6–63.9 -> 52.4–54.5 ms (medians 60.3 -> 54.5; one
+  77.3 ms run on the loaded host) against 543–595 ms through the wholesale walk and a whole recalculation.
+- **Correctness.** `a_large_hinted_rewrite_looks_each_band_row_up_once` and
+  `a_large_hinted_rewrite_splits_its_bands_across_workers` assert `hinted_pool_jobs() > 1` (the
+  scoped-thread path leaves it at 0), the engine column-move case asserts the same, and the
+  adjust oracle checks `adjust_clone_many_same_host` against `adjust_clone_many` on both hosts;
+  model/formula/engine/calc suites, conformance, `.xlsx` commit and the three-steps store oracle
+  are green.
+- **Next.** Remaining at 80 000 formulas: the cell window (~3 ms, §125) and the plan (~1.3 ms,
+  §124); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6428 tests run, 6428 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
