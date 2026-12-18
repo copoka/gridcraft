@@ -2702,3 +2702,21 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6430 tests run, 6430 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 130. Drift origin/main 2f34fedec merged into collab/integration (2026-12-18)
+
+Merged upstream `origin/main` `2f34fedec` (+25 after `d7a994a35`, merged PR #4891: native chart sheets
+kept with OLE embeddings and HD Photos, chart default style) into `collab/integration` with
+`git merge --no-ff`: commit `066099f7a`, first parent truth `2a647ef87`, no conflicts (22 files,
++1491/-89; `model::preserved::chart_sheets`, `xlsx::passthrough`, `engine` losses/io/forecast/pivot/
+charts, `ui-egui` quadrant/show, new `chart_default_style` test).
+
+- **Pins/CI.** `craft-live`/`craft-crdt` stay on `copoka/craft-libs@83724dbd`; `Cargo.toml` and
+  `Cargo.lock` untouched, `.github` unchanged (diff vs first parent has no `.github` files).
+- **Gate.** `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`):
+  i18n-report/fmt/clippy ok; test run 6445 tests — 6444 passed, 5 skipped, one env-timing failure
+  `gridcraft-math::gate pathological_source_at_the_cap_finishes_in_bounded_time` at host load ~36,
+  passed in isolation (25.77s, 1 passed).
+- **State.** `.opencode/agents/gridcraft-envoy.md` refreshed for the current phase and merged drift;
+  `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain `mergeable=true` (API). Pushed to
+  `fork:collab/integration`.
