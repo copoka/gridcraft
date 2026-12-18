@@ -2532,3 +2532,29 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6423 tests run, 6423 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 124. A column move keeps its formula rows in a chunked row table (2026-12-18)
+
+A block column move's node patch spent ~6 ms at 80 000 formulas walking 20 000 hash-map rows whose
+short `Vec<(col, node)>` lists were scattered across the heap and sorting each row's nodes after
+the column permutation. The node index is now a per-sheet table of dense 64-row chunks of inline
+`RowCols` (up to four `(col, node)` pairs in the row itself, a heap list beyond), so a row lookup is
+an index, walking a sheet visits its rows in order without sorting, and a moved row rotates its
+window's two ascending segments into the new column order instead of sorting the row. A row that
+outgrows the inline list moves to the heap form; a sheet only allocates chunks that hold a formula.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the graph patch
+  **7–9 -> 4–5 ms**, the plan **2.6–3.7 -> 1.3–2.1 ms** (row order needs no sort), the column-move
+  command 51–59 -> 47–53 ms against 440–530 ms through the wholesale walk and a whole
+  recalculation; cell window and rewrite within host load.
+- **Correctness.** `a_multi_area_delete_and_a_column_move_follow_the_graph` asserts the inline-row
+  counter, `a_column_move_rotates_a_dense_formula_row_into_order` holds a seven-formula row across
+  both window segments (heap form) and the rotation counter against a whole recalculation and a
+  post-move edit; calc/model/formula suites, calc/adapter conformance and `.xlsx` commit green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (~6–8 ms, §117) and the cell window
+  (~5 ms, §120); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+**6424 tests run, 6424 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
+(0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
+`83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
