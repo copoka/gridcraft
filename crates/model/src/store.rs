@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::ops::RangeInclusive;
+use std::ops::{Bound, RangeBounds, RangeInclusive};
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, RangeRef};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cell::{Cell, Formula};
 
@@ -92,7 +94,7 @@ pub fn move_cols_fused_rows() -> usize {
 
 /// Worker chunks a large column move's window ran on this thread since the last reset: a store
 /// with at least `MOVE_COLS_PARALLEL_MIN` cells splits its touched bands across up to sixteen
-/// workers. Test-support only.
+/// parked pool workers. Test-support only.
 #[cfg(any(test, feature = "test-support"))]
 pub fn move_cols_parallel_chunks() -> usize {
     MOVE_COLS_PARALLEL_CHUNKS.with(std::cell::Cell::get)
@@ -484,7 +486,7 @@ fn rewrite_band_parallel(
         let row = first.row;
         stats.row_lookups += 1;
         let cols = band.rows.get_mut(&row);
-        let mut store = |hint: CellRef, new: Formula, cols: &mut BTreeMap<u32, Cell>| {
+        let mut store = |hint: CellRef, new: Formula, cols: &mut RowCols| {
             let Some(cell) = cols.get_mut(&hint.col) else { return };
             let Some(old) = cell.formula.as_ref() else { return };
             if old.array.is_some() != new.array.is_some() {
@@ -508,10 +510,452 @@ fn rewrite_band_parallel(
     }
 }
 
+/// The most columns one row keeps inline before spilling to a sorted map: the app's dense sheet
+/// row (ten columns in the measurement) stays inside its band node, so copying a band for a
+/// snapshot costs no per-row allocation.
+const ROW_INLINE: usize = 12;
+
+/// One row's packed inline columns (the first `len` slots are `Some`, the rest `None`).
+type RowSlots = [Option<(u32, Cell)>; ROW_INLINE];
+
+/// One row's cells, sorted by column: a packed inline array while it holds up to [`ROW_INLINE`]
+/// columns and a `BTreeMap` beyond. Copying a band (a column move through a shared cell store, a
+/// cloned sheet) walks the band's nodes instead of allocating a tree node for every row; a look
+/// up binary searches the short prefix or the tree. The serialized shape stays the row's map of
+/// columns to cells.
+#[allow(clippy::large_enum_variant)] // the inline row is the point: it saves a heap map per row
+enum RowCols {
+    Inline { len: u8, cells: RowSlots },
+    Heap(BTreeMap<u32, Cell>),
+}
+
+impl Default for RowCols {
+    fn default() -> Self {
+        RowCols::Inline { len: 0, cells: std::array::from_fn(|_| None) }
+    }
+}
+
+impl Clone for RowCols {
+    fn clone(&self) -> Self {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                RowCols::Inline { len: *len, cells: std::array::from_fn(|i| if i < n { cells[i].clone() } else { None }) }
+            }
+            RowCols::Heap(map) => RowCols::Heap(map.clone()),
+        }
+    }
+}
+
+impl std::fmt::Debug for RowCols {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for RowCols {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|((ca, a), (cb, b))| ca == cb && a == b)
+    }
+}
+
+/// The key of a packed slot; a `None` slot only sits past `len` and never orders before a column.
+fn slot_key(slot: &Option<(u32, Cell)>) -> u32 {
+    match slot {
+        Some((col, _)) => *col,
+        None => u32::MAX,
+    }
+}
+
+/// A range's bounds as owned values so both the inline and the heap path read them.
+fn owned_bounds<R: RangeBounds<u32>>(range: R) -> (Bound<u32>, Bound<u32>) {
+    let start = match range.start_bound() {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(&col) => Bound::Included(col),
+        Bound::Excluded(&col) => Bound::Excluded(col),
+    };
+    let end = match range.end_bound() {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(&col) => Bound::Included(col),
+        Bound::Excluded(&col) => Bound::Excluded(col),
+    };
+    (start, end)
+}
+
+/// The packed prefix indices of `cells` that fall in `bounds`.
+fn inline_bounds(cells: &RowSlots, len: usize, bounds: &(Bound<u32>, Bound<u32>)) -> (usize, usize) {
+    let slice = &cells[..len];
+    let lo = match bounds.0 {
+        Bound::Unbounded => 0,
+        Bound::Included(col) => slice.partition_point(|slot| slot_key(slot) < col),
+        Bound::Excluded(col) => slice.partition_point(|slot| slot_key(slot) <= col),
+    };
+    let hi = match bounds.1 {
+        Bound::Unbounded => len,
+        Bound::Included(col) => slice.partition_point(|slot| slot_key(slot) <= col),
+        Bound::Excluded(col) => slice.partition_point(|slot| slot_key(slot) < col),
+    };
+    (lo.min(hi), hi.max(lo))
+}
+
+/// Borrowed columns of one row: packed slots or the heap tree, ascending by column.
+enum ColsIter<'a> {
+    Inline { slots: std::slice::Iter<'a, Option<(u32, Cell)>> },
+    Heap(std::collections::btree_map::Range<'a, u32, Cell>),
+}
+
+impl<'a> Iterator for ColsIter<'a> {
+    type Item = (&'a u32, &'a Cell);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ColsIter::Inline { slots } => slots.by_ref().flatten().next().map(|(col, cell)| (col, cell)),
+            ColsIter::Heap(range) => range.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            ColsIter::Inline { slots } => (0, Some(slots.len())),
+            ColsIter::Heap(range) => range.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for ColsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            ColsIter::Inline { slots } => slots.by_ref().rev().flatten().next().map(|(col, cell)| (col, cell)),
+            ColsIter::Heap(range) => range.next_back(),
+        }
+    }
+}
+
+/// Mutable columns of one row in `range`, ascending.
+enum ColsIterMut<'a> {
+    Inline { slots: std::slice::IterMut<'a, Option<(u32, Cell)>> },
+    Heap(std::collections::btree_map::RangeMut<'a, u32, Cell>),
+}
+
+impl<'a> Iterator for ColsIterMut<'a> {
+    type Item = (&'a u32, &'a mut Cell);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ColsIterMut::Inline { slots } => slots.by_ref().flatten().next().map(|(col, cell)| (&*col, cell)),
+            ColsIterMut::Heap(range) => range.next(),
+        }
+    }
+}
+
+/// Owned columns of one row, ascending.
+#[allow(clippy::large_enum_variant)] // the packed row's array iterator crosses this once
+enum RowColsIntoIter {
+    Inline(std::array::IntoIter<Option<(u32, Cell)>, ROW_INLINE>),
+    Heap(std::collections::btree_map::IntoIter<u32, Cell>),
+}
+
+impl Iterator for RowColsIntoIter {
+    type Item = (u32, Cell);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            RowColsIntoIter::Inline(slots) => slots.find_map(|slot| slot),
+            RowColsIntoIter::Heap(map) => map.next(),
+        }
+    }
+}
+
+impl IntoIterator for RowCols {
+    type Item = (u32, Cell);
+    type IntoIter = RowColsIntoIter;
+    fn into_iter(self) -> RowColsIntoIter {
+        match self {
+            RowCols::Inline { len: _, cells } => RowColsIntoIter::Inline(cells.into_iter()),
+            RowCols::Heap(map) => RowColsIntoIter::Heap(map.into_iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a RowCols {
+    type Item = (&'a u32, &'a Cell);
+    type IntoIter = ColsIter<'a>;
+    fn into_iter(self) -> ColsIter<'a> {
+        self.iter()
+    }
+}
+
+impl RowCols {
+    fn new() -> Self {
+        RowCols::default()
+    }
+    fn len(&self) -> usize {
+        match self {
+            RowCols::Inline { len, .. } => *len as usize,
+            RowCols::Heap(map) => map.len(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Demotes a small heap map back to the packed row; a large one stays a tree.
+    fn from_map(map: BTreeMap<u32, Cell>) -> Self {
+        if map.len() > ROW_INLINE {
+            return RowCols::Heap(map);
+        }
+        let mut cells: RowSlots = std::array::from_fn(|_| None);
+        let mut len = 0u8;
+        for (col, cell) in map {
+            cells[len as usize] = Some((col, cell));
+            len += 1;
+        }
+        RowCols::Inline { len, cells }
+    }
+    /// Shrinks a heap tree that lost its bulk back into the inline row (hysteresis at half the
+    /// inline capacity so a row hovering at the boundary does not flip on every edit).
+    fn demote(&mut self) {
+        if let RowCols::Heap(map) = self
+            && map.len() <= ROW_INLINE / 2
+        {
+            let small = std::mem::take(map);
+            *self = RowCols::from_map(small);
+        }
+    }
+    fn get(&self, col: &u32) -> Option<&Cell> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let idx = cells[..n].binary_search_by_key(col, slot_key).ok()?;
+                cells[idx].as_ref().map(|(_, cell)| cell)
+            }
+            RowCols::Heap(map) => map.get(col),
+        }
+    }
+    fn get_mut(&mut self, col: &u32) -> Option<&mut Cell> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let idx = cells[..n].binary_search_by_key(col, slot_key).ok()?;
+                cells[idx].as_mut().map(|(_, cell)| cell)
+            }
+            RowCols::Heap(map) => map.get_mut(col),
+        }
+    }
+    fn contains_key(&self, col: &u32) -> bool {
+        self.get(col).is_some()
+    }
+    fn insert(&mut self, col: u32, cell: Cell) -> Option<Cell> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let found = cells[..n].binary_search_by_key(&col, slot_key);
+                if let Ok(idx) = found {
+                    let slot = cells[idx].as_mut()?;
+                    return Some(std::mem::replace(&mut slot.1, cell));
+                }
+                if n < ROW_INLINE {
+                    let idx = found.err().unwrap_or(n);
+                    for j in (idx..n).rev() {
+                        cells.swap(j, j + 1);
+                    }
+                    cells[idx] = Some((col, cell));
+                    *len = (n + 1) as u8;
+                    return None;
+                }
+                let mut map = BTreeMap::new();
+                for slot in cells.iter_mut() {
+                    if let Some((c, value)) = slot.take() {
+                        map.insert(c, value);
+                    }
+                }
+                let old = map.insert(col, cell);
+                *self = RowCols::Heap(map);
+                old
+            }
+            RowCols::Heap(map) => map.insert(col, cell),
+        }
+    }
+    fn remove(&mut self, col: &u32) -> Option<Cell> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let idx = cells[..n].binary_search_by_key(col, slot_key).ok()?;
+                let (_, cell) = cells[idx].take()?;
+                for j in idx..n.saturating_sub(1) {
+                    cells.swap(j, j + 1);
+                }
+                if n > 0 {
+                    cells[n - 1] = None;
+                }
+                *len = (n.saturating_sub(1)) as u8;
+                Some(cell)
+            }
+            RowCols::Heap(map) => {
+                let old = map.remove(col);
+                self.demote();
+                old
+            }
+        }
+    }
+    fn split_off(&mut self, col: &u32) -> Self {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let idx = cells[..n].partition_point(|slot| slot_key(slot) < *col);
+                let mut out: RowSlots = std::array::from_fn(|_| None);
+                for (k, slot) in cells[idx..n].iter_mut().enumerate() {
+                    out[k] = slot.take();
+                }
+                *len = idx as u8;
+                RowCols::Inline { len: (n - idx) as u8, cells: out }
+            }
+            RowCols::Heap(map) => RowCols::from_map(map.split_off(col)),
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&u32, &mut Cell) -> bool) {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let mut w = 0usize;
+                for r in 0..n {
+                    let kept = match cells[r].as_mut() {
+                        Some((col, cell)) => keep(col, cell),
+                        None => false,
+                    };
+                    if kept {
+                        if w != r {
+                            cells.swap(w, r);
+                        }
+                        w += 1;
+                    } else {
+                        cells[r] = None;
+                    }
+                }
+                for slot in &mut cells[w..n] {
+                    *slot = None;
+                }
+                *len = w as u8;
+            }
+            RowCols::Heap(map) => {
+                map.retain(keep);
+                self.demote();
+            }
+        }
+    }
+    fn iter(&self) -> ColsIter<'_> {
+        let all: (Bound<u32>, Bound<u32>) = (Bound::Unbounded, Bound::Unbounded);
+        self.range(all)
+    }
+    fn values(&self) -> impl Iterator<Item = &Cell> {
+        self.iter().map(|(_, cell)| cell)
+    }
+    fn keys(&self) -> impl DoubleEndedIterator<Item = &u32> {
+        self.iter().map(|(col, _)| col)
+    }
+    fn range<R: RangeBounds<u32>>(&self, range: R) -> ColsIter<'_> {
+        let bounds = owned_bounds(range);
+        match self {
+            RowCols::Inline { len, cells } => {
+                let (lo, hi) = inline_bounds(cells, *len as usize, &bounds);
+                ColsIter::Inline { slots: cells[lo..hi].iter() }
+            }
+            RowCols::Heap(map) => ColsIter::Heap(map.range(bounds)),
+        }
+    }
+    fn range_mut<R: RangeBounds<u32>>(&mut self, range: R) -> ColsIterMut<'_> {
+        let bounds = owned_bounds(range);
+        match self {
+            RowCols::Inline { len, cells } => {
+                let (lo, hi) = inline_bounds(cells, *len as usize, &bounds);
+                ColsIterMut::Inline { slots: cells[lo..hi].iter_mut() }
+            }
+            RowCols::Heap(map) => ColsIterMut::Heap(map.range_mut(bounds)),
+        }
+    }
+    /// Removes and yields (ascending by column) the cells in `range` that `pred` selects.
+    fn extract_if<R: RangeBounds<u32>>(&mut self, range: R, mut pred: impl FnMut(&u32, &mut Cell) -> bool) -> std::vec::IntoIter<(u32, Cell)> {
+        let bounds = owned_bounds(range);
+        let mut out: Vec<(u32, Cell)> = Vec::new();
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                let (lo, hi) = inline_bounds(cells, n, &bounds);
+                let mut hits: Vec<usize> = Vec::new();
+                for (i, slot) in cells.iter_mut().enumerate().take(hi).skip(lo) {
+                    if let Some((col, cell)) = slot
+                        && pred(col, cell)
+                    {
+                        hits.push(i);
+                    }
+                }
+                if hits.is_empty() {
+                    return out.into_iter();
+                }
+                for &i in hits.iter().rev() {
+                    if let Some((col, cell)) = cells[i].take() {
+                        out.push((col, cell));
+                    }
+                }
+                out.reverse();
+                let mut w = 0usize;
+                for r in 0..n {
+                    if cells[r].is_some() {
+                        if w != r {
+                            cells.swap(w, r);
+                        }
+                        w += 1;
+                    }
+                }
+                for slot in &mut cells[w..n] {
+                    *slot = None;
+                }
+                *len = w as u8;
+            }
+            RowCols::Heap(map) => {
+                let keys: Vec<u32> = map.range(bounds).map(|(col, _)| *col).collect();
+                for col in keys {
+                    let matched = map.get_mut(&col).is_some_and(|cell| pred(&col, cell));
+                    if matched && let Some(cell) = map.remove(&col) {
+                        out.push((col, cell));
+                    }
+                }
+                self.demote();
+            }
+        }
+        out.into_iter()
+    }
+}
+
+impl Serialize for RowCols {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (col, cell) in self.iter() {
+            map.serialize_entry(col, cell)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RowCols {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+        impl<'de> Visitor<'de> for RowVisitor {
+            type Value = RowCols;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of columns to cells")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<RowCols, A::Error> {
+                let mut row = RowCols::new();
+                while let Some((col, cell)) = access.next_entry::<u32, Cell>()? {
+                    row.insert(col, cell);
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_map(RowVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Band {
     /// row → (col → cell)
-    rows: BTreeMap<u32, BTreeMap<u32, Cell>>,
+    rows: BTreeMap<u32, RowCols>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -670,12 +1114,119 @@ fn move_band_cols(
     }
 }
 
-/// Runs one processor per chunk of touched bands (up to sixteen workers, never on wasm) and
-/// returns the pairs in band order with the summed stats; a small store or a single chunk stays
-/// on this thread.
+/// Parked worker threads for the large cell-window moves (never on wasm). A column move used to
+/// spawn up to sixteen OS threads per call; on a busy build host creating and joining them cost
+/// more than the bands they copied, so the threads are created once (on the first large move) and
+/// wait on their own channels. Each call hands one job per worker (at most the pool's threads)
+/// and waits for every job to signal completion; no job borrows the caller's stack, chunks and
+/// results travel by channel.
+#[cfg(not(target_arch = "wasm32"))]
+mod pool {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Pool {
+        senders: Mutex<Vec<Sender<Job>>>,
+        workers: usize,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let want = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16);
+            let mut senders = Vec::with_capacity(want);
+            for index in 0..want {
+                let (tx, rx) = mpsc::channel::<Job>();
+                if std::thread::Builder::new().name(format!("gridcraft-cells-{index}")).spawn(move || worker(rx)).is_ok() {
+                    senders.push(tx);
+                }
+            }
+            let workers = senders.len();
+            Pool { senders: Mutex::new(senders), workers }
+        })
+    }
+
+    fn worker(rx: Receiver<Job>) {
+        while let Ok(job) = rx.recv() {
+            // A panicking job must not take a parked thread down for the rest of the process; its
+            // panic still reaches the hook, and the completion signal still fires.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+
+    /// The threads the pool keeps parked.
+    pub(super) fn workers() -> usize {
+        pool().workers
+    }
+
+    /// Runs each job on its own parked thread (any job past the pool's threads runs here) and
+    /// waits until every job signalled completion or its thread went away.
+    pub(super) fn run(jobs: Vec<Job>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let senders: Vec<Sender<Job>> = {
+            let guard = pool().senders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mut pending = 0usize;
+        for (index, job) in jobs.into_iter().enumerate() {
+            let done = done_tx.clone();
+            let wrapped: Job = Box::new(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = done.send(());
+            });
+            pending += 1;
+            match senders.get(index) {
+                Some(sender) => {
+                    if let Err(mpsc::SendError(job)) = sender.send(wrapped) {
+                        // The parked thread behind this channel is gone: run the job here so the
+                        // work still happens (the box carries its own completion signal).
+                        job();
+                    }
+                }
+                None => wrapped(),
+            }
+        }
+        drop(done_tx);
+        for _ in 0..pending {
+            if done_rx.recv().is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// A touched band taken out of the store for the window walk: its band key and shared band.
+type MovedBand = (u32, Arc<Band>);
+
+/// What one column move's window produces: the moved cell pairs, the summed stats and the
+/// processed bands to put back.
+type MoveColsDone = (Vec<(CellRef, CellRef)>, MoveColsStats, Vec<MovedBand>);
+
+/// What the chunk workers of one column move share; owned so a parked pool thread can take a
+/// band chunk without borrowing the caller's stack.
+#[cfg(not(target_arch = "wasm32"))]
+struct ColMoveSpec {
+    from: u32,
+    count: u32,
+    to: u32,
+    c0: u32,
+    c1: u32,
+    width: usize,
+    cycles: Vec<Vec<usize>>,
+    moved: Vec<(u32, u32)>,
+}
+
+/// Runs one job per chunk of touched bands on the parked pool (up to sixteen workers, never on
+/// wasm) and returns the pairs in band order, the summed stats and the processed bands; a small
+/// store or a single chunk stays on this thread.
 #[allow(clippy::too_many_arguments)]
 fn move_cols_jobs(
-    jobs: &mut [(u32, Arc<Band>)],
+    jobs: Vec<MovedBand>,
     from: u32,
     count: u32,
     to: u32,
@@ -686,54 +1237,94 @@ fn move_cols_jobs(
     moved: &[(u32, u32)],
     store_len: usize,
     parallel: bool,
-) -> (Vec<(CellRef, CellRef)>, MoveColsStats) {
+) -> MoveColsDone {
     #[cfg(target_arch = "wasm32")]
-    let workers = {
+    {
         let _ = parallel;
-        1usize
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let workers = if parallel { std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1).min(16).min(jobs.len()) } else { 1 };
-    if workers <= 1 {
+        record_move_cols_chunks(0);
+        let mut jobs = jobs;
         let mut pairs = Vec::with_capacity(store_len);
         let mut stats = MoveColsStats::default();
         for (_, band) in jobs.iter_mut() {
             let band = Arc::make_mut(band);
             move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
         }
-        return (pairs, stats);
+        (pairs, stats, jobs)
     }
-    record_move_cols_chunks(workers);
-    let chunk_size = jobs.len().div_ceil(workers);
-    let cap = store_len.div_ceil(workers).saturating_add(64);
-    let chunks: Vec<&mut [(u32, Arc<Band>)]> = jobs.chunks_mut(chunk_size).collect();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut pairs = Vec::with_capacity(cap);
-                    let mut stats = MoveColsStats::default();
-                    for (_, band) in chunk.iter_mut() {
-                        let band = Arc::make_mut(band);
-                        move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
-                    }
-                    (pairs, stats)
-                })
-            })
-            .collect();
-        let mut pairs = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = if parallel { pool::workers().min(jobs.len()) } else { 1 };
+        if workers <= 1 {
+            let mut jobs = jobs;
+            let mut pairs = Vec::with_capacity(store_len);
+            let mut stats = MoveColsStats::default();
+            for (_, band) in jobs.iter_mut() {
+                let band = Arc::make_mut(band);
+                move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
+            }
+            return (pairs, stats, jobs);
+        }
+        let chunk_size = jobs.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<(u32, Arc<Band>)>> = Vec::with_capacity(workers);
+        let mut rest = jobs.into_iter();
+        loop {
+            let chunk: Vec<(u32, Arc<Band>)> = rest.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let dispatched = chunks.len();
+        record_move_cols_chunks(dispatched);
+        let cap = store_len.div_ceil(dispatched.max(1)).saturating_add(64);
+        let spec = Arc::new(ColMoveSpec { from, count, to, c0, c1, width, cycles: cycles.to_vec(), moved: moved.to_vec() });
+        type ChunkDone = (usize, Vec<(CellRef, CellRef)>, MoveColsStats, Vec<MovedBand>);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<ChunkDone>();
+        let mut boxes: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(dispatched);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let spec = Arc::clone(&spec);
+            let result_tx = result_tx.clone();
+            boxes.push(Box::new(move || {
+                let mut pairs = Vec::with_capacity(cap);
+                let mut stats = MoveColsStats::default();
+                let mut chunk = chunk;
+                for (_, band) in chunk.iter_mut() {
+                    let band = Arc::make_mut(band);
+                    move_band_cols(
+                        band,
+                        spec.from,
+                        spec.count,
+                        spec.to,
+                        spec.c0,
+                        spec.c1,
+                        spec.width,
+                        &spec.cycles,
+                        &spec.moved,
+                        &mut pairs,
+                        &mut stats,
+                    );
+                }
+                let _ = result_tx.send((index, pairs, stats, chunk));
+            }));
+        }
+        drop(result_tx);
+        pool::run(boxes);
+        let mut results: Vec<ChunkDone> = result_rx.try_iter().collect();
+        results.sort_unstable_by_key(|(index, ..)| *index);
+        let total: usize = results.iter().map(|(_, part, ..)| part.len()).sum();
+        let mut pairs = Vec::with_capacity(total);
         let mut stats = MoveColsStats::default();
-        for handle in handles {
-            let (part, part_stats) = handle.join().unwrap_or_default();
+        let mut done: Vec<(u32, Arc<Band>)> = Vec::new();
+        for (_, part, part_stats, chunk) in results {
             pairs.extend(part);
             stats.fused += part_stats.fused;
             stats.in_place += part_stats.in_place;
             stats.reinserted += part_stats.reinserted;
             stats.blanks += part_stats.blanks;
+            done.extend(chunk);
         }
-        (pairs, stats)
-    })
+        (pairs, stats, done)
+    }
 }
 
 impl CellStore {
@@ -1258,7 +1849,7 @@ impl CellStore {
             }
         }
         let parallel = self.len >= MOVE_COLS_PARALLEL_MIN && jobs.len() > 1;
-        let (pairs, stats) = move_cols_jobs(&mut jobs, from, count, to, c0, c1, width, &cycles, &moved, self.len, parallel);
+        let (pairs, stats, jobs) = move_cols_jobs(jobs, from, count, to, c0, c1, width, &cycles, &moved, self.len, parallel);
         for (key, band) in jobs {
             self.bands.insert(key, band);
         }
@@ -1327,7 +1918,7 @@ impl CellStore {
     /// Removes the cells in `rows` x `cols` and returns them grouped by row, in row order. Moves
     /// whole column maps (or the split-off part of one) instead of removing cell by cell, and only
     /// copies bands that hold a cell in the block, so snapshots keep sharing the others.
-    fn take_rows(&mut self, rows: RangeInclusive<u32>, cols: RangeInclusive<u32>) -> Vec<(u32, BTreeMap<u32, Cell>)> {
+    fn take_rows(&mut self, rows: RangeInclusive<u32>, cols: RangeInclusive<u32>) -> Vec<(u32, RowCols)> {
         let (r0, r1, c0, c1) = (*rows.start(), *rows.end(), *cols.start(), *cols.end());
         let mut out = Vec::new();
         if r0 > r1 || c0 > c1 {
@@ -1370,7 +1961,7 @@ impl CellStore {
                     // Nothing right of the block: one split.
                     kept.split_off(&c0)
                 } else {
-                    let mut taken = BTreeMap::new();
+                    let mut taken = RowCols::new();
                     for (col, cell) in kept.extract_if(c0..=c1, |_, _| true) {
                         taken.insert(col, cell);
                     }
@@ -1399,7 +1990,7 @@ impl CellStore {
     /// Stores rows of cells (each row at most once) the way `set` stores each cell: a cell
     /// replaces what is there, and a blank cell clears its destination instead of being stored.
     /// A row with nothing stored yet takes the whole map. Rows in order share one band lookup.
-    fn put_rows(&mut self, rows: impl Iterator<Item = (u32, BTreeMap<u32, Cell>)>) {
+    fn put_rows(&mut self, rows: impl Iterator<Item = (u32, RowCols)>) {
         let mut rows = rows.peekable();
         let mut group = Vec::new();
         while let Some((first, cols)) = rows.next() {
@@ -1478,8 +2069,8 @@ fn shifted(at: u32, delta: i64, limit: u32) -> Option<u32> {
 
 /// The cells of one row with their columns moved by `delta`; cells that would leave the sheet are
 /// dropped.
-fn shift_keys(cols: BTreeMap<u32, Cell>, delta: i64) -> BTreeMap<u32, Cell> {
-    let mut out = BTreeMap::new();
+fn shift_keys(cols: RowCols, delta: i64) -> RowCols {
+    let mut out = RowCols::new();
     for (col, cell) in cols {
         if let Some(c) = shifted(col, delta, gridcraft_core::MAX_COLS) {
             out.insert(c, cell);
@@ -2008,5 +2599,95 @@ mod tests {
         s.shift_cols(5, 1);
         assert!(Arc::ptr_eq(&s.bands[&0], &snap.bands[&0]));
         assert_eq!(s.get(c(201, 6)).map(|x| x.value.clone()), Some(Value::from("x")));
+    }
+
+    #[test]
+    fn row_cols_pack_small_rows_and_spill_wide_ones() -> Result<(), Box<dyn std::error::Error>> {
+        let mut row = RowCols::new();
+        for col in 0..10u32 {
+            assert!(row.insert(col, Cell::value(f64::from(col).into())).is_none());
+        }
+        assert!(matches!(row, RowCols::Inline { len: 10, .. }), "a ten-column row stays packed inline");
+        assert_eq!(row.len(), 10);
+        assert_eq!(row.get(&4).and_then(|cell| cell.value.as_f64()), Some(4.0));
+        assert!(row.contains_key(&9) && !row.contains_key(&10));
+        assert_eq!(row.range(2..=4).map(|(col, _)| *col).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(row.range(2..).map(|(col, _)| *col).collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(row.range(..3).map(|(col, _)| *col).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(row.keys().next_back(), Some(&9));
+        for (_, cell) in row.range_mut(3..=5) {
+            cell.value = Value::Number(99.0);
+        }
+        assert_eq!(row.get(&4).and_then(|cell| cell.value.as_f64()), Some(99.0));
+        for col in 10..20u32 {
+            assert!(row.insert(col, Cell::value(f64::from(col).into())).is_none());
+        }
+        assert!(matches!(row, RowCols::Heap(_)), "a twenty-column row spills to a map");
+        assert_eq!(row.len(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn row_cols_split_extract_and_retain_keep_columns_in_order() -> Result<(), Box<dyn std::error::Error>> {
+        let mut row = RowCols::new();
+        for col in 0..17u32 {
+            row.insert(col, Cell::value(f64::from(col).into()));
+        }
+        let split = row.split_off(&14);
+        assert_eq!(split.keys().copied().collect::<Vec<_>>(), [14, 15, 16]);
+        assert_eq!(row.len(), 14);
+        let taken: Vec<(u32, Cell)> = row.extract_if(2..=4, |col, _| *col != 3).collect();
+        assert_eq!(taken.iter().map(|(col, _)| *col).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(row.range(1..=5).map(|(col, _)| *col).collect::<Vec<_>>(), [1, 3, 5]);
+        row.retain(|col, _| *col % 2 == 0);
+        assert_eq!(row.keys().copied().collect::<Vec<_>>(), [0, 6, 8, 10, 12]);
+        assert!(matches!(row, RowCols::Inline { len: 5, .. }), "a shrunk row packs back inline");
+        Ok(())
+    }
+
+    #[test]
+    fn row_cols_forms_compare_and_serialize_alike() -> Result<(), serde_json::Error> {
+        let mut inline = RowCols::new();
+        let mut heap = RowCols::new();
+        for col in 0..10u32 {
+            inline.insert(col, Cell::value(f64::from(col).into()));
+        }
+        for col in 0..15u32 {
+            heap.insert(col, Cell::value(f64::from(col).into()));
+        }
+        for col in 10..15u32 {
+            heap.remove(&col);
+        }
+        assert!(matches!(heap, RowCols::Heap(_)), "ten columns after spilling stay a map");
+        assert_eq!(inline, heap);
+        assert_eq!(serde_json::to_value(&inline)?, serde_json::to_value(&heap)?);
+        let back: RowCols = serde_json::from_value(serde_json::to_value(&inline)?)?;
+        assert_eq!(back, inline);
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_move_keeps_ten_column_rows_packed_inline() -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = CellStore::new();
+        for row in 0..8u32 {
+            for col in 0..10u32 {
+                s.set(c(row, col), Cell::value(Value::Number(f64::from(row * 10 + col))));
+            }
+        }
+        let original = s.bands.get(&0).ok_or("band 0")?;
+        for row in original.rows.values() {
+            assert!(matches!(row, RowCols::Inline { len: 10, .. }), "a ten-column row packs inline");
+        }
+        let snap = s.clone();
+        let pairs = s.move_cols(1, 2, 6);
+        assert_eq!(pairs.len(), 8 * 7);
+        let moved = s.bands.get(&0).ok_or("band 0")?;
+        for row in moved.rows.values() {
+            assert!(matches!(row, RowCols::Inline { len: 10, .. }), "the moved row is still one packed row");
+        }
+        assert!(!Arc::ptr_eq(snap.bands.get(&0).ok_or("band 0")?, moved), "the snapshot keeps its own band");
+        assert_eq!(snap.get(c(0, 1)).and_then(|cell| cell.value.as_f64()), Some(1.0));
+        assert_eq!(s.get(c(0, 6)).and_then(|cell| cell.value.as_f64()), Some(1.0));
+        Ok(())
     }
 }
