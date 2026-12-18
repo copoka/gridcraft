@@ -2643,3 +2643,31 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6428 tests run, 6428 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d7a994a35` (0 behind);
 `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
 `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 128. A formula's tree lives once in its text and a first read borrows it (2026-12-18)
+
+A formula kept its parsed tree twice — in `FormulaText` for the pending text and in `Formula::expr` —
+so the column move's first read cloned an `Arc` per rewritten formula (a refcount bump on 60 000
+separate allocations, ~5.5–6.1 ms at 80 000 formulas). `FormulaText` now owns the one tree
+(`settled(text, tree)` for a file or saved image, `pending(tree)` for a rewritten formula),
+`Formula` has no second field, and `Formula::with_expr` borrows that tree; the readers that only
+read (the file's formula writer, sheet read, name scan, CLI checks, array-export analysis,
+criteria evaluation) take the borrow instead of `expr_arc`. `without_cached_tree` drops a tree
+kept beside settled text, while a pending tree (the definition) stays.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the rewritten formulas' first
+  read **5.5–6.1 -> 1.1–1.2 ms** (60 000 borrowed trees, ~5×); the column-move rewrite unchanged
+  within host load (3.9–4.1 -> 4.0–4.4 ms — it now stores one `Arc<Expr>` per formula, not two),
+  plan 1.1–1.3 -> 1.1–1.2 ms, cell window 2.7–3.0 -> 2.8–3.0 ms; the command 42.6–50.5 ->
+  43.7–49.7 ms against 442–487 ms wholesale.
+- **Correctness.** The model case holds that `from_expr` stores one shared tree, the pending text
+  prints from it, and dropping a cached tree keeps a pending definition while settled text parses
+  again; calc/model/formula suites, conformance, `.xlsx` commit and the three-steps store oracle
+  are green.
+- **Next.** Remaining at 80 000 formulas: the rewrite (3.9–4.4 ms on the loaded host, §126's pool)
+  and the graph patch (~2–4 ms, §124); the external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6429 tests run, 6429 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d7a994a35` (0 behind);
+`#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
+`.github` untouched. Pushed to `fork:collab/integration`.
