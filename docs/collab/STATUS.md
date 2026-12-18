@@ -2720,3 +2720,23 @@ charts, `ui-egui` quadrant/show, new `chart_default_style` test).
 - **State.** `.opencode/agents/gridcraft-envoy.md` refreshed for the current phase and merged drift;
   `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain `mergeable=true` (API). Pushed to
   `fork:collab/integration`.
+
+## 131. Drift origin/main 19ffd6b50 merged into collab/integration (2026-12-18)
+
+Merged upstream `origin/main` `19ffd6b50` (+25 after `2f34fedec`, PR #3329/#3406:
+Format Cells Number tab accounting category (#3138) and DAX unary Plus/
+COLLAPSE-EXPAND/evaluator fixes) into `collab/integration` with `git merge --no-ff`:
+commit `ae796c525`, first parent truth `1691e53a5`, no conflicts (34 files,
++1361/-231; `crates/dax`, `crates/engine` format/view, `crates/ui-egui`
+backstage/format dialog/ribbon, `docs/dax-functions.md`, `docs/ui-parity.md`).
+
+- **Pins/CI.** `craft-live`/`craft-crdt` stay on `copoka/craft-libs@83724dbd`;
+  `Cargo.toml` and `Cargo.lock` untouched, `.github` unchanged (diff vs first
+  parent has no `.github` files).
+- **Gate.** `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`,
+  `CRAFT_FONTS_DIR`): all 10 steps passed (i18n-report, fmt, clippy, test,
+  doctest, assets, layers, wasm, parity, keytips); 6468 tests run — 6468 passed,
+  0 failed, 5 skipped, parity 282/296.
+- **State.** `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain
+  `mergeable=true` (API); `.opencode/agents/gridcraft-envoy.md` refreshed for
+  the current phase and drift. Pushed to `fork:collab/integration`.
