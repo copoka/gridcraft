@@ -418,17 +418,18 @@ fn name_readers(wb: &Workbook, changed: &HashSet<String>) -> (Vec<Key>, HashSet<
         for (c, cell) in sheet.cells.iter() {
             if let Some(f) = cell.formula.as_ref()
                 && (!screen || text_may_mention(&f.text, &affected))
-                && let Some(e) = f.expr_arc()
+                && f.with_expr(|e| {
+                    let mut found = false;
+                    for_each_mention(e, |m| {
+                        if !found && affected.contains(&m.to_ascii_lowercase()) {
+                            found = true;
+                        }
+                    });
+                    found
+                })
+                .unwrap_or(false)
             {
-                let mut found = false;
-                for_each_mention(&e, |m| {
-                    if !found && affected.contains(&m.to_ascii_lowercase()) {
-                        found = true;
-                    }
-                });
-                if found {
-                    out.push((si, c));
-                }
+                out.push((si, c));
             }
         }
     }

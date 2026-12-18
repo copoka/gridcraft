@@ -304,7 +304,9 @@ fn the_readers_of_a_rewritten_name_are_found_by_their_text_in_any_case() {
         let d = s.doc_mut().unwrap();
         let wb = std::sync::Arc::make_mut(&mut d.wb);
         let cell = wb.sheet_mut(0).unwrap().cells.get_mut(CellRef::parse("D1").unwrap()).unwrap();
-        std::sync::Arc::make_mut(cell.formula.as_mut().unwrap()).expr = None;
+        let f = cell.formula.as_ref().unwrap();
+        let raw = gridcraft_model::Formula { text: f.text.as_str().into(), array: f.array, dynamic: f.dynamic };
+        cell.formula = Some(std::sync::Arc::new(raw));
     }
     let number = |s: &Session, at: &str| match v(s, at) {
         Value::Number(n) => n,

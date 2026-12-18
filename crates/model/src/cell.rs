@@ -9,13 +9,17 @@ use serde::{Deserialize, Serialize};
 use crate::python::PyCode;
 use crate::style::StyleId;
 
-/// A formula's canonical text, without the leading `=`.
+/// A formula's canonical text, without the leading `=`, and the one owner of its parsed tree.
 ///
 /// The text is a pure function of the tree, and printing it is the expensive half of a reference
 /// rewrite (about 0.85 µs a formula on the §96 measurement). A formula built from a tree therefore
 /// keeps the tree and prints the text when something first asks for it; a reader (a file write, a
 /// JSON image, the formula bar) still sees exactly what the tree prints, because [`Deref`] renders
 /// and caches it. A formula read from a file or typed by a user carries its text already.
+///
+/// The tree is stored once here and never duplicated beside it, so a first read borrows the tree
+/// ([`Formula::with_expr`]) without touching a reference count; only a caller that needs an owned
+/// tree takes an `Arc` ([`Formula::expr_arc`]).
 ///
 /// A structural rewrite adjusts the tree once, in the command that moves the cells
 /// (`adjust_clone_many`), and hands the adjusted tree here with its text still to print: the
@@ -25,8 +29,8 @@ use crate::style::StyleId;
 #[derive(Debug)]
 pub struct FormulaText {
     text: OnceLock<String>,
-    /// The tree to print from while the text is pending; `None` when the text came from a file or
-    /// a user and there is nothing to print.
+    /// The parsed tree: the source of the text while it is pending, or the parse kept beside
+    /// text read from a file or a saved image; `None` when the text doesn't parse or has no tree.
     tree: Option<Arc<Expr>>,
 }
 
@@ -34,6 +38,11 @@ impl FormulaText {
     /// Text that is already written (a file, a user's entry, a saved image).
     pub fn from_text(text: impl Into<String>) -> FormulaText {
         FormulaText { text: OnceLock::from(text.into()), tree: None }
+    }
+
+    /// Text that is already written beside the tree it parses to (a file or a saved image).
+    pub fn settled(text: impl Into<String>, tree: Arc<Expr>) -> FormulaText {
+        FormulaText { text: OnceLock::from(text.into()), tree: Some(tree) }
     }
 
     /// A formula whose tree is the source of truth: the text is printed on first read.
@@ -133,8 +142,6 @@ impl Serialize for FormulaText {
 #[serde(from = "SavedFormula")]
 pub struct Formula {
     pub text: FormulaText,
-    #[serde(skip)]
-    pub expr: Option<Arc<Expr>>,
     /// Legacy array formula (Ctrl+Shift+Enter) covering this range; the formula lives in the
     /// top-left cell.
     pub array: Option<RangeRef>,
@@ -152,29 +159,41 @@ impl Formula {
     pub fn new(text: &str) -> Formula {
         let body = text.strip_prefix('=').unwrap_or(text);
         match gridcraft_formula::parse(body) {
-            Ok(e) => Formula { text: FormulaText::from_text(gridcraft_formula::print(&e)), expr: Some(Arc::new(e)), array: None, dynamic: false },
-            Err(_) => Formula { text: FormulaText::from_text(body), expr: None, array: None, dynamic: false },
+            Ok(e) => Formula { text: FormulaText::settled(gridcraft_formula::print(&e), Arc::new(e)), array: None, dynamic: false },
+            Err(_) => Formula { text: FormulaText::from_text(body), array: None, dynamic: false },
         }
     }
     /// A formula from its tree: the text is printed when it is first read, not now.
     pub fn from_expr(e: Expr) -> Formula {
-        let e = Arc::new(e);
-        Formula { text: FormulaText::pending(Arc::clone(&e)), expr: Some(e), array: None, dynamic: false }
+        Formula { text: FormulaText::pending(Arc::new(e)), array: None, dynamic: false }
     }
     /// The parsed expression, re-parsing when no tree is cached.
     pub fn expr(&self) -> Option<Expr> {
-        self.expr.as_deref().cloned().or_else(|| gridcraft_formula::parse(&self.text).ok())
+        self.text.tree.as_deref().cloned().or_else(|| gridcraft_formula::parse(&self.text).ok())
     }
     /// The parsed expression without copying it (re-parses when no tree is cached).
     pub fn expr_arc(&self) -> Option<Arc<Expr>> {
-        self.expr.clone().or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
+        self.text.tree.clone().or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
     }
-    /// Runs `f` on the parsed expression, borrowing the cached tree or, when none is cached,
+    /// Whether a parsed tree is stored with the formula (read from a file, entered or rewritten).
+    pub fn has_expr(&self) -> bool {
+        self.text.tree.is_some()
+    }
+    /// Drops a tree kept beside settled text (its text stays the definition); a tree whose text
+    /// is still pending is the definition and stays. Used where two states are compared by text,
+    /// not by their cached trees.
+    pub fn without_cached_tree(mut self) -> Formula {
+        if self.text.text.get().is_some() {
+            self.text.tree = None;
+        }
+        self
+    }
+    /// Runs `f` on the parsed expression, borrowing the stored tree or, when none is stored,
     /// a freshly parsed one that is dropped afterwards. Unlike [`expr`](Self::expr) it never copies
     /// the tree, and unlike [`expr_arc`](Self::expr_arc) it needs no reference count or `Arc`
     /// allocation. `None` when the text does not parse.
     pub fn with_expr<R>(&self, f: impl FnOnce(&Expr) -> R) -> Option<R> {
-        match &self.expr {
+        match &self.text.tree {
             Some(e) => Some(f(e)),
             None => gridcraft_formula::parse(&self.text).ok().map(|e| f(&e)),
         }
@@ -201,8 +220,11 @@ struct SavedFormula {
 
 impl From<SavedFormula> for Formula {
     fn from(f: SavedFormula) -> Formula {
-        let expr = gridcraft_formula::parse(&f.text).ok().map(Arc::new);
-        Formula { text: FormulaText::from(f.text), expr, array: f.array, dynamic: f.dynamic }
+        let text = match gridcraft_formula::parse(&f.text) {
+            Ok(e) => FormulaText::settled(f.text, Arc::new(e)),
+            Err(_) => FormulaText::from_text(f.text),
+        };
+        Formula { text, array: f.array, dynamic: f.dynamic }
     }
 }
 
@@ -291,7 +313,7 @@ mod tests {
         array.dynamic = true;
         for f in [Formula::new("=SUM(A1:A3)+'My Sheet'!B2"), Formula::new("=LET(x,A1*2,x+1)"), array] {
             let back: Formula = serde_json::from_str(&serde_json::to_string(&f)?)?;
-            assert!(back.expr.is_some(), "{}: the tree is cached after reading", f.text);
+            assert!(back.has_expr(), "{}: the tree is cached after reading", f.text);
             assert_eq!(back, f);
         }
         // Saved text is kept as written, even when the canonical print differs, and its tree is
@@ -299,13 +321,13 @@ mod tests {
         let back: Formula = serde_json::from_str(r#"{"text": "sum( a1 , 2 )", "array": null}"#)?;
         assert_eq!(back.text, "sum( a1 , 2 )");
         assert!(!back.dynamic);
-        assert_eq!(back.expr.as_deref(), gridcraft_formula::parse("sum( a1 , 2 )").ok().as_ref());
-        assert!(back.expr.is_some());
+        assert_eq!(back.expr(), gridcraft_formula::parse("sum( a1 , 2 )").ok());
+        assert!(back.has_expr());
         // Text that doesn't parse caches nothing, as `Formula::new` does.
         let bad = Formula::new("=SUM(");
         let back: Formula = serde_json::from_str(&serde_json::to_string(&bad)?)?;
         assert_eq!(back, bad);
-        assert!(back.expr.is_none());
+        assert!(!back.has_expr());
         Ok(())
     }
 
@@ -314,7 +336,11 @@ mod tests {
     #[test]
     fn a_formula_from_a_tree_prints_its_text_on_first_read() -> Result<(), serde_json::Error> {
         let f = Formula::from_expr(gridcraft_formula::parse("A1+ 1").expect("a formula"));
+        assert!(f.has_expr(), "the tree is stored with the formula");
         assert!(f.text.is_pending(), "the text is the tree's to print");
+        // A read borrows the stored tree: every reader gets the same tree, no copy made.
+        assert!(Arc::ptr_eq(&f.expr_arc().expect("tree"), &f.expr_arc().expect("tree")), "the tree is shared");
+        assert_eq!(f.with_expr(gridcraft_formula::print).as_deref(), Some("A1+1"), "reading borrows the stored tree");
         assert_eq!(f.text.as_str(), "A1+1", "reading it prints the canonical text");
         assert!(!f.text.is_pending(), "and the print is kept");
         let json = serde_json::to_string(&Formula::from_expr(gridcraft_formula::parse("SUM(A1:A2)").expect("a formula")))?;
@@ -322,7 +348,24 @@ mod tests {
         // Text a file saved is kept as written, whether or not it parses.
         let read: Formula = serde_json::from_str(r#"{"text": "sum( a1 , 2 )", "array": null}"#)?;
         assert_eq!(read.text.as_str(), "sum( a1 , 2 )");
+        assert!(read.has_expr(), "text that parses keeps its tree");
         Ok(())
+    }
+
+    #[test]
+    fn dropping_a_cached_tree_keeps_a_pending_definition_and_lets_text_parse_again() {
+        // A tree whose text is still pending is the definition: dropping cached trees must keep it.
+        let pending = Formula::from_expr(gridcraft_formula::parse("A1+ 1").expect("a formula"));
+        let kept = pending.clone().without_cached_tree();
+        assert!(kept.has_expr(), "the pending tree stays");
+        assert_eq!(kept.text.as_str(), "A1+1", "and still prints its text");
+        // A settled text's tree is only a cache: dropping it leaves the text, which parses again.
+        let settled = Formula::new("=SUM( A1:A3 )");
+        assert!(settled.has_expr());
+        let raw = settled.without_cached_tree();
+        assert!(!raw.has_expr(), "the cached tree is gone");
+        assert_eq!(raw.text.as_str(), "SUM(A1:A3)", "the text stays the definition");
+        assert_eq!(raw.with_expr(gridcraft_formula::print).as_deref(), Some("SUM(A1:A3)"), "a read parses the text again");
     }
 
     #[test]
@@ -343,7 +386,7 @@ mod tests {
         for (c, cell) in before.cells.iter() {
             let (Some(f), Some(read)) = (&cell.formula, after.cell(c).and_then(|cell| cell.formula.as_ref())) else { continue };
             assert_eq!(read, f, "{c:?}: text, tree and flags as saved");
-            assert_eq!(read.expr.is_some(), gridcraft_formula::parse(&f.text).is_ok(), "{c:?}: every formula that parses has its tree");
+            assert_eq!(read.has_expr(), gridcraft_formula::parse(&f.text).is_ok(), "{c:?}: every formula that parses has its tree");
             formulas += 1;
         }
         assert_eq!(formulas, 4);

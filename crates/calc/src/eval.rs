@@ -358,8 +358,15 @@ impl Ctx for FnCtx<'_, '_> {
         if self.ev.active_criteria.contains(&(area.sheet, at)) {
             return Some(false);
         }
-        let expr = self.ev.host.workbook().sheet(area.sheet)?.cell(at)?.formula.as_ref()?.expr_arc()?;
-        let shifted = gridcraft_formula::adjust::shift_relative((*expr).clone(), record as i64 - 1, 0);
+        let shifted = self
+            .ev
+            .host
+            .workbook()
+            .sheet(area.sheet)?
+            .cell(at)?
+            .formula
+            .as_ref()?
+            .with_expr(|e| gridcraft_formula::adjust::shift_relative(e.clone(), record as i64 - 1, 0))?;
         let env = (0..db.cols)
             .filter_map(|c| match db.get(0, c) {
                 Some(Value::Text(t)) if !t.trim().is_empty() => {

@@ -1828,9 +1828,9 @@ impl CellStore {
                         && !next_cell.and_then(|c| c.formula.as_ref()).is_some_and(|f| Arc::ptr_eq(f, formula))
                     {
                         bytes = bytes.saturating_add(size_of::<crate::cell::Formula>() + formula.text.len());
-                        if let Some(expr) = &formula.expr {
+                        formula.with_expr(|expr| {
                             expr.walk(&mut |_| bytes = bytes.saturating_add(size_of::<gridcraft_formula::Expr>()));
-                        }
+                        });
                     }
                     match &cell.value {
                         gridcraft_core::Value::Text(text)

@@ -1638,8 +1638,7 @@ fn normalize(cell: Option<Cell>) -> Option<Cell> {
 
 fn normalize_cell(mut cell: Cell) -> Cell {
     if let Some(formula) = cell.formula.take() {
-        let mut plain = (*formula).clone();
-        plain.expr = None;
+        let plain = (*formula).clone().without_cached_tree();
         cell.formula = Some(Arc::new(plain));
     }
     cell

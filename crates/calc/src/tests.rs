@@ -3807,7 +3807,7 @@ fn graph_built_from_text_only_formulas_matches_cached() {
             // E1 does not parse, so it has no tree either way and only covers the `None` branch.
             let mut formula = Formula::new(f);
             if !cached {
-                formula.expr = None;
+                formula = formula.without_cached_tree();
             }
             t.wb.sheet_mut(0).unwrap().cells.set(c(at), Cell::formula(formula));
         }
@@ -3820,7 +3820,7 @@ fn graph_built_from_text_only_formulas_matches_cached() {
         // A text-only formula that is rewritten through `cells_changed` joins the graph too.
         let mut formula = Formula::new("=A1+100");
         if !cached {
-            formula.expr = None;
+            formula = formula.without_cached_tree();
         }
         t.wb.sheet_mut(0).unwrap().cells.set(c("F1"), Cell::formula(formula));
         t.calc.cells_changed(&mut t.wb, &[(0, c("F1"))]);

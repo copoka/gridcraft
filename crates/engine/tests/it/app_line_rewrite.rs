@@ -632,8 +632,9 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             assert_eq!(batched, read, "storing them through the store's one-walk batch");
             assert_eq!(updates, 0, "with no per-cell update call");
             // What reading the rewritten formulas after the command pays: the trees were built
-            // once in the rewrite, so no deferred adjustment resolves here (printing the pending
-            // text is §96's deferred cost, not this one).
+            // once in the rewrite, and a reader borrows the tree (`with_expr`) without a reference
+            // count or an `Arc` clone per formula (printing the pending text is §96's deferred
+            // cost, not this one).
             let resolve = || {
                 let mut wb = moved();
                 let edit = Rewrite::MoveColumns { from: 1, count: 2, before: 8 };
@@ -641,7 +642,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 let formulas: Vec<_> =
                     wb.sheet(0).map(|sheet| hints[0].iter().filter_map(|&c| sheet.cell(c)?.formula.clone()).collect()).unwrap_or_default();
                 let started = Instant::now();
-                let resolved = formulas.iter().filter(|f| f.expr_arc().is_some()).count();
+                let resolved = formulas.iter().filter(|f| f.with_expr(|_| ()).is_some()).count();
                 (started.elapsed(), resolved)
             };
             resolve();

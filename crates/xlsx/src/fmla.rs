@@ -15,12 +15,10 @@ impl gridcraft_formula::printer::Dialect for Xlsx {
 
 /// Formula text for a file.
 pub fn to_file(f: &Formula) -> String {
-    match f.expr_arc() {
-        // Most formulas have nothing the file spells differently: print them without copying.
-        Some(e) if !needs_file_spelling(&e) => gridcraft_formula::printer::print_with(&e, &Xlsx),
-        Some(e) => expr_to_file(Expr::clone(&e)),
-        None => f.text.to_string(),
-    }
+    // Borrow the tree: most formulas have nothing the file spells differently and print without
+    // copying it or touching its reference count.
+    f.with_expr(|e| if needs_file_spelling(e) { expr_to_file(e.clone()) } else { gridcraft_formula::printer::print_with(e, &Xlsx) })
+        .unwrap_or_else(|| f.text.to_string())
 }
 
 /// Whether [`expr_to_file`] would change anything in `e`: a LET or LAMBDA (parameter prefixes),
@@ -293,30 +291,34 @@ impl GoogleSheetsFallbacks {
     pub(crate) fn record_sheet(&mut self, sheet: &Sheet, known: &dyn Fn(&str) -> bool) {
         for (at, cell) in sheet.cells.iter() {
             let Some(formula) = cell.formula.as_ref().filter(|f| mentions_dummy_function(&f.text)) else { continue };
-            let Some(expr) = formula.expr.as_deref() else { continue };
-            let mut retained = false;
-            expr.walk(&mut |e| {
-                let Some(src) = dummy_function_source(e) else { return };
-                retained = true;
-                // A cell can be an example even when its inner formula cannot name a function.
-                if self.functions.len() < Self::FUNCTION_LIMIT
-                    && let Ok(inner) = gridcraft_formula::parse(src)
-                {
-                    // Reuse the writer's lexical scoping to distinguish local calls from functions.
-                    prefix_params(strip_param_prefixes(inner), &[]).walk(&mut |e| {
-                        if let Expr::Call(name, _) = e
-                            && self.functions.len() < Self::FUNCTION_LIMIT
-                            && !name.starts_with(PARAM_PREFIX)
-                            && name.len() <= 64
-                            && !name.eq_ignore_ascii_case(DUMMY_FUNCTION)
-                            && !known(name)
-                            && !self.functions.contains(name)
-                        {
-                            self.functions.push(name.clone());
-                        }
-                    });
-                }
-            });
+            let Some(retained) = formula.with_expr(|expr| {
+                let mut retained = false;
+                expr.walk(&mut |e| {
+                    let Some(src) = dummy_function_source(e) else { return };
+                    retained = true;
+                    // A cell can be an example even when its inner formula cannot name a function.
+                    if self.functions.len() < Self::FUNCTION_LIMIT
+                        && let Ok(inner) = gridcraft_formula::parse(src)
+                    {
+                        // Reuse the writer's lexical scoping to distinguish local calls from functions.
+                        prefix_params(strip_param_prefixes(inner), &[]).walk(&mut |e| {
+                            if let Expr::Call(name, _) = e
+                                && self.functions.len() < Self::FUNCTION_LIMIT
+                                && !name.starts_with(PARAM_PREFIX)
+                                && name.len() <= 64
+                                && !name.eq_ignore_ascii_case(DUMMY_FUNCTION)
+                                && !known(name)
+                                && !self.functions.contains(name)
+                            {
+                                self.functions.push(name.clone());
+                            }
+                        });
+                    }
+                });
+                retained
+            }) else {
+                continue;
+            };
             if retained {
                 let range = formula.array.or_else(|| sheet.spill_ranges.get(&at).copied());
                 self.cells = self.cells.saturating_add(range.map_or(1, |range| range.count()));

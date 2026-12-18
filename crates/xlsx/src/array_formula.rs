@@ -89,12 +89,16 @@ pub(crate) enum Export {
 }
 
 pub(crate) fn export(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions: FunctionInfo, names: &mut NameCache) -> Export {
-    let Some(expr) = formula.expr_arc() else { return Export::Unchanged };
+    // The tree is borrowed; only the copies the analysis needs are made.
+    formula.with_expr(|expr| export_expr(wb, sheet, at, expr, functions, names)).unwrap_or(Export::Unchanged)
+}
+
+fn export_expr(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, functions: FunctionInfo, names: &mut NameCache) -> Export {
     let mut explicit = false;
     expr.walk(&mut |e| explicit |= matches!(e, Expr::Unary(UnOp::At, _)));
     let mut legacy = Legacy::new(wb, at, functions, names);
     if !explicit {
-        legacy.formula(expr.as_ref().clone(), sheet);
+        legacy.formula(expr.clone(), sheet);
         return if !legacy.certain {
             Export::Dynamic
         } else if !legacy.complete || legacy.inserted == 0 {
@@ -109,18 +113,18 @@ pub(crate) fn export(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula
     // dropped (the reader puts it back), and so is one of a range an edit made one cell; any other
     // `@` of a single value stays, written as `_xlfn.SINGLE` in the legacy formula as Excel does.
     legacy.explicit = true;
-    let out = legacy.formula(expr.as_ref().clone(), sheet);
+    let out = legacy.formula(expr.clone(), sheet);
     if !legacy.complete || !legacy.certain {
         // A formula this analysis cannot finish or whose semantics it does not know, but that is
         // the reader's reading of some text: saved as that text. The reader adds a whole-formula
         // `@` over such formulas, or `@` where it intersects.
-        let mut candidates = vec![remove_at(expr.as_ref().clone())];
-        if let Expr::Unary(UnOp::At, x) = expr.as_ref() {
+        let mut candidates = vec![remove_at(expr.clone())];
+        if let Expr::Unary(UnOp::At, x) = expr {
             candidates.insert(0, unwrap_at(x.as_ref().clone()));
         }
         for text in candidates {
             let read = self::legacy(wb, sheet, at, &Formula::from_expr(text.clone()), functions, names);
-            if read.map_or(text == *expr, |f| f.expr_arc().is_some_and(|e| *e == *expr)) {
+            if read.map_or(text == *expr, |f| f.with_expr(|e| *e == *expr).unwrap_or(false)) {
                 return reads_back(text).map_or(Export::Dynamic, Export::Legacy);
             }
         }
@@ -168,9 +172,12 @@ fn legacy(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions
     if formula.array.is_some() {
         return None;
     }
-    let expr = formula.expr_arc()?;
+    formula.with_expr(|expr| legacy_reading(wb, sheet, at, expr, functions, names)).flatten()
+}
+
+fn legacy_reading(wb: &Workbook, sheet: usize, at: CellRef, expr: &Expr, functions: FunctionInfo, names: &mut NameCache) -> Option<Formula> {
     let mut legacy = Legacy::new(wb, at, functions, names);
-    let out = legacy.formula(expr.as_ref().clone(), sheet);
+    let out = legacy.formula(expr.clone(), sheet);
     if legacy.certain && legacy.complete {
         if legacy.inserted == 0 {
             return None;
@@ -186,9 +193,9 @@ fn legacy(wb: &Workbook, sheet: usize, at: CellRef, formula: &Formula, functions
     // the whole-formula `@` when the result may be several values: legacy Excel shows one value,
     // so the formula must not spill. When that text does not parse either, the formula stays as
     // it was read.
-    let whole = matches!(expr.as_ref(), Expr::Unary(UnOp::At, _));
+    let whole = matches!(expr, Expr::Unary(UnOp::At, _));
     let multi = legacy.top != Kind::Scalar || (legacy.certain && legacy.complete);
-    (multi && !whole).then(|| self::at(expr.as_ref().clone())).and_then(reads_back).map(|e| Formula::new(&gridcraft_formula::print(&e)))
+    (multi && !whole).then(|| self::at(expr.clone())).and_then(reads_back).map(|e| Formula::new(&gridcraft_formula::print(&e)))
 }
 
 /// `e` when its text (the printer writes only the parentheses the expression has) reads back as

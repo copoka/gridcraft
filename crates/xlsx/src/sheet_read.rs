@@ -990,7 +990,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     if py.is_some() {
         record_python_spill(st, sheet, pos);
     }
-    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && f.expr_arc().is_some()) {
+    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && f.with_expr(|_| ()).is_some()) {
         cx.legacy_formulas.push(pos);
     }
     let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
@@ -1022,7 +1022,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     // fallback (returned above), a value inside another formula's array, and the cached result of
     // a formula that parses, which opening the workbook calculates again (one that doesn't parse
     // keeps its cached text, and is counted).
-    if long && formula.as_ref().is_none_or(|f| f.expr.is_none()) && matches!(value, Value::Text(_)) {
+    if long && formula.as_ref().is_none_or(|f| !f.has_expr()) && matches!(value, Value::Text(_)) {
         st.long = st.long.saturating_add(1);
     }
     sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
