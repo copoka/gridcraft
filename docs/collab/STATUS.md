@@ -2616,3 +2616,30 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 **6428 tests run, 6428 passed, 0 failed, 5 skipped**, parity 282/296. `origin/main` `d7a994a35`
 (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin
 `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 127. A column move's plan walks the chunked node rows in place and its pair buffers are sized to rows (2026-12-18)
+
+A column move's plan collected every node row into a fresh `Vec` before scanning the formulas, and
+its cell window sized each worker's pair buffer from the whole store's cell count. `Nodes::for_each_row`
+now hands each non-empty row straight from the chunked node table, the plan reserves the edited
+sheet's list once and insertion-sorts a row's few mapped columns (the general sort above sixteen),
+and the window sizes each worker buffer to its bands' rows times the window's moved columns, with
+the exact final buffer appended from the workers.
+
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after binaries
+  interleaved on one host, 20 000 rows / 80 000 formulas, load ~2.4–4): the plan **1.0–1.1 -> 0.9–1.0 ms**
+  (steady walk 1.31 -> 0.78 ms; the test calls it twice), the cell window 2.0–2.3 -> 2.1–2.3 ms with
+  the worker pair slack 0 on the dense sheet (5–6 with a sparse row, against 320 and thousands before),
+  the command 32.7–34.6 -> 31.8–33.5 ms against 345–369 -> 352–368 ms wholesale; at load ~13–15 the
+  plan 1.2–1.9 -> 1.2–1.3 ms and the window 3.9–5.6 -> 3.0–3.9 ms.
+- **Correctness.** `a_column_move_plan_names_the_formulas_the_move_reaches` holds the direct row walk
+  (`take_plan_direct_rows() == 3`, 0 right of every precedent); the model dense/worker cases hold
+  `move_cols_pair_slack() < 7` and the engine column-move case `== 0`; calc/model/formula suites,
+  conformance, `.xlsx` commit and the three-steps store oracle are green.
+- **Next.** Remaining at 80 000 formulas: the rewritten formulas' first read (deferred texts,
+  3.4–4.4 ms), the rewrite (2.9–3.4 ms) and the graph patch (~2–4 ms); the external item stays the
+  re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6428 tests run, 6428 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d7a994a35` (0 behind);
+`#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
+`.github` untouched. Pushed to `fork:collab/integration`.
