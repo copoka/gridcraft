@@ -630,7 +630,7 @@ fn column_starting_with_at_round_trips() {
     for name in ["@a", "a@b"] {
         let s = StructRef { table: "T".into(), specifiers: vec![], col_start: Some(name.into()), col_end: None };
         let text = format!("={}", printer::struct_ref(&s));
-        assert_eq!(parse(&text).ok(), Some(Expr::Struct(s)), "printed as {text}");
+        assert_eq!(parse(&text).ok(), Some(Expr::Struct(Box::new(s))), "printed as {text}");
     }
 }
 
@@ -703,7 +703,9 @@ fn parse_tokens_refuses_hostile_tokens() -> Result<(), ParseError> {
     assert!(crate::parse_tokens(toks).is_err());
     // A sheet name is never empty.
     let cell = RefKind::Cell(anchor(0, 0));
-    for sheet in [SheetSel::Named(String::new()), SheetSel::Span(String::new(), "S".into()), SheetSel::Span("S".into(), String::new())] {
+    for sheet in
+        [SheetSel::Named(String::new()), SheetSel::Span(Box::new((String::new(), "S".into()))), SheetSel::Span(Box::new(("S".into(), String::new())))]
+    {
         assert!(one(Tok::Ref(Reference { sheet: sheet.clone(), kind: cell.clone() })).is_err(), "{sheet:?}");
     }
     let toks = [Tok::Sheet(String::new(), None), Tok::Word("A1".into())].into_iter().map(|tok| Token { tok, start: 0, end: 0 }).collect();
@@ -757,7 +759,9 @@ fn parse_tokens_accepts_only_what_prints_back() -> Result<(), ParseError> {
     assert_eq!(read(vec![Tok::Op("-"), Tok::Number(1.0)])?, parse("-1")?);
     // A `:` in a sheet name reads back as a span of sheets.
     let at = |sheet| Tok::Ref(Reference { sheet, kind: RefKind::Cell(Anchor { row: 0, col: 0, row_abs: false, col_abs: false }) });
-    for sheet in [SheetSel::Named("a:b".into()), SheetSel::Span("a:b".into(), "c".into()), SheetSel::Span("a".into(), "b:c".into())] {
+    for sheet in
+        [SheetSel::Named("a:b".into()), SheetSel::Span(Box::new(("a:b".into(), "c".into()))), SheetSel::Span(Box::new(("a".into(), "b:c".into())))]
+    {
         assert!(read(vec![at(sheet.clone())]).is_err(), "{sheet:?}");
     }
     assert!(read(vec![Tok::Sheet("a:b".into(), None), Tok::Word("C".into())]).is_err());

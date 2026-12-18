@@ -17,9 +17,11 @@ use crate::style::StyleId;
 /// JSON image, the formula bar) still sees exactly what the tree prints, because [`Deref`] renders
 /// and caches it. A formula read from a file or typed by a user carries its text already.
 ///
-/// The tree is stored once here and never duplicated beside it, so a first read borrows the tree
-/// ([`Formula::with_expr`]) without touching a reference count; only a caller that needs an owned
-/// tree takes an `Arc` ([`Formula::expr_arc`]).
+/// The tree is stored once here and never duplicated beside it (nor behind an `Arc` of its own),
+/// so a first read borrows the tree ([`Formula::with_expr`], [`Formula::expr_ref`]) without a
+/// reference count or a pointer chase, and a structural rewrite stores an adjusted formula with
+/// one allocation instead of two. Only a caller that needs an owned shared tree allocates one
+/// ([`Formula::expr_arc`]).
 ///
 /// A structural rewrite adjusts the tree once, in the command that moves the cells
 /// (`adjust_clone_many`), and hands the adjusted tree here with its text still to print: the
@@ -31,7 +33,7 @@ pub struct FormulaText {
     text: OnceLock<String>,
     /// The parsed tree: the source of the text while it is pending, or the parse kept beside
     /// text read from a file or a saved image; `None` when the text doesn't parse or has no tree.
-    tree: Option<Arc<Expr>>,
+    tree: Option<Expr>,
 }
 
 impl FormulaText {
@@ -41,12 +43,12 @@ impl FormulaText {
     }
 
     /// Text that is already written beside the tree it parses to (a file or a saved image).
-    pub fn settled(text: impl Into<String>, tree: Arc<Expr>) -> FormulaText {
+    pub fn settled(text: impl Into<String>, tree: Expr) -> FormulaText {
         FormulaText { text: OnceLock::from(text.into()), tree: Some(tree) }
     }
 
     /// A formula whose tree is the source of truth: the text is printed on first read.
-    pub fn pending(tree: Arc<Expr>) -> FormulaText {
+    pub fn pending(tree: Expr) -> FormulaText {
         FormulaText { text: OnceLock::new(), tree: Some(tree) }
     }
 
@@ -159,21 +161,28 @@ impl Formula {
     pub fn new(text: &str) -> Formula {
         let body = text.strip_prefix('=').unwrap_or(text);
         match gridcraft_formula::parse(body) {
-            Ok(e) => Formula { text: FormulaText::settled(gridcraft_formula::print(&e), Arc::new(e)), array: None, dynamic: false },
+            Ok(e) => Formula { text: FormulaText::settled(gridcraft_formula::print(&e), e), array: None, dynamic: false },
             Err(_) => Formula { text: FormulaText::from_text(body), array: None, dynamic: false },
         }
     }
     /// A formula from its tree: the text is printed when it is first read, not now.
     pub fn from_expr(e: Expr) -> Formula {
-        Formula { text: FormulaText::pending(Arc::new(e)), array: None, dynamic: false }
+        Formula { text: FormulaText::pending(e), array: None, dynamic: false }
     }
     /// The parsed expression, re-parsing when no tree is cached.
     pub fn expr(&self) -> Option<Expr> {
-        self.text.tree.as_deref().cloned().or_else(|| gridcraft_formula::parse(&self.text).ok())
+        self.text.tree.clone().or_else(|| gridcraft_formula::parse(&self.text).ok())
     }
-    /// The parsed expression without copying it (re-parses when no tree is cached).
+    /// The stored parsed tree, borrowed (`None` when the text has not been parsed and no tree
+    /// is cached).
+    pub fn expr_ref(&self) -> Option<&Expr> {
+        self.text.tree.as_ref()
+    }
+    /// The parsed expression in a shared `Arc` (re-parses when no tree is cached). A caller that
+    /// only reads the tree borrows it through [`with_expr`](Self::with_expr) or
+    /// [`expr_ref`](Self::expr_ref) instead, with no allocation.
     pub fn expr_arc(&self) -> Option<Arc<Expr>> {
-        self.text.tree.clone().or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
+        self.text.tree.clone().map(Arc::new).or_else(|| gridcraft_formula::parse(&self.text).ok().map(Arc::new))
     }
     /// Whether a parsed tree is stored with the formula (read from a file, entered or rewritten).
     pub fn has_expr(&self) -> bool {
@@ -221,7 +230,7 @@ struct SavedFormula {
 impl From<SavedFormula> for Formula {
     fn from(f: SavedFormula) -> Formula {
         let text = match gridcraft_formula::parse(&f.text) {
-            Ok(e) => FormulaText::settled(f.text, Arc::new(e)),
+            Ok(e) => FormulaText::settled(f.text, e),
             Err(_) => FormulaText::from_text(f.text),
         };
         Formula { text, array: f.array, dynamic: f.dynamic }
@@ -339,7 +348,8 @@ mod tests {
         assert!(f.has_expr(), "the tree is stored with the formula");
         assert!(f.text.is_pending(), "the text is the tree's to print");
         // A read borrows the stored tree: every reader gets the same tree, no copy made.
-        assert!(Arc::ptr_eq(&f.expr_arc().expect("tree"), &f.expr_arc().expect("tree")), "the tree is shared");
+        let tree = f.expr_ref().expect("tree") as *const Expr;
+        assert_eq!(f.expr_ref().expect("tree") as *const Expr, tree, "reading borrows the one stored tree");
         assert_eq!(f.with_expr(gridcraft_formula::print).as_deref(), Some("A1+1"), "reading borrows the stored tree");
         assert_eq!(f.text.as_str(), "A1+1", "reading it prints the canonical text");
         assert!(!f.text.is_pending(), "and the print is kept");

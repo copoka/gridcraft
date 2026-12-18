@@ -19,7 +19,7 @@ type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
 
 pub(super) struct PassHost<'a> {
     wb: &'a Workbook,
-    exprs: &'a HashMap<Key, std::sync::Arc<Expr>>,
+    exprs: &'a HashMap<Key, &'a Expr>,
     pub(super) results: HashMap<Key, Value>,
     pub(super) saved_formulas: Option<&'a HashMap<Key, SavedFormula>>,
     pub(super) retained: Option<&'a mut HashMap<Key, SavedFormulaReason>>,
@@ -104,7 +104,7 @@ pub(super) struct PassHost<'a> {
 }
 
 impl<'a> PassHost<'a> {
-    pub(super) fn new(wb: &'a Workbook, exprs: &'a HashMap<Key, std::sync::Arc<Expr>>, rng: &'a mut u64, now: f64) -> Self {
+    pub(super) fn new(wb: &'a Workbook, exprs: &'a HashMap<Key, &'a Expr>, rng: &'a mut u64, now: f64) -> Self {
         PassHost {
             wb,
             exprs,
@@ -332,7 +332,7 @@ impl PassHost<'_> {
         if let Some(result) = self.python.get(&k).cloned() {
             return self.python_result(k, result);
         }
-        let Some(expr) = self.exprs.get(&k) else {
+        let Some(&expr) = self.exprs.get(&k) else {
             return self.wb.sheet(k.0).map(|s| s.value(k.1)).unwrap_or_default();
         };
         if self.suspend.is_some() {
@@ -367,7 +367,6 @@ impl PassHost<'_> {
         if self.iterate {
             self.stack.push(k);
         }
-        let expr = std::sync::Arc::clone(expr);
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
         let saved = self.saved_formulas.and_then(|formulas| formulas.get(&k));
         let v = {
@@ -375,7 +374,7 @@ impl PassHost<'_> {
             if saved.is_some() {
                 ev.track_unavailable();
             }
-            ev.value_root(&expr)
+            ev.value_root(expr)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
         if out_of_stack && self.depth > 1 && self.suspend.is_none() {
@@ -436,7 +435,7 @@ impl PassHost<'_> {
         // A blank cell shows as 0 in a formula's result, inside an array as well (`=A1:A3`,
         // FILTER or SORT of a range with blanks). GROUPBY and PIVOTBY lay out blank cells
         // of their own, which stay blank.
-        let keep_blanks = matches!(&*expr, Expr::Call(n, _) if matches!(n.as_str(), "GROUPBY" | "PIVOTBY"));
+        let keep_blanks = matches!(expr, Expr::Call(n, _) if matches!(n.as_str(), "GROUPBY" | "PIVOTBY"));
         let v = match v {
             Value::Array(a) => {
                 let a = if keep_blanks || !a.data.iter().any(|x| matches!(x, Value::Empty)) {

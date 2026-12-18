@@ -200,8 +200,7 @@ pub fn cell_code(scripts: &mut ScriptsIn, formula: &gridcraft_model::Formula, ra
     if !gridcraft_model::python::is_py_formula(&formula.text) {
         return PyFormula::Not;
     }
-    let expr = formula.expr_arc();
-    let Some((index, object, params)) = expr.as_deref().and_then(py_call) else {
+    let Some((index, object, params)) = formula.expr_ref().and_then(py_call) else {
         return PyCode::from_formula(raw).map_or(PyFormula::Not, PyFormula::Code);
     };
     let code = scripts.scripts.get(index).and_then(Option::as_deref).map(|code| with_params(code, params));

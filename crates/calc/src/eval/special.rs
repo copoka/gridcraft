@@ -539,8 +539,8 @@ fn push_area(
                 out.push(Area { sheet: i, range });
             }
         }
-        SheetSel::Span(a, b) => {
-            if let (Some(i), Some(j)) = (wb.sheet_index(a), wb.sheet_index(b)) {
+        SheetSel::Span(span) => {
+            if let (Some(i), Some(j)) = (wb.sheet_index(&span.0), wb.sheet_index(&span.1)) {
                 let sheets = i.abs_diff(j).saturating_add(1);
                 if !fit(out, distinct.as_deref_mut(), sheets, most) {
                     return false;

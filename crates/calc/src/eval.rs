@@ -506,8 +506,8 @@ impl<'h> Evaluator<'h> {
         match s {
             SheetSel::Current => Ok(vec![self.sheet]),
             SheetSel::Named(n) => wb.sheet_index(n).map(|i| vec![i]).ok_or(CellError::Ref),
-            SheetSel::Span(a, b) => {
-                let (i, j) = (wb.sheet_index(a).ok_or(CellError::Ref)?, wb.sheet_index(b).ok_or(CellError::Ref)?);
+            SheetSel::Span(span) => {
+                let (i, j) = (wb.sheet_index(&span.0).ok_or(CellError::Ref)?, wb.sheet_index(&span.1).ok_or(CellError::Ref)?);
                 Ok((i.min(j)..=i.max(j)).collect())
             }
         }
@@ -521,7 +521,7 @@ impl<'h> Evaluator<'h> {
                 && match &r.sheet {
                     SheetSel::Current => false,
                     SheetSel::Named(s) => external(s),
-                    SheetSel::Span(a, b) => external(a) || external(b),
+                    SheetSel::Span(span) => external(&span.0) || external(&span.1),
                 }
             {
                 CellError::UnavailableWorkbook

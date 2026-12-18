@@ -35,8 +35,8 @@ pub enum SheetSel {
     /// Unqualified: the formula's own sheet.
     Current,
     Named(String),
-    /// 3-D span `Sheet1:Sheet3`.
-    Span(String, String),
+    /// 3-D span `Sheet1:Sheet3` (boxed so a plain reference stays small).
+    Span(Box<(String, String)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,7 +199,7 @@ pub enum Expr {
     Ref(Reference),
     /// Defined name, table name or LET/LAMBDA parameter.
     Name(String),
-    Struct(StructRef),
+    Struct(Box<StructRef>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// Function call; the name is upper-case without `_xlfn.`.

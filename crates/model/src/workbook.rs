@@ -1479,8 +1479,8 @@ mod tests {
             assert!(f.text.is_pending(), "row {row}: the text is still to print");
             assert_eq!(f.text.as_str(), want, "row {row}");
             // Reading the formula's tree after the text does not rebuild or re-adjust it.
-            let tree = f.expr_arc().ok_or("tree")?;
-            assert!(Arc::ptr_eq(&tree, &f.expr_arc().ok_or("tree")?), "row {row}: the adjusted tree is shared");
+            let tree = f.expr_ref().ok_or("tree")? as *const _;
+            assert_eq!(f.expr_ref().ok_or("tree")? as *const _, tree, "row {row}: reading borrows the adjusted tree");
         }
         assert_eq!(rewrite_formulas_adjusted(), 4, "reading the rewritten formulas resolves no tree again");
         for row in 0..4u32 {
@@ -1563,8 +1563,7 @@ mod tests {
         assert!(Arc::ptr_eq(&unchanged, &old_unchanged), "an unchanged formula stays shared with the snapshot");
         assert_eq!(unchanged.text.as_str(), "1+1", "and keeps its stored text");
         assert!(!unchanged.text.is_pending(), "with nothing left to print");
-        let tree = changed.expr_arc().ok_or("tree")?;
-        assert!(Arc::ptr_eq(&tree, &changed.expr_arc().ok_or("tree")?), "reading the adjusted tree shares it");
+        assert!(changed.expr_ref().is_some(), "reading borrows the adjusted tree");
         assert_eq!(rewrite_formulas_adjusted(), 1, "reading a formula resolves no tree again");
         Ok(())
     }

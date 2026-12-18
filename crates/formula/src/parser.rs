@@ -90,7 +90,7 @@ pub fn parse_tokens(toks: Vec<Token>) -> Result<Expr, ParseError> {
         let bad = match &t.tok {
             Tok::Ref(r) if !reference_on_grid(r) => Some("reference is outside the sheet"),
             Tok::Ref(Reference { sheet: SheetSel::Named(a), .. }) if !sheet_name_ok(a) => Some(BAD_SHEET),
-            Tok::Ref(Reference { sheet: SheetSel::Span(a, b), .. }) if !sheet_name_ok(a) || !sheet_name_ok(b) => Some(BAD_SHEET),
+            Tok::Ref(Reference { sheet: SheetSel::Span(span), .. }) if !sheet_name_ok(&span.0) || !sheet_name_ok(&span.1) => Some(BAD_SHEET),
             Tok::Sheet(a, b) if !sheet_name_ok(a) || b.as_deref().is_some_and(|b| !sheet_name_ok(b)) => Some(BAD_SHEET),
             Tok::Number(n) if !n.is_finite() => Some("number too large"),
             // `-1` prints as text that reads back as negation of 1, a different tree.
@@ -150,7 +150,7 @@ fn token_chars(t: &Tok) -> usize {
     let sheet = |s: &SheetSel| match s {
         SheetSel::Current => 0,
         SheetSel::Named(n) => n.chars().count(),
-        SheetSel::Span(a, b) => a.chars().count().saturating_add(b.chars().count()),
+        SheetSel::Span(span) => span.0.chars().count().saturating_add(span.1.chars().count()),
     };
     match t {
         Tok::Text(s) | Tok::Word(s) | Tok::Func(s) | Tok::Struct(s) => s.chars().count(),
@@ -487,7 +487,7 @@ impl Parser {
             }
             Tok::Sheet(a, b) => {
                 let sheet = match b {
-                    Some(b) => SheetSel::Span(a, b),
+                    Some(b) => SheetSel::Span(Box::new((a, b))),
                     None => SheetSel::Named(a),
                 };
                 match self.next() {
@@ -502,11 +502,11 @@ impl Parser {
                 {
                     let pos = self.pos();
                     let Tok::Struct(body) = self.next() else { return Err(self.err("internal")) };
-                    return parse_struct(&w, &body).map(Expr::Struct).map_err(|msg| ParseError { msg, pos });
+                    return parse_struct(&w, &body).map(|s| Expr::Struct(Box::new(s))).map_err(|msg| ParseError { msg, pos });
                 }
                 self.reference_from_word(SheetSel::Current, &w)
             }
-            Tok::Struct(body) => parse_struct("", &body).map(Expr::Struct).map_err(|msg| self.err(msg)),
+            Tok::Struct(body) => parse_struct("", &body).map(|s| Expr::Struct(Box::new(s))).map_err(|msg| self.err(msg)),
             t => Err(self.err(format!("unexpected {}", describe(&t)))),
         }
     }

@@ -1108,21 +1108,42 @@ impl Calc {
             }
             // Row-major order is a good topological guess; on-demand evaluation fixes the rest.
             dirty.sort_by_key(|(s, c)| (*s, c.row, c.col));
-            let mut exprs: HashMap<Key, std::sync::Arc<Expr>> = HashMap::with_capacity_and_hasher(dirty.len(), Default::default());
+            // The pass reads each formula's stored tree by reference: a formula built from a
+            // tree keeps it inline (no `Arc` per formula), so the pass borrows the sheet's trees
+            // instead of allocating a shared copy of each one. A formula that carries only text
+            // (its tree was dropped) parses once for this round and the pass borrows that parse.
+            let wb_ref: &Workbook = wb;
+            let mut parsed: Vec<Expr> = Vec::new();
+            let mut parsed_keys: Vec<Key> = Vec::new();
             for k in &dirty {
-                if let Some(e) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.expr_arc()) {
+                let Some(f) = wb_ref.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()) else { continue };
+                if f.expr_ref().is_none()
+                    && let Ok(e) = gridcraft_formula::parse(&f.text)
+                {
+                    parsed.push(e);
+                    parsed_keys.push(*k);
+                }
+            }
+            let mut exprs: HashMap<Key, &Expr> = HashMap::with_capacity_and_hasher(dirty.len(), Default::default());
+            for k in &dirty {
+                if let Some(e) = wb_ref.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.expr_ref()) {
                     exprs.insert(*k, e);
                 }
             }
+            for (k, e) in parsed_keys.iter().zip(parsed.iter()) {
+                exprs.insert(*k, e);
+            }
             let python: HashMap<Key, Value> = dirty
                 .iter()
-                .filter_map(|k| wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref()).and_then(|p| p.result_value()).map(|v| (*k, v)))
+                .filter_map(|k| {
+                    wb_ref.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref()).and_then(|p| p.result_value()).map(|v| (*k, v))
+                })
                 .collect();
             let now = self.now();
             let mut rng = self.rng;
             let tp = prof_now();
             let (results, spills, cycles) = {
-                let mut host = PassHost::new(wb, &exprs, &mut rng, now).with_python(python);
+                let mut host = PassHost::new(wb_ref, &exprs, &mut rng, now).with_python(python);
                 if !self.saved_formulas.is_empty() {
                     host.saved_formulas = Some(&self.saved_formulas);
                     host.retained = retained.as_deref_mut();
@@ -2232,12 +2253,15 @@ pub(crate) mod tests {
         let target = at("I1");
         let source = Formula::new("SEQUENCE(2,5)");
         let consumer = Formula::new("COLUMNS(TRIMRANGE(C2:G4))");
-        let exprs = [(anchor, source.expr_arc().unwrap()), ((0, target), consumer.expr_arc().unwrap())].into_iter().collect();
         sh.set_cell(anchor.1, Cell::formula(source));
         sh.set_cell(target, Cell::formula(consumer));
         // Extend the read area before the new spill has been committed to the sheet.
         sh.set_cell(at("H5"), Cell::value(Value::Number(1.0)));
 
+        let expr_at = |cell: CellRef| -> &gridcraft_formula::Expr {
+            wb.sheet(0).and_then(|s| s.cell(cell)).and_then(|c| c.formula.as_ref()).and_then(|f| f.expr_ref()).expect("formula tree")
+        };
+        let exprs = [(anchor, expr_at(anchor.1)), ((0, target), expr_at(target))].into_iter().collect();
         let mut rng = 1u64;
         let mut host = PassHost::new(&wb, &exprs, &mut rng, 0.0);
         host.calculate(anchor);
@@ -2660,11 +2684,9 @@ pub(crate) mod tests {
     fn wide_read_at_the_nesting_limit_suspends_once() {
         const WIDTH: u32 = 3000;
         let mut wb = Workbook::new();
-        let mut exprs = HashMap::default();
-        let mut put = |wb: &mut Workbook, at: String, text: String| {
+        let put = |wb: &mut Workbook, at: String, text: String| {
             let at = CellRef::parse(&at).unwrap();
             wb.sheet_mut(0).unwrap().cells.set(at, Cell::formula(Formula::new(&text)));
-            exprs.insert((0, at), std::sync::Arc::new(gridcraft_formula::parse(&text[1..]).unwrap()));
         };
         // A1 reads A2, ..., A64 (the 64th formula deep) reads a wide range of formulas.
         for r in 1..64 {
@@ -2673,6 +2695,12 @@ pub(crate) mod tests {
         put(&mut wb, "A64".to_string(), format!("=SUM(B1:B{WIDTH})"));
         for r in 1..=WIDTH {
             put(&mut wb, format!("B{r}"), format!("={r}*2"));
+        }
+        let mut exprs = HashMap::default();
+        for (at, cell) in wb.sheet(0).unwrap().cells.iter() {
+            if let Some(f) = cell.formula.as_ref() {
+                exprs.insert((0, at), f.expr_ref().unwrap());
+            }
         }
         let mut rng = 1u64;
         let mut host = PassHost::new(&wb, &exprs, &mut rng, 0.0);
@@ -2687,11 +2715,13 @@ pub(crate) mod tests {
     /// values it hands over for `range` while the formulas in `pending` (cell, formula) have not been
     /// calculated yet, or `None` when it declines the block.
     pub(crate) fn probe_visit_range(wb: &Workbook, pending: &[(&str, &str)], range: RangeRef) -> Option<Vec<Value>> {
-        let mut exprs = HashMap::default();
+        let mut parsed = Vec::new();
+        let mut keys = Vec::new();
         for (at, formula) in pending {
-            let expr = gridcraft_formula::parse(formula.strip_prefix('=').unwrap_or(formula)).ok()?;
-            exprs.insert((0, CellRef::parse(at)?), std::sync::Arc::new(expr));
+            parsed.push(gridcraft_formula::parse(formula.strip_prefix('=').unwrap_or(formula)).ok()?);
+            keys.push((0, CellRef::parse(at)?));
         }
+        let exprs = keys.into_iter().zip(parsed.iter()).collect::<HashMap<_, _>>();
 
         // A cell in `pending` is calculated the first time something reads it, which is the state
         // of a real pass partway through; `visit_range` has to cope with the formulas it reads
