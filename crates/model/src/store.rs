@@ -42,6 +42,7 @@ thread_local! {
     static MOVE_COLS_FUSED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_PARALLEL_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_REINSERTED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVE_COLS_PAIR_SLACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARALLEL_HINT_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_ROW_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -77,6 +78,13 @@ fn record_move_cols_reinserted(n: usize) {
 #[cfg(not(any(test, feature = "test-support")))]
 fn record_move_cols_reinserted(_: usize) {}
 
+#[cfg(any(test, feature = "test-support"))]
+fn record_move_cols_pair_slack(n: usize) {
+    MOVE_COLS_PAIR_SLACK.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_move_cols_pair_slack(_: usize) {}
+
 /// Dense rows a column move permuted by rotating its cells among the keys already in its row
 /// map (no cell extracted from the tree or inserted back) on this thread since the last reset.
 /// Test-support only.
@@ -108,6 +116,14 @@ pub fn move_cols_reinserted_cells() -> usize {
     MOVE_COLS_REINSERTED_CELLS.with(std::cell::Cell::get)
 }
 
+/// Pair slots a column move's pair buffers held beyond the pairs they produced (a dense row's
+/// worker buffer sized to its window's moved columns leaves none), on this thread since the last
+/// reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn move_cols_pair_slack() -> usize {
+    MOVE_COLS_PAIR_SLACK.with(std::cell::Cell::get)
+}
+
 /// Starts both column-move counters again from zero.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_move_cols_counters() {
@@ -115,6 +131,7 @@ pub fn reset_move_cols_counters() {
     MOVE_COLS_FUSED_ROWS.with(|count| count.set(0));
     MOVE_COLS_PARALLEL_CHUNKS.with(|count| count.set(0));
     MOVE_COLS_REINSERTED_CELLS.with(|count| count.set(0));
+    MOVE_COLS_PAIR_SLACK.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1053,6 +1070,8 @@ struct MoveColsStats {
     in_place: usize,
     reinserted: usize,
     blanks: usize,
+    /// Pair slots the job's result buffer held past the pairs it produced.
+    slack: usize,
 }
 
 /// Permutes one touched band's rows in place: a dense row rotates its window values among the
@@ -1083,7 +1102,7 @@ fn move_band_cols(
             // once and no cycle column is looked up again.
             let mut empty = false;
             {
-                let mut slots: [Option<&mut Cell>; INLINE_WINDOW] = std::array::from_fn(|_| None);
+                let mut slots: [Option<&mut Cell>; INLINE_WINDOW] = [const { None }; INLINE_WINDOW];
                 let mut cells = 0usize;
                 let mut nonblank = true;
                 for (col, cell) in cols.range_mut(c0..=c1) {
@@ -1263,6 +1282,13 @@ mod pool {
 /// A touched band taken out of the store for the window walk: its band key and shared band.
 type MovedBand = (u32, Arc<Band>);
 
+/// The most pairs a set of bands can produce: every row in them holds all the window's moved
+/// columns. A dense band's worker buffer is sized to its rows instead of to the store's whole
+/// cell count, so the window allocates the pairs it will hand back and no spare pages.
+fn move_cols_pair_capacity(jobs: &[MovedBand], moved: &[(u32, u32)]) -> usize {
+    jobs.iter().map(|(_, band)| band.rows.len()).sum::<usize>().saturating_mul(moved.len())
+}
+
 /// What one column move's window produces: the moved cell pairs, the summed stats and the
 /// processed bands to put back.
 type MoveColsDone = (Vec<(CellRef, CellRef)>, MoveColsStats, Vec<MovedBand>);
@@ -1295,7 +1321,6 @@ fn move_cols_jobs(
     width: usize,
     cycles: &[Vec<usize>],
     moved: &[(u32, u32)],
-    store_len: usize,
     parallel: bool,
 ) -> MoveColsDone {
     #[cfg(target_arch = "wasm32")]
@@ -1303,12 +1328,13 @@ fn move_cols_jobs(
         let _ = parallel;
         record_move_cols_chunks(0);
         let mut jobs = jobs;
-        let mut pairs = Vec::with_capacity(store_len);
+        let mut pairs = Vec::with_capacity(move_cols_pair_capacity(&jobs, moved));
         let mut stats = MoveColsStats::default();
         for (_, band) in jobs.iter_mut() {
             let band = Arc::make_mut(band);
             move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
         }
+        stats.slack = pairs.capacity().saturating_sub(pairs.len());
         (pairs, stats, jobs)
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1316,12 +1342,13 @@ fn move_cols_jobs(
         let workers = if parallel { pool::workers().min(jobs.len()) } else { 1 };
         if workers <= 1 {
             let mut jobs = jobs;
-            let mut pairs = Vec::with_capacity(store_len);
+            let mut pairs = Vec::with_capacity(move_cols_pair_capacity(&jobs, moved));
             let mut stats = MoveColsStats::default();
             for (_, band) in jobs.iter_mut() {
                 let band = Arc::make_mut(band);
                 move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
             }
+            stats.slack = pairs.capacity().saturating_sub(pairs.len());
             return (pairs, stats, jobs);
         }
         let chunk_size = jobs.len().div_ceil(workers);
@@ -1336,7 +1363,6 @@ fn move_cols_jobs(
         }
         let dispatched = chunks.len();
         record_move_cols_chunks(dispatched);
-        let cap = store_len.div_ceil(dispatched.max(1)).saturating_add(64);
         let spec = Arc::new(ColMoveSpec { from, count, to, c0, c1, width, cycles: cycles.to_vec(), moved: moved.to_vec() });
         type ChunkDone = (usize, Vec<(CellRef, CellRef)>, MoveColsStats, Vec<MovedBand>);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<ChunkDone>();
@@ -1344,6 +1370,7 @@ fn move_cols_jobs(
         for (index, chunk) in chunks.into_iter().enumerate() {
             let spec = Arc::clone(&spec);
             let result_tx = result_tx.clone();
+            let cap = move_cols_pair_capacity(&chunk, &spec.moved);
             boxes.push(Box::new(move || {
                 let mut pairs = Vec::with_capacity(cap);
                 let mut stats = MoveColsStats::default();
@@ -1364,6 +1391,7 @@ fn move_cols_jobs(
                         &mut stats,
                     );
                 }
+                stats.slack = pairs.capacity().saturating_sub(pairs.len());
                 let _ = result_tx.send((index, pairs, stats, chunk));
             }));
         }
@@ -1375,12 +1403,13 @@ fn move_cols_jobs(
         let mut pairs = Vec::with_capacity(total);
         let mut stats = MoveColsStats::default();
         let mut done: Vec<(u32, Arc<Band>)> = Vec::new();
-        for (_, part, part_stats, chunk) in results {
-            pairs.extend(part);
+        for (_, mut part, part_stats, chunk) in results {
+            pairs.append(&mut part);
             stats.fused += part_stats.fused;
             stats.in_place += part_stats.in_place;
             stats.reinserted += part_stats.reinserted;
             stats.blanks += part_stats.blanks;
+            stats.slack += part_stats.slack;
             done.extend(chunk);
         }
         (pairs, stats, done)
@@ -1907,7 +1936,7 @@ impl CellStore {
             }
         }
         let parallel = self.len >= MOVE_COLS_PARALLEL_MIN && jobs.len() > 1;
-        let (pairs, stats, jobs) = move_cols_jobs(jobs, from, count, to, c0, c1, width, &cycles, &moved, self.len, parallel);
+        let (pairs, stats, jobs) = move_cols_jobs(jobs, from, count, to, c0, c1, width, &cycles, &moved, parallel);
         for (key, band) in jobs {
             self.bands.insert(key, band);
         }
@@ -1915,6 +1944,7 @@ impl CellStore {
         record_move_cols_fused(stats.fused);
         record_move_cols_in_place(stats.in_place);
         record_move_cols_reinserted(stats.reinserted);
+        record_move_cols_pair_slack(stats.slack);
         pairs
     }
     /// Deletes the rows in `spans` (`(first, count)`, ascending and disjoint) and closes the gaps
@@ -2541,6 +2571,7 @@ mod tests {
         assert_eq!(move_cols_in_place_rows(), 64, "the dense rows rotate their values where they are");
         assert_eq!(move_cols_fused_rows(), 64, "each dense row gathers its window from one mutable walk");
         assert_eq!(move_cols_reinserted_cells(), 2, "only the sparse row's two cells go back through the tree");
+        assert!(move_cols_pair_slack() < 7, "the pair buffer is sized to its rows' window pairs, not the store's cells");
         assert_eq!(pairs.len(), 64 * 7 + 2);
         three_steps::move_cols(&mut old, 1, 2, 6);
         assert_eq!(s, old);
@@ -2588,6 +2619,7 @@ mod tests {
         assert_eq!(move_cols_fused_rows(), 360, "each dense row gathers its window from one mutable walk");
         assert_eq!(move_cols_in_place_rows(), 360);
         assert_eq!(move_cols_reinserted_cells(), 1, "only the sparse row's window cell goes back through the tree");
+        assert!(move_cols_pair_slack() < 7, "each worker's pair buffer is sized to the rows of its bands, not the store's cells");
         assert_eq!(pairs.len(), 360 * 7 + 1);
         three_steps::move_cols(&mut old, 1, 2, 6);
         assert_eq!(s, old);

@@ -553,6 +553,11 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
                 "the dense rows of the sheet rotate their window values among the keys already in the row map"
             );
             assert_eq!(gridcraft_model::move_cols_reinserted_cells(), 0, "and no cell of the dense sheet leaves its tree");
+            assert_eq!(
+                gridcraft_model::move_cols_pair_slack(),
+                0,
+                "each worker's pair buffer is sized to the dense rows of its bands, with no spare pair pages"
+            );
         }
         let d = s.doc().expect("a document");
         (started.elapsed(), d.calc.last_recalc_cells, read, (*d.wb).clone())

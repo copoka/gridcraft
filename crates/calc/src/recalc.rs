@@ -856,16 +856,20 @@ impl Calc {
             }
             return plan;
         }
-        // Walk the formula nodes row by row instead of collecting dependents from the reverse
-        // index and sorting them: the node index already groups a row's formulas by column, so a
-        // formula is named once, in column order for each row, and only the row's mapped columns
-        // are sorted again after the permutation. The node's own areas say whether it reads the
-        // window — its unqualified references are its host sheet's, so a matching area is on the
-        // edited sheet.
-        let rows = self.graph.nodes.sorted_rows();
-        for ((si, row), cols) in rows {
+        // The edited sheet's list usually holds most of the plan; reserving the graph's node count
+        // leaves it one buffer, with no reallocation while the rows are walked.
+        if let Some(list) = plan.get_mut(sheet) {
+            list.reserve(self.graph.nodes.len());
+        }
+        // Walk the formula nodes row by row in place instead of collecting dependents from the
+        // reverse index and sorting them: the chunked node table already groups a row's formulas
+        // by column and hands each row out once, so the plan allocates no row list and names each
+        // formula once, sorting only the row's mapped columns after the permutation. The node's
+        // own areas say whether it reads the window — its unqualified references are its host
+        // sheet's, so a matching area is on the edited sheet.
+        self.graph.nodes.for_each_row(|si, row, cols| {
             graph::note_plan_row();
-            let Some(list) = plan.get_mut(si) else { continue };
+            let Some(list) = plan.get_mut(si) else { return };
             let start = list.len();
             for &(col, ref node) in cols {
                 let reached = node.dynamic || node.areas.iter().any(|a| a.sheet == sheet && a.range.start.col <= hi && lo <= a.range.end.col);
@@ -874,10 +878,26 @@ impl Calc {
                     list.push(CellRef::new(row, col));
                 }
             }
-            if list.len() - start > 1 {
-                list[start..].sort_unstable();
+            let count = list.len() - start;
+            if count > 1 {
+                let slice = &mut list[start..];
+                if count <= 16 {
+                    // A row of a sheet holds a handful of formulas; insertion sort beats the
+                    // general sort's setup on the three or four mapped columns a row keeps.
+                    for i in 1..slice.len() {
+                        let cell = slice[i];
+                        let mut j = i;
+                        while j > 0 && slice[j - 1] > cell {
+                            slice[j] = slice[j - 1];
+                            j -= 1;
+                        }
+                        slice[j] = cell;
+                    }
+                } else {
+                    slice.sort_unstable();
+                }
             }
-        }
+        });
         plan
     }
 
@@ -1588,20 +1608,25 @@ pub(crate) mod tests {
         // C1, the dynamic formula and the spanning reader stay, D1 (reading A) is not renamed.
         super::graph::take_range_entries();
         super::graph::take_plan_rows();
+        super::graph::take_plan_direct_rows();
         let plan = calc.column_move_plan(&wb, 0, 1, 2, 3);
         assert_eq!(plan[0], vec![at("C1"), at("G1"), at("H1")]);
         assert_eq!(plan[1], vec![at("A1")], "a reader of another sheet keeps its key");
-        // The plan walks the formula nodes by row, naming each formula once in its row's column
-        // order; it never collects dependents from the reverse index or sorts the plan.
+        // The plan walks the formula nodes by row in place, naming each formula once in its
+        // row's column order; it never collects dependents from the reverse index, builds a row
+        // list or sorts the plan.
         assert_eq!(super::graph::take_range_entries(), 0, "the column move's plan does not read the reverse index");
         assert_eq!(super::graph::take_plan_rows(), 3, "it visits each node row once: Data's two rows and Totals' one");
+        assert_eq!(super::graph::take_plan_direct_rows(), 3, "each node row is visited straight from the chunked row table");
         // A move right of every reference reaches no cell formula but the dynamic one, and walks
         // no node row at all.
         super::graph::take_plan_rows();
+        super::graph::take_plan_direct_rows();
         let plan = calc.column_move_plan(&wb, 0, 10, 1, 12);
         assert_eq!(plan[0], vec![at("H1")], "only a dynamic formula is always named");
         assert!(plan[1].is_empty());
         assert_eq!(super::graph::take_plan_rows(), 0, "a move right of every precedent answers from the dynamic set without walking the rows");
+        assert_eq!(super::graph::take_plan_direct_rows(), 0, "and borrows no node row from the table");
     }
 
     /// The graph remembers the furthest line its precedent areas reach, so a line past every one

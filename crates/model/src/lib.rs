@@ -43,8 +43,8 @@ pub use workbook::{
 #[cfg(any(test, feature = "test-support"))]
 pub use store::{
     cell_update_calls, hinted_pool_jobs, hinted_rewrite_cells, hinted_row_lookups, move_cols_fused_rows, move_cols_in_place_rows,
-    move_cols_parallel_chunks, move_cols_reinserted_cells, parallel_hint_chunks, reset_cell_update_calls, reset_hinted_pool_jobs,
-    reset_hinted_rewrite_cells, reset_hinted_row_lookups, reset_move_cols_counters, reset_parallel_hint_chunks,
+    move_cols_pair_slack, move_cols_parallel_chunks, move_cols_reinserted_cells, parallel_hint_chunks, reset_cell_update_calls,
+    reset_hinted_pool_jobs, reset_hinted_rewrite_cells, reset_hinted_row_lookups, reset_move_cols_counters, reset_parallel_hint_chunks,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use workbook::{

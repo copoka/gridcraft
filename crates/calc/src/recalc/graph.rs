@@ -47,6 +47,7 @@ pub type Key = (usize, CellRef);
 thread_local! {
     static RANGE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PLAN_DIRECT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CELL_ROWS_MAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAP_SETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_AREA_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -78,6 +79,13 @@ pub(super) fn note_plan_row() {
 #[cfg(not(test))]
 #[inline(always)]
 pub(super) fn note_plan_row() {}
+
+/// Counts the formula-node rows the column-move plan walked in place through the chunked row
+/// table (without building a row list first). Test-only.
+#[cfg(test)]
+pub(super) fn take_plan_direct_rows() -> usize {
+    PLAN_DIRECT_ROWS.with(|rows| rows.replace(0))
+}
 
 fn note_entry() {
     #[cfg(test)]
@@ -765,10 +773,6 @@ pub(super) struct Node {
     pub(super) dynamic: bool,
 }
 
-/// One node row as [`Nodes::sorted_rows`] hands it out: its `(sheet, row)` key and its formulas in
-/// column order.
-pub(super) type NodeRow<'a> = ((usize, u32), &'a [(u32, Node)]);
-
 /// Rows a sheet's node map keeps in one chunk pointer: the rows of a sheet live in dense chunks
 /// of [`ROW_CHUNK`] slots, so a row lookup is an index (no hash) and walking a sheet visits its
 /// rows in order without sorting, while a sparse sheet only allocates the chunks that hold a
@@ -925,17 +929,17 @@ impl Nodes {
         }
     }
 
-    /// Every node row ordered by `(sheet, row)` with its formulas in column order: a column
-    /// move's plan walks these directly, listing each formula once with no reverse-index
-    /// collection and no sort of the whole plan. The chunked row table is already in row order.
-    pub(super) fn sorted_rows(&self) -> Vec<NodeRow<'_>> {
-        let mut out = Vec::new();
+    /// Walks every node row in `(sheet, row)` order with its formulas in column order, without
+    /// collecting a row list first: a column move's plan lists each formula once straight from
+    /// the chunked row table, with no reverse-index collection and no sort of the whole plan.
+    pub(super) fn for_each_row(&self, mut f: impl FnMut(usize, u32, &[(u32, Node)])) {
         for (sheet, rows) in self.sheets.iter().enumerate() {
             for (row, cols) in rows.rows() {
-                out.push(((sheet, row), &**cols));
+                #[cfg(test)]
+                PLAN_DIRECT_ROWS.with(|seen| seen.set(seen.get() + 1));
+                f(sheet, row, cols);
             }
         }
-        out
     }
 
     pub(super) fn take_where(&mut self, mut take: impl FnMut(Key) -> bool) -> Vec<(Key, Node)> {
