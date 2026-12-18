@@ -2767,3 +2767,20 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6499 tests run, 6499 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `d72108677` (0
 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
 relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 133. Drift origin/main ecf2ba809 merged into collab/integration (2026-12-18)
+
+Merged upstream `origin/main` `ecf2ba809` (+2 after `d72108677`, merged PR #5082:
+REGEXEXTRACT horizontal spill — multi-match results spill across a row instead of a column;
+`crates/functions/src/text.rs` +2/-2 including its test) into `collab/integration` with
+`git merge --no-ff`: commit `3a33d7d59`, first parent truth `5ad40658e`, no conflicts.
+
+- **Pins/CI.** `craft-live`/`craft-crdt` stay on `copoka/craft-libs@83724dbd`;
+  `Cargo.toml` and `Cargo.lock` untouched, `.github` unchanged (diff vs first
+  parent has no `.github` files).
+- **Gate.** `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`,
+  `CRAFT_FONTS_DIR`): all 10 steps passed (i18n-report, fmt, clippy, test,
+  doctest, assets, layers, wasm, parity 282/296, keytips).
+- **State.** `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain
+  `mergeable=true` (API); `.opencode/agents/gridcraft-envoy.md` refreshed for
+  the current phase and drift. Pushed to `fork:collab/integration`.
