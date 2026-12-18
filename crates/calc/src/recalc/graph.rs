@@ -54,6 +54,8 @@ thread_local! {
     static HEAP_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_NODE_DIRECT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INLINE_ROW_COLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCK_ROW_ROTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -157,6 +159,29 @@ pub(super) fn take_block_dep_maps() -> usize {
 #[cfg(test)]
 fn note_block_node_direct_insert() {
     BLOCK_NODE_DIRECT_INSERTS.with(|n| n.set(n.get() + 1));
+}
+
+/// Counts the edited sheet's formula rows a block column move patched while the row's columns
+/// still lived inline in the node map (no per-row heap list) and the rows whose window was rotated
+/// into its new column order instead of sorting the row's whole list.
+#[cfg(test)]
+pub(super) fn take_inline_row_cols() -> usize {
+    INLINE_ROW_COLS.with(|rows| rows.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_block_row_rotations() -> usize {
+    BLOCK_ROW_ROTATIONS.with(|rows| rows.replace(0))
+}
+
+#[cfg(test)]
+fn note_inline_row_cols() {
+    INLINE_ROW_COLS.with(|rows| rows.set(rows.get() + 1));
+}
+
+#[cfg(test)]
+fn note_block_row_rotation() {
+    BLOCK_ROW_ROTATIONS.with(|rows| rows.set(rows.get() + 1));
 }
 
 /// Precedent areas a formula usually keeps in hand: most formulas read one or two cells or ranges,
@@ -306,6 +331,131 @@ impl Block {
         }
         let (lo, hi) = self.span(range.start.col, range.end.col)?;
         Some(Area { sheet: edited, range: RangeRef { start: CellRef { col: lo, ..range.start }, end: CellRef { col: hi, ..range.end } } })
+    }
+}
+
+/// Formulas a node row usually holds: a sheet's row has a handful of formula columns, so up to
+/// four `(col, node)` pairs live in the row entry itself instead of a heap list the graph walk
+/// chases across memory.
+const INLINE_COLS: usize = 4;
+
+fn empty_row_items() -> [(u32, Node); INLINE_COLS] {
+    std::array::from_fn(|_| (0, Node::default()))
+}
+
+/// One formula row's `(col, node)` pairs in column order: up to [`INLINE_COLS`] inline, more in
+/// a vector.
+#[derive(Clone, Debug)]
+struct RowCols {
+    len: u8,
+    items: [(u32, Node); INLINE_COLS],
+    heap: Option<Vec<(u32, Node)>>,
+}
+
+impl Default for RowCols {
+    fn default() -> Self {
+        RowCols { len: 0, items: empty_row_items(), heap: None }
+    }
+}
+
+impl Deref for RowCols {
+    type Target = [(u32, Node)];
+    fn deref(&self) -> &[(u32, Node)] {
+        match &self.heap {
+            Some(cols) => cols,
+            None => &self.items[..usize::from(self.len)],
+        }
+    }
+}
+
+impl DerefMut for RowCols {
+    fn deref_mut(&mut self) -> &mut [(u32, Node)] {
+        match &mut self.heap {
+            Some(cols) => cols,
+            None => &mut self.items[..usize::from(self.len)],
+        }
+    }
+}
+
+impl RowCols {
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        self.heap.is_none()
+    }
+
+    fn get_col(&self, col: u32) -> Option<&Node> {
+        let cols: &[(u32, Node)] = self;
+        let i = cols.binary_search_by_key(&col, |&(c, _)| c).ok()?;
+        Some(&cols[i].1)
+    }
+
+    /// Stores `node` at `col`, returning whether the column was new to this row.
+    fn insert_col(&mut self, col: u32, node: Node) -> bool {
+        if let Some(cols) = &mut self.heap {
+            return match cols.binary_search_by_key(&col, |&(c, _)| c) {
+                Ok(i) => {
+                    cols[i].1 = node;
+                    false
+                }
+                Err(i) => {
+                    cols.insert(i, (col, node));
+                    true
+                }
+            };
+        }
+        let n = usize::from(self.len);
+        match self.items[..n].binary_search_by_key(&col, |&(c, _)| c) {
+            Ok(i) => {
+                self.items[i].1 = node;
+                false
+            }
+            Err(i) => {
+                if n < INLINE_COLS {
+                    self.items[n] = (col, node);
+                    for j in (i..n).rev() {
+                        self.items.swap(j, j + 1);
+                    }
+                    self.len = (n + 1) as u8;
+                    true
+                } else {
+                    let items = std::mem::replace(&mut self.items, empty_row_items());
+                    let mut cols: Vec<(u32, Node)> = items.into_iter().collect();
+                    cols.insert(i, (col, node));
+                    self.len = 0;
+                    self.heap = Some(cols);
+                    true
+                }
+            }
+        }
+    }
+
+    /// Takes the pair at `index` out of the row and returns it.
+    fn remove_at(&mut self, index: usize) -> (u32, Node) {
+        if let Some(cols) = &mut self.heap {
+            return cols.remove(index);
+        }
+        let n = usize::from(self.len);
+        for j in index..n - 1 {
+            self.items.swap(j, j + 1);
+        }
+        let removed = std::mem::take(&mut self.items[n - 1]);
+        self.len = (n - 1) as u8;
+        removed
+    }
+
+    /// Takes the column `col` out of the row.
+    fn remove_col(&mut self, col: u32) -> Option<Node> {
+        let cols: &[(u32, Node)] = self;
+        let i = cols.binary_search_by_key(&col, |&(c, _)| c).ok()?;
+        Some(self.remove_at(i).1)
+    }
+
+    fn into_vec(self) -> Vec<(u32, Node)> {
+        let RowCols { len, items, heap } = self;
+        match heap {
+            Some(cols) => cols,
+            None => items.into_iter().take(usize::from(len)).collect(),
+        }
     }
 }
 
@@ -619,13 +769,84 @@ pub(super) struct Node {
 /// column order.
 pub(super) type NodeRow<'a> = ((usize, u32), &'a [(u32, Node)]);
 
-/// The formula nodes, grouped by row: `(sheet, row)` → the row's formulas as `(col, node)` sorted
-/// by column. A column move keeps every row where it is and permutes the columns inside each row,
-/// so the whole node index follows the move without rehashing a node per formula: each row's
-/// short list maps its columns and is sorted again in place.
+/// Rows a sheet's node map keeps in one chunk pointer: the rows of a sheet live in dense chunks
+/// of [`ROW_CHUNK`] slots, so a row lookup is an index (no hash) and walking a sheet visits its
+/// rows in order without sorting, while a sparse sheet only allocates the chunks that hold a
+/// formula.
+const ROW_CHUNK: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+struct SheetRows {
+    chunks: Vec<Option<Box<[RowCols]>>>,
+}
+
+impl SheetRows {
+    fn chunk_of(&self, row: u32) -> Option<&[RowCols]> {
+        let chunk = row as usize / ROW_CHUNK;
+        self.chunks.get(chunk)?.as_deref()
+    }
+
+    fn get_row(&self, row: u32) -> Option<&RowCols> {
+        let cols = self.chunk_of(row)?.get(row as usize % ROW_CHUNK)?;
+        (!cols.is_empty()).then_some(cols)
+    }
+
+    fn get_row_mut(&mut self, row: u32) -> Option<&mut RowCols> {
+        let chunk = row as usize / ROW_CHUNK;
+        let cols = self.chunks.get_mut(chunk)?.as_deref_mut()?.get_mut(row as usize % ROW_CHUNK)?;
+        (!cols.is_empty()).then_some(cols)
+    }
+
+    fn slot(&mut self, row: u32) -> &mut RowCols {
+        let chunk = row as usize / ROW_CHUNK;
+        if chunk >= self.chunks.len() {
+            self.chunks.resize_with(chunk + 1, || None);
+        }
+        let chunk = self.chunks[chunk].get_or_insert_with(|| vec![RowCols::default(); ROW_CHUNK].into_boxed_slice());
+        &mut chunk[row as usize % ROW_CHUNK]
+    }
+
+    fn rows(&self) -> impl Iterator<Item = (u32, &RowCols)> + '_ {
+        self.chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(chunk_at, chunk)| {
+                let chunk = chunk.as_deref()?;
+                Some(
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(offset, cols)| (!cols.is_empty()).then_some(((chunk_at * ROW_CHUNK + offset) as u32, cols))),
+                )
+            })
+            .flatten()
+    }
+
+    fn rows_mut(&mut self) -> impl Iterator<Item = (u32, &mut RowCols)> + '_ {
+        self.chunks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(chunk_at, chunk)| {
+                let chunk = chunk.as_deref_mut()?;
+                Some(
+                    chunk
+                        .iter_mut()
+                        .enumerate()
+                        .filter_map(move |(offset, cols)| (!cols.is_empty()).then_some(((chunk_at * ROW_CHUNK + offset) as u32, cols))),
+                )
+            })
+            .flatten()
+    }
+}
+
+/// The formula nodes, grouped by sheet and row: `sheet` → chunked row table → the row's formulas
+/// as `(col, node)` sorted by column. A column move keeps every row where it is and permutes the
+/// columns inside each row, so the whole node index follows the move without rehashing a node per
+/// formula or sorting a sheet's rows: the edited sheet's rows are walked in row order and each
+/// row's short inline list maps its columns and rotates into its new column order in place.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Nodes {
-    rows: HashMap<(usize, u32), Vec<(u32, Node)>>,
+    sheets: Vec<SheetRows>,
     len: usize,
 }
 
@@ -640,9 +861,7 @@ impl Nodes {
 
     pub(super) fn get(&self, k: &Key) -> Option<&Node> {
         let (sheet, cell) = *k;
-        let cols = self.rows.get(&(sheet, cell.row))?;
-        let i = cols.binary_search_by_key(&cell.col, |&(col, _)| col).ok()?;
-        Some(&cols[i].1)
+        self.sheets.get(sheet)?.get_row(cell.row)?.get_col(cell.col)
     }
 
     pub(super) fn contains_key(&self, k: &Key) -> bool {
@@ -651,33 +870,31 @@ impl Nodes {
 
     pub(super) fn insert(&mut self, k: Key, node: Node) {
         let (sheet, cell) = k;
-        let cols = self.rows.entry((sheet, cell.row)).or_default();
-        match cols.binary_search_by_key(&cell.col, |&(col, _)| col) {
-            Ok(i) => cols[i].1 = node,
-            Err(i) => {
-                cols.insert(i, (cell.col, node));
-                self.len += 1;
-            }
+        if sheet >= self.sheets.len() {
+            self.sheets.resize_with(sheet + 1, SheetRows::default);
+        }
+        let cols = self.sheets[sheet].slot(cell.row);
+        if cols.insert_col(cell.col, node) {
+            self.len += 1;
         }
     }
 
     pub(super) fn remove(&mut self, k: &Key) -> Option<Node> {
         let (sheet, cell) = *k;
-        let cols = self.rows.get_mut(&(sheet, cell.row))?;
-        let i = cols.binary_search_by_key(&cell.col, |&(col, _)| col).ok()?;
-        let (_, node) = cols.remove(i);
-        if cols.is_empty() {
-            self.rows.remove(&(sheet, cell.row));
-        }
+        let rows = self.sheets.get_mut(sheet)?;
+        let cols = rows.get_row_mut(cell.row)?;
+        let node = cols.remove_col(cell.col)?;
         self.len -= 1;
         Some(node)
     }
 
     pub(super) fn all_keys(&self) -> Vec<Key> {
         let mut out = Vec::with_capacity(self.len);
-        for (&(sheet, row), cols) in &self.rows {
-            for &(col, _) in cols {
-                out.push((sheet, CellRef::new(row, col)));
+        for (sheet, rows) in self.sheets.iter().enumerate() {
+            for (row, cols) in rows.rows() {
+                for &(col, _) in cols.iter() {
+                    out.push((sheet, CellRef::new(row, col)));
+                }
             }
         }
         out
@@ -685,11 +902,13 @@ impl Nodes {
 
     pub(super) fn keys_where(&self, pred: impl Fn(Key, &Node) -> bool) -> Vec<Key> {
         let mut out = Vec::new();
-        for (&(sheet, row), cols) in &self.rows {
-            for (col, node) in cols {
-                let key = (sheet, CellRef::new(row, *col));
-                if pred(key, node) {
-                    out.push(key);
+        for (sheet, rows) in self.sheets.iter().enumerate() {
+            for (row, cols) in rows.rows() {
+                for (col, node) in cols.iter() {
+                    let key = (sheet, CellRef::new(row, *col));
+                    if pred(key, node) {
+                        out.push(key);
+                    }
                 }
             }
         }
@@ -697,53 +916,60 @@ impl Nodes {
     }
 
     pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(Key, &mut Node)) {
-        for (&(sheet, row), cols) in self.rows.iter_mut() {
-            for (col, node) in cols.iter_mut() {
-                f((sheet, CellRef::new(row, *col)), node);
+        for (sheet, rows) in self.sheets.iter_mut().enumerate() {
+            for (row, cols) in rows.rows_mut() {
+                for (col, node) in cols.iter_mut() {
+                    f((sheet, CellRef::new(row, *col)), node);
+                }
             }
         }
     }
 
     /// Every node row ordered by `(sheet, row)` with its formulas in column order: a column
     /// move's plan walks these directly, listing each formula once with no reverse-index
-    /// collection and no sort of the whole plan.
+    /// collection and no sort of the whole plan. The chunked row table is already in row order.
     pub(super) fn sorted_rows(&self) -> Vec<NodeRow<'_>> {
-        let mut rows: Vec<NodeRow<'_>> = self.rows.iter().map(|(&key, cols)| (key, cols.as_slice())).collect();
-        rows.sort_unstable_by_key(|&(key, _)| key);
-        rows
+        let mut out = Vec::new();
+        for (sheet, rows) in self.sheets.iter().enumerate() {
+            for (row, cols) in rows.rows() {
+                out.push(((sheet, row), &**cols));
+            }
+        }
+        out
     }
 
     pub(super) fn take_where(&mut self, mut take: impl FnMut(Key) -> bool) -> Vec<(Key, Node)> {
         let mut out = Vec::new();
-        let mut empty: Vec<(usize, u32)> = Vec::new();
-        for (&(sheet, row), cols) in self.rows.iter_mut() {
-            let mut i = 0;
-            while i < cols.len() {
-                let col = cols[i].0;
-                let key = (sheet, CellRef::new(row, col));
-                if take(key) {
-                    let (_, node) = cols.remove(i);
-                    out.push((key, node));
-                    self.len -= 1;
-                } else {
-                    i += 1;
+        for (sheet, rows) in self.sheets.iter_mut().enumerate() {
+            for (row, cols) in rows.rows_mut() {
+                let mut i = 0;
+                while i < cols.len() {
+                    let col = cols[i].0;
+                    let key = (sheet, CellRef::new(row, col));
+                    if take(key) {
+                        let (_, node) = cols.remove_at(i);
+                        out.push((key, node));
+                        self.len -= 1;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-            if cols.is_empty() {
-                empty.push((sheet, row));
-            }
-        }
-        for key in empty {
-            self.rows.remove(&key);
         }
         out
     }
 
     pub(super) fn into_entries(self) -> Vec<(Key, Node)> {
         let mut out = Vec::with_capacity(self.len);
-        for ((sheet, row), cols) in self.rows {
-            for (col, node) in cols {
-                out.push(((sheet, CellRef::new(row, col)), node));
+        for (sheet, rows) in self.sheets.into_iter().enumerate() {
+            for (chunk_at, chunk) in rows.chunks.into_iter().enumerate() {
+                let Some(chunk) = chunk else { continue };
+                for (offset, cols) in chunk.into_vec().into_iter().enumerate() {
+                    let row = (chunk_at * ROW_CHUNK + offset) as u32;
+                    for (col, node) in cols.into_vec() {
+                        out.push(((sheet, CellRef::new(row, col)), node));
+                    }
+                }
             }
         }
         out
@@ -1758,108 +1984,131 @@ impl Graph {
         let block = Block::new(from, count, to);
         let mut again: Vec<(Key, Vec<Area>)> = Vec::new();
         let mut removed = 0usize;
-        for (&(sheet, row), cols) in self.nodes.rows.iter_mut() {
-            if sheet != edited_sheet || cols.is_empty() {
-                continue;
-            }
-            let mut i = 0;
-            let mut row_changed = false;
-            while i < cols.len() {
-                let col = cols[i].0;
-                let new_col = block.col(col);
-                if new_col != col {
-                    let key = (sheet, CellRef::new(row, new_col));
-                    let mut bad = false;
-                    {
-                        let node = &mut cols[i].1;
-                        #[cfg(test)]
-                        if node.areas.is_inline() {
-                            note_inline_area_map();
-                        }
-                        for area in node.areas.iter_mut() {
-                            match block.area(*area, edited_sheet) {
-                                Some(mapped) => {
-                                    if mapped.sheet == edited_sheet {
-                                        let slot = edited_end.get_or_insert((0, 0));
-                                        slot.0 = slot.0.max(mapped.range.end.row);
-                                        slot.1 = slot.1.max(mapped.range.end.col);
+        {
+            let rows = self.nodes.sheets.get_mut(edited_sheet)?;
+            // The mapped columns inside the window (`lo..far`) are two ascending segments swapped:
+            // the split is the column where the second segment starts in old coordinates.
+            let split_col = if to > from { block.end } else { block.from };
+            for (row, cols) in rows.rows_mut() {
+                #[cfg(test)]
+                if cols.is_inline() {
+                    note_inline_row_cols();
+                }
+                let mut i = 0;
+                let mut row_changed = false;
+                while i < cols.len() {
+                    let col = cols[i].0;
+                    let new_col = block.col(col);
+                    if new_col != col {
+                        let key = (edited_sheet, CellRef::new(row, new_col));
+                        let mut bad = false;
+                        {
+                            let node = &mut cols[i].1;
+                            #[cfg(test)]
+                            if node.areas.is_inline() {
+                                note_inline_area_map();
+                            }
+                            for area in node.areas.iter_mut() {
+                                match block.area(*area, edited_sheet) {
+                                    Some(mapped) => {
+                                        if mapped.sheet == edited_sheet {
+                                            let slot = edited_end.get_or_insert((0, 0));
+                                            slot.0 = slot.0.max(mapped.range.end.row);
+                                            slot.1 = slot.1.max(mapped.range.end.col);
+                                        }
+                                        *area = mapped;
                                     }
-                                    *area = mapped;
+                                    None => {
+                                        bad = true;
+                                        break;
+                                    }
                                 }
-                                None => {
-                                    bad = true;
+                            }
+                        }
+                        if bad {
+                            dropped.insert((edited_sheet, CellRef::new(row, col)));
+                            moved.rederive.push(key);
+                            cols.remove_at(i);
+                            removed += 1;
+                            continue;
+                        }
+                        #[cfg(test)]
+                        note_block_node_direct_insert();
+                        row_changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    // A node whose key stayed can still read the edited sheet (a formula outside the
+                    // window reading a moved column): its areas on it move too. An area crossing the
+                    // block's edge sends the node back for resolution from the workbook.
+                    let node = &cols[i].1;
+                    let mut boundary = false;
+                    let mut intersects = false;
+                    if node.areas.len() == 1 {
+                        let area = node.areas[0];
+                        intersects = area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far;
+                        boundary = intersects
+                            && area.range.start.col != area.range.end.col
+                            && block.span(area.range.start.col, area.range.end.col).is_none();
+                    } else {
+                        for area in node.areas.iter() {
+                            if area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far {
+                                intersects = true;
+                                if area.range.start.col != area.range.end.col && block.span(area.range.start.col, area.range.end.col).is_none() {
+                                    boundary = true;
                                     break;
                                 }
                             }
                         }
                     }
-                    if bad {
-                        dropped.insert((sheet, CellRef::new(row, col)));
-                        moved.rederive.push(key);
-                        cols.remove(i);
+                    if boundary {
+                        let key = (edited_sheet, CellRef::new(row, col));
+                        let areas = cols[i].1.areas.to_vec();
+                        again.push((key, areas));
+                        cols.remove_at(i);
                         removed += 1;
                         continue;
                     }
-                    #[cfg(test)]
-                    note_block_node_direct_insert();
-                    cols[i].0 = new_col;
-                    row_changed = true;
-                    i += 1;
-                    continue;
-                }
-                // A node whose key stayed can still read the edited sheet (a formula outside the
-                // window reading a moved column): its areas on it move too. An area crossing the
-                // block's edge sends the node back for resolution from the workbook.
-                let node = &cols[i].1;
-                let mut boundary = false;
-                let mut intersects = false;
-                if node.areas.len() == 1 {
-                    let area = node.areas[0];
-                    intersects = area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far;
-                    boundary =
-                        intersects && area.range.start.col != area.range.end.col && block.span(area.range.start.col, area.range.end.col).is_none();
-                } else {
-                    for area in node.areas.iter() {
-                        if area.sheet == edited_sheet && area.range.end.col >= block.lo && area.range.start.col < block.far {
-                            intersects = true;
-                            if area.range.start.col != area.range.end.col && block.span(area.range.start.col, area.range.end.col).is_none() {
-                                boundary = true;
-                                break;
+                    if intersects {
+                        let node = &mut cols[i].1;
+                        for area in node.areas.iter_mut() {
+                            if area.sheet != edited_sheet {
+                                continue;
+                            }
+                            if let Some(mapped) = block.area(*area, edited_sheet) {
+                                let slot = edited_end.get_or_insert((0, 0));
+                                slot.0 = slot.0.max(mapped.range.end.row);
+                                slot.1 = slot.1.max(mapped.range.end.col);
+                                *area = mapped;
                             }
                         }
                     }
+                    i += 1;
                 }
-                if boundary {
-                    let key = (sheet, CellRef::new(row, col));
-                    let areas = cols[i].1.areas.to_vec();
-                    again.push((key, areas));
-                    cols.remove(i);
-                    removed += 1;
-                    continue;
-                }
-                if intersects {
-                    let node = &mut cols[i].1;
-                    for area in node.areas.iter_mut() {
-                        if area.sheet != edited_sheet {
-                            continue;
-                        }
-                        if let Some(mapped) = block.area(*area, edited_sheet) {
-                            let slot = edited_end.get_or_insert((0, 0));
-                            slot.0 = slot.0.max(mapped.range.end.row);
-                            slot.1 = slot.1.max(mapped.range.end.col);
-                            *area = mapped;
+                if row_changed {
+                    // The row stayed sorted by its old columns while the nodes were mapped; the
+                    // window's two segments swap, which a rotation restores in place, then the
+                    // window's keys take their new columns. No sort of the row's nodes.
+                    let start = cols.partition_point(|&(col, _)| col < block.lo);
+                    let end = cols.partition_point(|&(col, _)| col < block.far);
+                    if cols.len() > 1 {
+                        let split = cols.partition_point(|&(col, _)| col < split_col);
+                        let first = split.clamp(start, end) - start;
+                        if first > 0 && first < end - start {
+                            cols[start..end].rotate_left(first);
+                            #[cfg(test)]
+                            note_block_row_rotation();
                         }
                     }
+                    for pair in cols[start..end].iter_mut() {
+                        let old = pair.0;
+                        pair.0 = block.col(old);
+                    }
                 }
-                i += 1;
-            }
-            if row_changed && cols.len() > 1 {
-                cols.sort_unstable_by_key(|&(col, _)| col);
             }
         }
         if removed > 0 {
             self.nodes.len -= removed;
-            self.nodes.rows.retain(|_, cols| !cols.is_empty());
         }
         for (k, areas) in again {
             self.unindex(k, &areas);

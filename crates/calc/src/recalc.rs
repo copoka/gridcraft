@@ -1809,13 +1809,17 @@ pub(crate) mod tests {
     /// The counters a column move's graph patch reports: moved nodes whose first two precedent
     /// areas were mapped in the node itself, dependent rows remapped in place, and rows with more
     /// than two readers that kept the set walk.
-    fn assert_column_move_keeps_rows_inline(inline_areas: usize, inline_deps: usize, heap_deps: usize) {
+    fn assert_column_move_keeps_rows_inline(inline_areas: usize, inline_deps: usize, heap_deps: usize, inline_rows: usize) {
         assert!(
             inline_areas > 0,
             "a column move maps the moved nodes' first two precedent areas in the node itself instead of chasing a heap allocation"
         );
         assert!(inline_deps > 0, "a column move remaps one- and two-key dependent rows in place instead of rebuilding a hash set per row");
         assert!(heap_deps >= 1, "a row with more than two readers keeps the set remap");
+        assert!(
+            inline_rows > 0,
+            "the column move patches the edited sheet's rows in place in the node map, keeping their short formula lists inline"
+        );
     }
 
     /// recalculation gives, the keys move where the cells went, and a precedent that crosses the
@@ -1916,6 +1920,8 @@ pub(crate) mod tests {
         super::graph::take_heap_dep_maps();
         super::graph::take_block_node_direct_inserts();
         super::graph::take_block_dep_maps();
+        super::graph::take_inline_row_cols();
+        super::graph::take_block_row_rotations();
         assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
         assert!(super::graph::take_block_dep_maps() > 0, "a column move remaps each precedent column's dependent rows as one contiguous block walk");
         assert_eq!(
@@ -1932,12 +1938,14 @@ pub(crate) mod tests {
             super::graph::take_inline_area_maps(),
             super::graph::take_inline_dep_maps(),
             super::graph::take_heap_dep_maps(),
+            super::graph::take_inline_row_cols(),
         );
         assert_eq!(
             super::graph::take_block_node_direct_inserts(),
             1,
             "the moved formula node goes straight back into the node map from the extraction, without a staging list"
         );
+        let _ = super::graph::take_block_row_rotations();
         let mut whole = moved.clone();
         Calc::new().recalc_all(&mut whole);
         assert_eq!(all_values(&moved), all_values(&whole), "the column move leaves what a whole recalculation gives");
@@ -1955,6 +1963,71 @@ pub(crate) mod tests {
         moved.sheet_mut(0).expect("Data").cells.set(at("C1"), Cell::value(Value::Number(7.0)));
         calc.cells_changed(&mut moved, &[(0, at("C1"))]);
         assert_eq!(value(&moved, "G3"), Some(Value::Number(7.0)), "a formula whose key stayed still reads the moved cell");
+    }
+
+    /// A row holding formulas in both segments of a column move's window finds its columns in the
+    /// new order: the window rotates into place instead of sorting the row's nodes, and the row
+    /// still answers an edit through the moved reverse index after the move.
+    #[test]
+    fn a_column_move_rotates_a_dense_formula_row_into_order() {
+        use super::Edit;
+        use gridcraft_formula::adjust::{Axis, Edit as Rewrite};
+        use std::sync::Arc;
+
+        let at = |s: &str| CellRef::parse(s).unwrap();
+        let mut wb = Workbook::new();
+        wb.sheets[0] = Arc::new(gridcraft_model::Sheet::new("Data"));
+        let sheet = wb.sheet_mut(0).expect("Data");
+        for col in 0..8u32 {
+            sheet.cells.set(CellRef::new(0, col), Cell::value(Value::Number(f64::from(col + 1))));
+        }
+        // Seven formulas on one row: two in the moved block (B:C) and five in the displaced
+        // columns (D:G), so the row's window has both segments and the row outgrows the inline
+        // list into the heap form; H stays outside the window.
+        for (col, formula) in [(1, "=A1"), (2, "=B1"), (3, "=C1"), (4, "=D1"), (5, "=E1"), (6, "=F1"), (7, "=G1")] {
+            sheet.cells.set(CellRef::new(1, col), Cell::formula(Formula::new(formula)));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+
+        let (from, count, before) = (1u32, 2u32, 5u32);
+        let final_start = before - count;
+        let source = RangeRef::cols(from, from + count - 1);
+        let mut moved = wb.clone();
+        moved.sheet_mut(0).expect("Data").cells.shift_cols(before, i64::from(count));
+        let cells = moved.sheet_mut(0).expect("Data").take_cells(source);
+        {
+            let sheet = moved.sheet_mut(0).expect("Data");
+            for (cell, value) in cells {
+                sheet.cells.set(CellRef::new(cell.row, before + (cell.col - from)), value);
+            }
+        }
+        moved.sheet_mut(0).expect("Data").cells.shift_cols(from + count, -i64::from(count));
+        let edits = [
+            Rewrite::Insert { axis: Axis::Cols, at: before, count },
+            Rewrite::Move { from: source, to_row: 0, to_col: before },
+            Rewrite::Delete { axis: Axis::Cols, at: from, count },
+        ];
+        moved.rewrite_refs_many("Data", &edits).expect("the rewrite");
+        super::graph::take_block_row_rotations();
+        assert!(calc.restructure(&mut moved, Edit::MoveColumns { sheet: 0, from, count, to: final_start }), "the graph follows a column move");
+        assert!(
+            super::graph::take_block_row_rotations() > 0,
+            "a moved row's window rotates into its new column order instead of sorting the row's nodes"
+        );
+        let mut whole = moved.clone();
+        Calc::new().recalc_all(&mut whole);
+        assert_eq!(all_values(&moved), all_values(&whole), "the column move leaves what a whole recalculation gives");
+        // The moved block (B, C) lands at D:E; the displaced columns land at B:C and F; G, H stay.
+        for cell in ["B2", "C2", "D2", "E2", "F2", "G2", "H2"] {
+            let formula = moved.sheet(0).and_then(|s| s.cell(at(cell))).and_then(|c| c.formula.clone());
+            assert!(formula.is_some(), "{cell} still holds its formula");
+        }
+        // A1's reader moved with its formula from B2 to D2.
+        assert_eq!(moved.sheet(0).expect("Data").value(at("D2")), Value::Number(1.0), "the formula follows its library after the row rotated");
+        moved.sheet_mut(0).expect("Data").cells.set(at("A1"), Cell::value(Value::Number(42.0)));
+        calc.cells_changed(&mut moved, &[(0, at("A1"))]);
+        assert_eq!(moved.sheet(0).expect("Data").value(at("D2")), Value::Number(42.0), "a moved formula reads the edited cell after the row rotated");
     }
 
     /// A sheet move re-indexes the graph's sheets: the same cells under their new sheet numbers
