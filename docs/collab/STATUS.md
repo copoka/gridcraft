@@ -2940,3 +2940,21 @@ relay and `.github` untouched. Pushed to `fork:collab/integration`.
 - `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) kept mergeable; pushed to `fork:collab/integration`.
 - Next: remaining RFC-0020 residuals (cell window and row fit at 80 000 formulas) and the external
   re-pin on the merged `craft-libs`.
+
+## 140. Drift `origin/main` `22f129173` (+35, print page range #3016, Get Data split files #1956, table filter append #4768) merged (2026-12-21)
+
+- Merge `22f129173` into `collab/integration` as `cd99007b4` (`git merge --no-ff`); merge-tree was
+  clean before the merge and the merge had no conflicts. 32 files, +1106/-88: print page range in
+  File › Print and Export as PDF (`engine::cmd::print`, `ui-egui` backstage print, native print
+  tests), Get Data (Text/CSV) imports into a new sheet through the split files (#1956), table
+  filter search appends to the active selection (#4768), plus docs and UI-parity updates. Pins
+  (`craft-live`/`craft-crdt` `83724dbd`) and `.github` untouched; `Cargo.lock` picked up the
+  upstream `craft-pages`/`craft-text` (storytold `craft-libs` `d525cf04`) entries only.
+- Gate: `cargo xtask ci` on `agents` (`umask 022`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=4`,
+  `CRAFT_FONTS_DIR=$HOME/craft-fonts`): 10/10 steps passed (i18n-report, fmt, clippy, test,
+  doctest, assets, layers, wasm, parity 282/296, keytips), 6627 tests run, 6627 passed, 0 failed,
+  5 skipped.
+- `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) kept `mergeable=true` (API); pushed to
+  `fork:collab/integration`.
+- Next: remaining RFC-0020 residuals (the 80 000-formula column-move command: undo snapshot band
+  copy and row fit) and the external re-pin on the merged `craft-libs` (`#8139`/`#8201`).
