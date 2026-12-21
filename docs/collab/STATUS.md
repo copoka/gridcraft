@@ -2871,3 +2871,31 @@ arena was reverted; no formula arena landed.
 - **Next.** Remaining at 80 000 formulas: the cell window (~2 ms) and the row fit (~5 ms); external item stays
   the re-pin on the merged `craft-libs`.
 Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps, 6578 tests run, 6578 passed, 0 failed, 5 skipped, parity 282/296. Drift `origin/main` `d0486cfde` (+5: #5597 merge, #5555 empty XLSX placeholders and Draft page quality) merged as `e24bb358b`; pins/Cargo/`.github` untouched. `origin/main` `d0486cfde` (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
+## 137. Row fitting walks plain rows in one batch, and the column move reports only its block's cells (2026-12-21)
+
+At 80 000 formulas (20 000 rows) the column move paid two residuals: the row fit checked all
+20 000 changed rows one by one (`fit_row_height`: a tree lookup and plain scan per row, 5.3 ms),
+and the cell window built pairs for all seven moved columns while the command marks only the
+moved block (3.0 ms in the command profile; 2.0 ms direct).
+- **Changed.** `CellStore` keeps a derived non-default-style count (`styled`, shifted with
+  `set`/`remove`/`take_rows`/`put_rows`/`update` like `python`/`arrays`); `rows_all` checks the
+  plain predicate for sorted rows in one band/row walk, with inline rows read as a packed slice.
+  `fit_row_heights` clears stored auto sizes and calls `fit_row_height` only for non-plain rows;
+  a sheet whose cells all use a plain default style and stores no row heights skips the scan.
+  `CellStore::move_cols_reporting` filters reported pairs by source column (the permutation is
+  whole), and `sheet.moveColumns` asks only for its block, reserving `touched` up front.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas): the command **16.2 -> 10.2 ms**
+  against ~320–350 ms wholesale; row fit **5.35 -> 0.34 ms**; the command's cell-window phase
+  **3.0 -> 2.3 ms** (direct `move_cols` 2.0 -> 1.9 ms; the band copy for the undo snapshot
+  dominates what remains); plan 1.2 -> 1.1, rewrite 2.0, first read 0.8 unchanged.
+- **Correctness.** New model tests `rows_all_walks_bands_and_packed_or_heap_rows`,
+  `move_cols_reporting_narrows_the_pairs_not_the_permutation` (dense and sparse) and styled in
+  `derived_counts_follow_the_cells`; formula/calc/model/xlsx, `app_line_rewrite` (conformance,
+  `.xlsx` commit, three-steps oracle), `row_autofit`/`wrap_row_height` and sequence fuzz green.
+- **Drift.** `origin/main` `2ab6feca1` (+3: PR #5614 and two what-if scenario fixes) merged as
+  `cdf45a56b`; no conflicts, `.github`/pins/`Cargo` untouched.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6582 tests run, 6582 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `2ab6feca1` (0
+behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched. Pushed to `fork:collab/integration`.

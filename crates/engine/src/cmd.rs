@@ -495,7 +495,13 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     fit_rows.dedup();
     let mut sweep: Option<(usize, MergeSweep)> = None;
     let mut left = MERGE_FIT_WORK;
-    for (si, row) in fit_rows {
+    let mut start = 0;
+    while start < fit_rows.len() {
+        let si = fit_rows[start].0;
+        let mut end = start + 1;
+        while end < fit_rows.len() && fit_rows[end].0 == si {
+            end += 1;
+        }
         if sweep.as_ref().is_none_or(|(at, _)| *at != si) {
             if let Some((_, old)) = &sweep {
                 left = old.left();
@@ -503,8 +509,10 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
             sweep = Some((si, MergeSweep::new(left)));
         }
         if let Some((_, sw)) = sweep.as_mut() {
-            fit_row_height(&mut wb, si, row, sw);
+            let rows: Vec<u32> = fit_rows[start..end].iter().map(|&(_, row)| row).collect();
+            fit_row_heights(&mut wb, si, &rows, sw);
         }
+        start = end;
     }
     if let Some(t0) = t0 {
         eprintln!("commit: + rows {:?}", since(t0));
@@ -1001,6 +1009,60 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
     e.size = if (need - default).abs() < 0.5 { None } else { Some(need) };
     if *e == gridcraft_model::LineInfo::default() {
         shm.rows.remove(&row);
+    }
+}
+
+/// Fits the sorted unique `rows` of one sheet: rows whose cells all use a small, unwrapped
+/// style keep the default height (clearing a stored automatic size), rows with a custom height
+/// keep it, and the rest go through [`fit_row_height`]. The plain check walks the store's bands
+/// and row trees once for the whole set, instead of a tree lookup per row.
+fn fit_row_heights(wb: &mut Workbook, si: usize, rows: &[u32], sweep: &mut MergeSweep) {
+    if sweep.left() == 0 || rows.is_empty() {
+        return;
+    }
+    let (plain_flags, any_stored) = match wb.sheet(si) {
+        Some(sh) => {
+            let styles = &wb.styles;
+            let style_plain: Vec<bool> = styles.iter().map(|(_, st)| st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap).collect();
+            let default_plain = style_plain.first().copied().unwrap_or(true);
+            let any_stored = !sh.rows.is_empty();
+            if sh.cells.styled_cells() == Some(0) && default_plain {
+                if !any_stored {
+                    return;
+                }
+                (None, any_stored)
+            } else {
+                let fallback = default_plain;
+                let plain = sh.cells.rows_all(rows, |cell| style_plain.get(cell.style.0 as usize).copied().unwrap_or(fallback));
+                (Some(plain), any_stored)
+            }
+        }
+        None => return,
+    };
+    for (k, &row) in rows.iter().enumerate() {
+        if sweep.left() == 0 {
+            return;
+        }
+        let plain = plain_flags.as_ref().is_none_or(|flags| flags[k]);
+        if !plain {
+            fit_row_height(wb, si, row, sweep);
+            continue;
+        }
+        if !any_stored {
+            continue;
+        }
+        if wb.sheet(si).and_then(|sh| sh.rows.get(&row)).is_some_and(|i| i.custom) {
+            continue;
+        }
+        if let Some(shm) = wb.sheet_mut(si)
+            && shm.rows.get(&row).is_some_and(|i| i.size.is_some())
+            && let Some(e) = shm.rows.get_mut(&row)
+        {
+            e.size = None;
+            if *e == gridcraft_model::LineInfo::default() {
+                shm.rows.remove(&row);
+            }
+        }
     }
 }
 

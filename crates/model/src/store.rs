@@ -859,6 +859,17 @@ impl<'a> IntoIterator for &'a RowCols {
 }
 
 impl RowCols {
+    /// Whether every cell of this row satisfies `f`.
+    #[inline]
+    fn cells_all(&self, mut f: impl FnMut(&Cell) -> bool) -> bool {
+        match self {
+            RowCols::Inline { len, cells } => cells[..*len as usize].iter().all(|slot| match slot {
+                Some((_, cell)) => f(cell),
+                None => true,
+            }),
+            RowCols::Heap(map) => map.values().all(f),
+        }
+    }
     fn new() -> Self {
         RowCols::default()
     }
@@ -1145,6 +1156,9 @@ pub struct CellStore {
     /// Formulas that are legacy array anchors; `None` like [`CellStore::python`].
     #[serde(skip)]
     arrays: Option<usize>,
+    /// Cells whose style is not the default; `None` like [`CellStore::python`].
+    #[serde(skip)]
+    styled: Option<usize>,
 }
 
 /// Counts are derived state: a store compares by what it holds, not by whether it knows the counts.
@@ -1155,10 +1169,10 @@ impl PartialEq for CellStore {
 }
 
 /// What a store's derived counts remember of one cell.
-type Counts = (bool, bool);
+type Counts = (bool, bool, bool);
 
 fn cell_counts(cell: &Cell) -> Counts {
-    (cell.py.is_some(), cell.formula.as_ref().is_some_and(|formula| formula.array.is_some()))
+    (cell.py.is_some(), cell.formula.as_ref().is_some_and(|formula| formula.array.is_some()), cell.style != crate::StyleId::DEFAULT)
 }
 
 /// What one column move's window did, summed across workers before the store records it: dense
@@ -1189,6 +1203,7 @@ fn move_band_cols(
     width: usize,
     cycles: &[Vec<usize>],
     moved: &[(u32, u32)],
+    report: (u32, u32),
     pairs: &mut Vec<(CellRef, CellRef)>,
     stats: &mut MoveColsStats,
 ) {
@@ -1279,7 +1294,7 @@ fn move_band_cols(
         scratch.extend(cols.extract_if(c0..=c1, |_, _| true));
         for (col, cell) in scratch.drain(..) {
             let to_col = block_col(col, from, end, count, to);
-            if to_col != col {
+            if to_col != col && report.0 <= col && col <= report.1 {
                 pairs.push((CellRef::new(*row, col), CellRef::new(*row, to_col)));
             }
             // As `put_rows` did: a blank cell clears its destination instead of landing.
@@ -1405,6 +1420,7 @@ struct ColMoveSpec {
     width: usize,
     cycles: Vec<Vec<usize>>,
     moved: Vec<(u32, u32)>,
+    report: (u32, u32),
 }
 
 /// Runs one job per chunk of touched bands on the parked pool (up to sixteen workers, never on
@@ -1421,6 +1437,7 @@ fn move_cols_jobs(
     width: usize,
     cycles: &[Vec<usize>],
     moved: &[(u32, u32)],
+    report: (u32, u32),
     parallel: bool,
 ) -> MoveColsDone {
     #[cfg(target_arch = "wasm32")]
@@ -1432,7 +1449,7 @@ fn move_cols_jobs(
         let mut stats = MoveColsStats::default();
         for (_, band) in jobs.iter_mut() {
             let band = Arc::make_mut(band);
-            move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
+            move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, report, &mut pairs, &mut stats);
         }
         stats.slack = pairs.capacity().saturating_sub(pairs.len());
         (pairs, stats, jobs)
@@ -1446,7 +1463,7 @@ fn move_cols_jobs(
             let mut stats = MoveColsStats::default();
             for (_, band) in jobs.iter_mut() {
                 let band = Arc::make_mut(band);
-                move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, &mut pairs, &mut stats);
+                move_band_cols(band, from, count, to, c0, c1, width, cycles, moved, report, &mut pairs, &mut stats);
             }
             stats.slack = pairs.capacity().saturating_sub(pairs.len());
             return (pairs, stats, jobs);
@@ -1463,7 +1480,7 @@ fn move_cols_jobs(
         }
         let dispatched = chunks.len();
         record_move_cols_chunks(dispatched);
-        let spec = Arc::new(ColMoveSpec { from, count, to, c0, c1, width, cycles: cycles.to_vec(), moved: moved.to_vec() });
+        let spec = Arc::new(ColMoveSpec { from, count, to, c0, c1, width, cycles: cycles.to_vec(), moved: moved.to_vec(), report });
         type ChunkDone = (usize, Vec<(CellRef, CellRef)>, MoveColsStats, Vec<MovedBand>);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<ChunkDone>();
         let mut boxes: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(dispatched);
@@ -1487,6 +1504,7 @@ fn move_cols_jobs(
                         spec.width,
                         &spec.cycles,
                         &spec.moved,
+                        spec.report,
                         &mut pairs,
                         &mut stats,
                     );
@@ -1518,7 +1536,7 @@ fn move_cols_jobs(
 
 impl CellStore {
     pub fn new() -> Self {
-        Self { python: Some(0), arrays: Some(0), ..Self::default() }
+        Self { python: Some(0), arrays: Some(0), styled: Some(0), ..Self::default() }
     }
     pub fn len(&self) -> usize {
         self.len
@@ -1532,16 +1550,23 @@ impl CellStore {
     pub fn array_formulas(&self) -> Option<usize> {
         self.arrays
     }
-    /// Counts both derived numbers, reusing the cached ones, and remembers them.
-    fn recount(&mut self) -> (usize, usize) {
-        let mut counts = (0, 0);
+    /// Cells using a style other than the default, when the store knows; see
+    /// [`CellStore::python_cells`].
+    pub fn styled_cells(&self) -> Option<usize> {
+        self.styled
+    }
+    /// Counts the derived numbers, reusing the cached ones, and remembers them.
+    fn recount(&mut self) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
         for (_, cell) in self.iter() {
-            let (py, array) = cell_counts(cell);
+            let (py, array, styled) = cell_counts(cell);
             counts.0 += usize::from(py);
             counts.1 += usize::from(array);
+            counts.2 += usize::from(styled);
         }
         self.python = Some(counts.0);
         self.arrays = Some(counts.1);
+        self.styled = Some(counts.2);
         counts
     }
     /// Cells holding Python code, counting once when an in-place edit left the count unknown.
@@ -1558,15 +1583,25 @@ impl CellStore {
             None => self.recount().1,
         }
     }
+    /// Cells using a non-default style, counting once when needed.
+    pub fn count_styled_cells(&mut self) -> usize {
+        match self.styled {
+            Some(n) => n,
+            None => self.recount().2,
+        }
+    }
     /// Moves the cached counts by one cell: `remove` takes its counts out, `add` puts them in.
     fn shift_counts(&mut self, counts: Option<Counts>, add: bool) {
-        let Some((py, array)) = counts else { return };
+        let Some((py, array, styled)) = counts else { return };
         let step = |known: Option<usize>| known.map(|n| if add { n + 1 } else { n.saturating_sub(1) });
         if py {
             self.python = step(self.python);
         }
         if array {
             self.arrays = step(self.arrays);
+        }
+        if styled {
+            self.styled = step(self.styled);
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -1580,6 +1615,7 @@ impl CellStore {
     pub fn get_mut(&mut self, c: CellRef) -> Option<&mut Cell> {
         self.python = None;
         self.arrays = None;
+        self.styled = None;
         self.value_mut(c)
     }
     /// Mutable access for a writer that only changes a stored cell's cached value: the cell's kind
@@ -1807,6 +1843,43 @@ impl CellStore {
     pub fn row(&self, row: u32, c0: u32, c1: u32) -> impl Iterator<Item = (u32, &Cell)> + '_ {
         self.bands.get(&(row / BAND)).and_then(|b| b.rows.get(&row)).into_iter().flat_map(move |cols| cols.range(c0..=c1).map(|(c, cell)| (*c, cell)))
     }
+    /// For each row in `rows` (ascending and unique), whether every stored cell of that row
+    /// satisfies `plain` (`true` for a row the store holds no cell in). Walks each band's row
+    /// tree once in order instead of looking every row up from the band tree on its own.
+    pub fn rows_all(&self, rows: &[u32], mut plain: impl FnMut(&Cell) -> bool) -> Vec<bool> {
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]), "rows are ascending and unique");
+        let mut all = vec![true; rows.len()];
+        let mut i = 0;
+        while i < rows.len() {
+            let band_key = rows[i] / BAND;
+            let mut j = i + 1;
+            while j < rows.len() && rows[j] / BAND == band_key {
+                j += 1;
+            }
+            if let Some(band) = self.bands.get(&band_key) {
+                let mut entries = band.rows.range(rows[i]..);
+                let mut current = entries.next();
+                for k in i..j {
+                    let row = rows[k];
+                    loop {
+                        match current {
+                            Some((&r, _)) if r < row => current = entries.next(),
+                            Some((&r, cols)) if r == row => {
+                                if !cols.cells_all(&mut plain) {
+                                    all[k] = false;
+                                }
+                                current = entries.next();
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        all
+    }
     /// Smallest range containing every stored cell, `None` when empty.
     pub fn used_range(&self) -> Option<RangeRef> {
         let first_band = self.bands.values().next()?;
@@ -1999,6 +2072,13 @@ impl CellStore {
     /// is, blank or not: the three steps re-stored every cell right of the window, which dropped
     /// the blank ones there.
     pub fn move_cols(&mut self, from: u32, count: u32, to: u32) -> Vec<(CellRef, CellRef)> {
+        self.move_cols_reporting(from, count, to, 0..=u32::MAX)
+    }
+    /// [`CellStore::move_cols`] that reports only moved cells whose source column lies in
+    /// `report`; the permutation is the same either way. The command marks only the moved block's
+    /// cells as touched, so reporting the displaced columns would build pairs it discards.
+    pub fn move_cols_reporting(&mut self, from: u32, count: u32, to: u32, report: std::ops::RangeInclusive<u32>) -> Vec<(CellRef, CellRef)> {
+        let report = (*report.start(), *report.end());
         let end = from.saturating_add(count);
         let far = from.max(to).saturating_add(count);
         if count == 0 || from == to || far > gridcraft_core::MAX_COLS {
@@ -2034,7 +2114,7 @@ impl CellStore {
         let moved: Vec<(u32, u32)> = (c0..=c1)
             .filter_map(|col| {
                 let to_col = block_col(col, from, end, count, to);
-                (to_col != col).then_some((col, to_col))
+                (to_col != col && report.0 <= col && col <= report.1).then_some((col, to_col))
             })
             .collect();
         // A band still shared with a snapshot is probed before the copy, so a band with no cell
@@ -2054,7 +2134,7 @@ impl CellStore {
             }
         }
         let parallel = self.len >= MOVE_COLS_PARALLEL_MIN && jobs.len() > 1;
-        let (pairs, stats, jobs) = move_cols_jobs(jobs, from, count, to, c0, c1, width, &cycles, &moved, parallel);
+        let (pairs, stats, jobs) = move_cols_jobs(jobs, from, count, to, c0, c1, width, &cycles, &moved, report, parallel);
         for (key, band) in jobs {
             self.bands.insert(key, band);
         }
@@ -2328,23 +2408,25 @@ mod tests {
     #[test]
     fn derived_counts_follow_the_cells() -> Result<(), Box<dyn std::error::Error>> {
         let mut s = CellStore::new();
-        assert_eq!((s.python_cells(), s.array_formulas()), (Some(0), Some(0)));
+        assert_eq!((s.python_cells(), s.array_formulas(), s.styled_cells()), (Some(0), Some(0), Some(0)));
         let python = Cell { py: Some(Arc::new(crate::PyCode::new("xl(\"A1\")"))), ..Default::default() };
         s.set(c(0, 0), python);
         let mut array = Formula::new("=A1:B1*2");
         array.array = Some(RangeRef::new(c(0, 2), c(1, 3)));
         s.set(c(1, 2), Cell { formula: Some(Arc::new(array)), ..Default::default() });
-        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
+        s.set(c(2, 2), Cell::styled(Value::Number(1.0), crate::StyleId(1)));
+        assert_eq!((s.python_cells(), s.array_formulas(), s.styled_cells()), (Some(1), Some(1), Some(1)));
         // The moving paths keep them: a shift takes the cells out and puts them back.
         s.shift_rows(0, 4);
         s.shift_cols(0, 1);
-        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
-        // An in-place edit could have changed either; counting once remembers both.
+        assert_eq!((s.python_cells(), s.array_formulas(), s.styled_cells()), (Some(1), Some(1), Some(1)));
+        // An in-place edit could have changed any; counting once remembers all.
         s.get_mut(c(4, 1)).ok_or("none")?;
-        assert_eq!((s.python_cells(), s.array_formulas()), (None, None));
+        assert_eq!((s.python_cells(), s.array_formulas(), s.styled_cells()), (None, None, None));
         assert_eq!(s.count_python_cells(), 1);
         assert_eq!(s.count_array_formulas(), 1);
-        assert_eq!((s.python_cells(), s.array_formulas()), (Some(1), Some(1)));
+        assert_eq!(s.count_styled_cells(), 1);
+        assert_eq!((s.python_cells(), s.array_formulas(), s.styled_cells()), (Some(1), Some(1), Some(1)));
         // Removing the cells takes their counts out; a blank store knows it holds none.
         s.set(c(4, 1), Cell::default());
         s.set(c(5, 3), Cell::default());
@@ -2851,6 +2933,64 @@ mod tests {
         assert_eq!(row.keys().copied().collect::<Vec<_>>(), [0, 6, 8, 10, 12]);
         assert!(matches!(row, RowCols::Inline { len: 5, .. }), "a shrunk row packs back inline");
         Ok(())
+    }
+
+    #[test]
+    fn rows_all_walks_bands_and_packed_or_heap_rows() {
+        let mut s = CellStore::new();
+        for row in [0u32, 2, 63, 64, 65, 129] {
+            for col in 0..10u32 {
+                s.set(c(row, col), Cell::value(f64::from(col).into()));
+            }
+        }
+        // A wide (heap) row that spills its map.
+        for col in 10..20u32 {
+            s.set(c(64, col), Cell::value(f64::from(col).into()));
+        }
+        let rows = [0u32, 1, 2, 63, 64, 65, 127, 129, 200];
+        let flags = s.rows_all(&rows, |cell| cell.style == crate::StyleId::DEFAULT);
+        assert_eq!(flags, vec![true, true, true, true, true, true, true, true, true], "missing rows answer plain");
+        assert_eq!(
+            s.rows_all(&rows, |_| false),
+            vec![false, true, false, false, false, false, true, false, true],
+            "rows with cells answer not plain and rows the store does not hold answer plain"
+        );
+        // A non-plain cell on one row marks only that row.
+        let styled = crate::StyleId(1);
+        s.set(c(64, 15), Cell::styled(15.0.into(), styled));
+        let flags = s.rows_all(&rows, |cell| cell.style == crate::StyleId::DEFAULT);
+        assert_eq!(flags, vec![true, true, true, true, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn move_cols_reporting_narrows_the_pairs_not_the_permutation() {
+        for sparse in [false, true] {
+            let mut base = CellStore::new();
+            for row in 0..260u32 {
+                for col in 0..12u32 {
+                    if sparse && row % 2 == 0 && col == 3 {
+                        continue;
+                    }
+                    base.set(c(row, col), Cell::value(f64::from(col + row * 12).into()));
+                }
+            }
+            let mut all = base.clone();
+            let mut narrow = base.clone();
+            let all_pairs = all.move_cols(1, 2, 6);
+            let narrow_pairs = narrow.move_cols_reporting(1, 2, 6, 1..=2);
+            for (row, col) in (0..260u32).flat_map(|r| (0..12u32).map(move |c| (r, c))) {
+                assert_eq!(
+                    all.get(c(row, col)).map(|x| x.value.clone()),
+                    narrow.get(c(row, col)).map(|x| x.value.clone()),
+                    "sparse {sparse}: {row}:{col}"
+                );
+            }
+            assert!(!narrow_pairs.is_empty(), "sparse {sparse}: the reported block moves");
+            assert!(narrow_pairs.len() < all_pairs.len(), "sparse {sparse}: only the block's moved cells are reported");
+            for (from, to) in &narrow_pairs {
+                assert!((1..=2).contains(&from.col) && all_pairs.contains(&(*from, *to)), "sparse {sparse}: {from:?} -> {to:?}");
+            }
+        }
     }
 
     #[test]
