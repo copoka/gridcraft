@@ -558,6 +558,11 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             assert_eq!(gridcraft_model::rewrite_formulas_adjusted(), read, "and rebuilds each changed tree once, in the rewrite");
             assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
             assert_eq!(gridcraft_model::hinted_band_copies(), 0, "the touched bands arrive unique, so the rewrite patches them in place");
+            assert_eq!(
+                gridcraft_model::move_cols_copied_bands(),
+                (rows as usize + 1).div_ceil(64),
+                "every touched band is copied once for the undo snapshot"
+            );
             assert!(gridcraft_model::hinted_pool_jobs() > 1, "the column move's rewrite runs its bands on the parked workers");
             assert!(gridcraft_model::retained_charge_workers() > 1, "the command's undo-history charge walks its bands on the parked workers");
             assert!(read > 0, "the column move reaches formulas");

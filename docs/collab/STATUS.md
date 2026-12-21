@@ -2899,3 +2899,30 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6582 tests run, 6582 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `2ab6feca1` (0
 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
 relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 138. The column move's snapshot copy is smaller and its chunks come from one queue (2026-12-21)
+
+The previous Next named the undo snapshot's per-band copy in the cell window. Measured with a temporary
+profile at 20 000 rows / 80 000 formulas, `move_cols` copies all 313 touched bands (one per 64-row band)
+in its workers; a band clone costs ~6.5 ms CPU across them, about 70% of the window's worker time. A
+row-level `Arc<RowCols>` (copy-on-write per row) was prototyped and rejected: 20 000 per-row Arc
+allocations cost more than the whole-band clone (+18% on a synthetic clone), so the dense sheet still
+copies its rows once.
+- **Changed.** The packed row holds ten columns (`ROW_INLINE` 12 -> 10, `RowCols` 680 -> 568 bytes,
+  -16% bytes per copied band; 11-12-column rows spill to the heap map). Parallel column-move workers
+  take small contiguous band chunks (~4 per worker) from one shared queue instead of fixed per-worker
+  partitions, so a worker that wakes late or slows down does not hold the tail; results keep the chunk
+  index, so pairs stay row-major. New test-support counter `move_cols_copied_bands` records bands copied
+  because they were shared with a snapshot (7 in the model case, 313 in the engine 20 000-row case).
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after binaries
+  interleaved on one host, load 9.8-11.0, 20 000 rows / 80 000 formulas): the isolated cell window
+  3.1-3.7 -> 2.3-2.7 ms (medians 3.25 -> 2.6), the command's in-edit cell window 3.8-4.9 -> 3.3-3.9 ms,
+  the command 17.9-21.4 -> 17.7-22.0 ms (medians 20.7 -> 18.3) against ~460-500 ms wholesale; plan,
+  rewrite and first read stayed within host noise.
+- **Correctness.** Model tests hold the copied-band count and the queue's row-major pair order; the
+  engine case holds 313 copied bands and the existing conformance, `.xlsx` commit and three-steps oracle
+  stay green, as do formula/calc/model/xlsx, row_autofit/wrap_row_height and sequence fuzz.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6582 tests run, 6582 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `2ab6feca1` (0
+behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched. Pushed to `fork:collab/integration`.
