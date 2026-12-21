@@ -32,6 +32,11 @@ const INLINE_WINDOW: usize = 32;
 /// worker); below it the thread handoff costs more than the window saves.
 const MOVE_COLS_PARALLEL_MIN: usize = 4096;
 
+/// The smallest store whose undo-history charge is split across parked workers: the charge walks
+/// every cell of the changed bands, and a large sheet pays more for the walk than the handoff.
+#[cfg(not(target_arch = "wasm32"))]
+const RETAINED_PARALLEL_MIN: usize = 4096;
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ROWS_TAKEN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -49,6 +54,7 @@ thread_local! {
     static HINTED_ROW_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_QUEUE_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_POOL_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETAINED_CHARGE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -243,6 +249,26 @@ pub fn hinted_pool_jobs() -> usize {
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_hinted_pool_jobs() {
     HINTED_POOL_JOBS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_retained_charge_workers(n: usize) {
+    RETAINED_CHARGE_WORKERS.with(|count| count.set(count.get().saturating_add(n)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_retained_charge_workers(_: usize) {}
+
+/// Parked workers a large undo-history charge (`retained_bytes_against`) ran its bands on since
+/// the last reset; a small charge stays on this thread. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn retained_charge_workers() -> usize {
+    RETAINED_CHARGE_WORKERS.with(std::cell::Cell::get)
+}
+
+/// Starts [`retained_charge_workers`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_retained_charge_workers() {
+    RETAINED_CHARGE_WORKERS.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -607,6 +633,58 @@ fn rewrite_band_parallel(
             }
         }
     }
+}
+
+/// One band's share of the undo-history charge: the band header, its rows and cells, and every
+/// formula tree and value the newer band no longer shares with it. The next row's cells and this
+/// row's are both sorted by column: one merge walk finds each cell's counterpart instead of a
+/// lookup per cell.
+fn retained_band_bytes(band: &Band, next: Option<&Band>) -> usize {
+    use std::mem::size_of;
+
+    let mut bytes = size_of::<Band>();
+    for (row, cols) in &band.rows {
+        bytes = bytes.saturating_add(size_of::<u32>() + 3 * size_of::<usize>());
+        let mut next_iter = next.and_then(|b| b.rows.get(row)).map(|r| r.iter().peekable());
+        for (col, cell) in cols.iter() {
+            // Cells and BTreeMap nodes are duplicated with a cloned band even when
+            // their formula/value Arcs are still shared with the next snapshot.
+            bytes = bytes.saturating_add(size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>());
+            let next_cell = next_iter.as_mut().and_then(|it| {
+                while let Some(&(c, _)) = it.peek() {
+                    if *c < *col {
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                match it.peek() {
+                    Some(&(c, next)) if *c == *col => Some(next),
+                    _ => None,
+                }
+            });
+            if let Some(formula) = &cell.formula
+                && !next_cell.and_then(|c| c.formula.as_ref()).is_some_and(|f| Arc::ptr_eq(f, formula))
+            {
+                bytes = bytes.saturating_add(size_of::<crate::cell::Formula>() + formula.text.len());
+                let nodes = formula.with_expr(gridcraft_formula::Expr::node_count).unwrap_or(0);
+                bytes = bytes.saturating_add(nodes.saturating_mul(size_of::<gridcraft_formula::Expr>()));
+            }
+            match &cell.value {
+                gridcraft_core::Value::Text(text) if !next_cell.and_then(|c| c.value.as_text()).is_some_and(|t| std::ptr::eq(t, text.as_ref())) => {
+                    bytes = bytes.saturating_add(text.len());
+                }
+                gridcraft_core::Value::Array(array)
+                    if !next_cell.is_some_and(|c| matches!(&c.value, gridcraft_core::Value::Array(a) if Arc::ptr_eq(a, array))) =>
+                {
+                    bytes = bytes
+                        .saturating_add(size_of::<gridcraft_core::Array>() + array.data.len().saturating_mul(size_of::<gridcraft_core::Value>()));
+                }
+                _ => {}
+            }
+        }
+    }
+    bytes
 }
 
 /// The most columns one row keeps inline before spilling to a sorted map: the app's dense sheet
@@ -1830,63 +1908,67 @@ impl CellStore {
     /// nodes and allocator overhead vary by platform. Shared formulas and values are counted
     /// only when the newer band no longer holds the same Arc.
     pub fn retained_bytes_against(&self, newer: &CellStore) -> usize {
-        use std::mem::size_of;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.len >= RETAINED_PARALLEL_MIN {
+            return self.retained_bytes_against_parallel(newer);
+        }
+        self.retained_bytes_against_serial(newer)
+    }
 
+    /// The per-band part of the undo-history charge: a cloned band's own storage and the cells,
+    /// formulas and values the newer band no longer shares. Exact bytes of one band, so splitting
+    /// the bands across workers sums to the same answer as one thread.
+    fn retained_bytes_against_serial(&self, newer: &CellStore) -> usize {
         let mut bytes = 0usize;
         for (key, band) in &self.bands {
             let next = newer.bands.get(key);
             if next.is_some_and(|b| Arc::ptr_eq(b, band)) {
                 continue;
             }
-            bytes = bytes.saturating_add(size_of::<Band>());
-            for (row, cols) in &band.rows {
-                bytes = bytes.saturating_add(size_of::<u32>() + 3 * size_of::<usize>());
-                // The next row's cells and this row's are both sorted by column: one merge walk
-                // finds each cell's counterpart instead of a lookup per cell.
-                let mut next_iter = next.and_then(|b| b.rows.get(row)).map(|r| r.iter().peekable());
-                for (col, cell) in cols {
-                    // Cells and BTreeMap nodes are duplicated with a cloned band even when
-                    // their formula/value Arcs are still shared with the next snapshot.
-                    bytes = bytes.saturating_add(size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>());
-                    let next_cell = next_iter.as_mut().and_then(|it| {
-                        while let Some(&(c, _)) = it.peek() {
-                            if *c < *col {
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        match it.peek() {
-                            Some(&(c, next)) if *c == *col => Some(next),
-                            _ => None,
-                        }
-                    });
-                    if let Some(formula) = &cell.formula
-                        && !next_cell.and_then(|c| c.formula.as_ref()).is_some_and(|f| Arc::ptr_eq(f, formula))
-                    {
-                        bytes = bytes.saturating_add(size_of::<crate::cell::Formula>() + formula.text.len());
-                        let nodes = formula.with_expr(gridcraft_formula::Expr::node_count).unwrap_or(0);
-                        bytes = bytes.saturating_add(nodes.saturating_mul(size_of::<gridcraft_formula::Expr>()));
-                    }
-                    match &cell.value {
-                        gridcraft_core::Value::Text(text)
-                            if !next_cell.and_then(|c| c.value.as_text()).is_some_and(|t| std::ptr::eq(t, text.as_ref())) =>
-                        {
-                            bytes = bytes.saturating_add(text.len());
-                        }
-                        gridcraft_core::Value::Array(array)
-                            if !next_cell.is_some_and(|c| matches!(&c.value, gridcraft_core::Value::Array(a) if Arc::ptr_eq(a, array))) =>
-                        {
-                            bytes = bytes.saturating_add(
-                                size_of::<gridcraft_core::Array>() + array.data.len().saturating_mul(size_of::<gridcraft_core::Value>()),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            bytes = bytes.saturating_add(retained_band_bytes(band, next.map(Arc::as_ref)));
         }
         bytes
+    }
+
+    /// [`CellStore::retained_bytes_against`] for a large store: each changed band pair travels to
+    /// a parked worker (never on wasm), the workers sum their bands' bytes and the caller adds the
+    /// sums; a small store or a single worker stays on this thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retained_bytes_against_parallel(&self, newer: &CellStore) -> usize {
+        let pairs: Vec<(Arc<Band>, Option<Arc<Band>>)> = self
+            .bands
+            .iter()
+            .filter_map(|(key, band)| {
+                let next = newer.bands.get(key);
+                if next.is_some_and(|n| Arc::ptr_eq(n, band)) {
+                    return None;
+                }
+                Some((Arc::clone(band), next.cloned()))
+            })
+            .collect();
+        let workers = pool::workers().min(pairs.len());
+        if workers <= 1 {
+            return pairs.iter().fold(0usize, |sum, (band, next)| sum.saturating_add(retained_band_bytes(band, next.as_deref())));
+        }
+        record_retained_charge_workers(workers);
+        let chunk = pairs.len().div_ceil(workers);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+        let mut boxes: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::with_capacity(workers);
+        let mut rest = pairs.into_iter();
+        loop {
+            let part: Vec<(Arc<Band>, Option<Arc<Band>>)> = rest.by_ref().take(chunk).collect();
+            if part.is_empty() {
+                break;
+            }
+            let result_tx = result_tx.clone();
+            boxes.push(Box::new(move || {
+                let bytes = part.iter().fold(0usize, |sum, (band, next)| sum.saturating_add(retained_band_bytes(band, next.as_deref())));
+                let _ = result_tx.send(bytes);
+            }));
+        }
+        drop(result_tx);
+        pool::run(boxes);
+        result_rx.try_iter().fold(0usize, |sum, bytes| sum.saturating_add(bytes))
     }
     /// Removes every cell in `r` and returns them, row-major.
     pub fn take_range(&mut self, r: RangeRef) -> Vec<(CellRef, Cell)> {
@@ -2837,6 +2919,44 @@ mod tests {
         let formula_bytes = size_of::<crate::Formula>() + old_formula.text.len() + nodes * size_of::<gridcraft_formula::Expr>();
         assert_eq!(bytes, band + row + 3 * cell + formula_bytes, "only the changed formula's own tree is charged");
         assert_eq!(s.retained_bytes_against(&s), 0, "a store against itself retains nothing new");
+        Ok(())
+    }
+
+    /// A large undo-history charge splits its bands across the parked workers and sums to the
+    /// exact bytes a single-threaded walk charges; a small store stays on the caller's thread.
+    #[test]
+    fn a_large_history_charge_runs_its_bands_on_workers_and_sums_the_same_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = CellStore::new();
+        for row in 0..500u32 {
+            for col in 0..10u32 {
+                let cell = if col % 2 == 0 {
+                    Cell::value(Value::Number(f64::from(row * 10 + col)))
+                } else {
+                    Cell { formula: Some(Arc::new(crate::Formula::new(&format!("=A{}*2", row + 1)))), ..Default::default() }
+                };
+                s.set(c(row, col), cell);
+            }
+        }
+        let old = s.clone();
+        let mut next = s.clone();
+        for row in 0..500u32 {
+            next.update(c(row, 1), |cell| cell.formula = Some(Arc::new(crate::Formula::new(&format!("=A{}+1", row + 1)))));
+        }
+        crate::store::reset_retained_charge_workers();
+        let parallel = old.retained_bytes_against(&next);
+        assert!(crate::store::retained_charge_workers() > 1, "a 5000-cell charge splits its bands across the parked workers");
+        let serial = old.retained_bytes_against_serial(&next);
+        assert_eq!(parallel, serial, "the workers sum to the bytes one thread charges");
+        assert!(parallel > 500 * 10 * std::mem::size_of::<Cell>(), "the duplicated cells and changed formulas are charged");
+
+        // A small store never wakes the pool.
+        let mut small = CellStore::new();
+        small.set(c(0, 0), Cell::value(Value::Number(1.0)));
+        let old_small = small.clone();
+        small.set(c(0, 1), Cell::value(Value::Number(2.0)));
+        crate::store::reset_retained_charge_workers();
+        assert!(old_small.retained_bytes_against(&small) > 0);
+        assert_eq!(crate::store::retained_charge_workers(), 0, "a small charge stays on this thread");
         Ok(())
     }
 

@@ -263,7 +263,21 @@ impl Expr {
     }
     /// How many nodes the tree holds, parents and children counted alike: the storage estimate
     /// undo history charges a formula's tree, without the dynamic dispatch of [`Expr::walk`].
+    /// The shallow shapes most formulas have (a leaf, one wrapper or one operator or call over
+    /// leaves) are counted directly, without clearing the worklist's inline stack for them.
     pub fn node_count(&self) -> usize {
+        fn leaf(e: &Expr) -> bool {
+            matches!(e, Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Ref(_) | Expr::Name(_) | Expr::Missing)
+        }
+        if leaf(self) {
+            return 1;
+        }
+        match self {
+            Expr::Unary(_, e) | Expr::Paren(e) if leaf(e) => return 2,
+            Expr::Binary(b) if leaf(&b.lhs) && leaf(&b.rhs) => return 3,
+            Expr::Call(_, args) if args.iter().all(leaf) => return 1 + args.len(),
+            _ => {}
+        }
         let mut stack = WalkStack { inline: [None; WALK_INLINE], len: 1, spill: Vec::new() };
         stack.inline[0] = Some(self);
         let mut count = 0usize;

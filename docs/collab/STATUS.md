@@ -2842,3 +2842,32 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6573 tests run, 6573 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `894b418bf` (0
 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
 relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 136. The formula slab was measured and rejected; the undo-history charge runs its bands on workers (2026-12-21)
+
+The previous Next named a band-level formula arena to retire the per-cell `Arc<Formula>` allocation on a
+rewrite (the old formula's Arc is shared with the undo snapshot in all 60 000 rewritten formulas). A
+`FormulaRef` handle (`One(Arc<Formula>)` or one entry of a band's `Arc<FormulaSlab>`) was built and measured
+before landing: it removes the 60 000 allocations but widens every `Cell` 48 -> 56 bytes (a 16-byte handle).
+On 20 000 rows / 80 000 formulas (before/after binaries interleaved, load ~3) the rewrite went 2.0 -> 2.3 ms,
+first read 0.5 -> 0.8, cell window 1.9 -> 2.1, commit 11.7 -> 13.2 (row fit and the history charge read
+200 000 larger cells) and the command 24.5–24.8 -> 27.7–28.4 ms against a wholesale walk of ~320 ms: 60 000
+allocations are ~0.1 ms of wall time across 16 workers, and the wider handle costs more than it saves. The
+arena was reverted; no formula arena landed.
+- **Changed.** The undo-history charge (`CellStore::retained_bytes_against`) walks its changed band pairs on
+  the parked pool when the store holds at least 4 096 cells: the paired `Arc<Band>`s travel to up to sixteen
+  workers, each sums the exact per-band bytes (`retained_band_bytes`, the same merge walk a single thread
+  used), and a small store or wasm stays sequential. `Expr::node_count` counts the shallow shapes most
+  formulas have (a leaf, one wrapper, one operator or call over leaves) directly instead of clearing its
+  16-slot worklist, and keeps the worklist for deeper trees.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after binaries
+  interleaved on one host, 20 000 rows / 80 000 formulas, load ~6–10): the command 30.1–42.6 -> 21.1–22.0 ms
+  (medians 31.5 -> 21.8; the whole recalculation alone ~220–250 ms); plan, cell window, rewrite and first read
+  in host noise (1.1–1.4, 2.3–3.3, 2.5–3.1, 0.6–0.7 ms).
+- **Correctness.** New model test `a_large_history_charge_runs_its_bands_on_workers_and_sums_the_same_bytes`
+  (parallel == serial bytes; small store 0 workers; counter `retained_charge_workers` > 1 in the engine column
+  move); new formula test `node_count_matches_the_walk_for_shallow_and_nested_shapes`; formula/calc/model/xlsx,
+  `app_line_rewrite` (conformance, `.xlsx` commit, three-steps oracle) and sequence fuzz green.
+- **Next.** Remaining at 80 000 formulas: the cell window (~2 ms) and the row fit (~5 ms); external item stays
+  the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps, 6578 tests run, 6578 passed, 0 failed, 5 skipped, parity 282/296. Drift `origin/main` `d0486cfde` (+5: #5597 merge, #5555 empty XLSX placeholders and Draft page quality) merged as `e24bb358b`; pins/Cargo/`.github` untouched. `origin/main` `d0486cfde` (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.

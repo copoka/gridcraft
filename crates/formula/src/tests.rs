@@ -560,6 +560,40 @@ fn walk_is_preorder_and_map_is_postorder_left_to_right() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn node_count_matches_the_walk_for_shallow_and_nested_shapes() -> Result<(), Box<dyn std::error::Error>> {
+    // The shallow shapes take the direct count; nested shapes fall back to the worklist. Both
+    // must count exactly the nodes `walk` visits.
+    for src in [
+        "1",
+        "TRUE",
+        "A1",
+        "Sheet1!A1",
+        "Rate",
+        "1+2",
+        "A1*B1",
+        "-A1",
+        "(A1)",
+        "SUM(A1,B1)",
+        "SUM()",
+        "IF(A1>0,B1,C1)",
+        "SUM(A1:B2)",
+        "SUM(A1,SUM(B1,C1))",
+        "(A1+B1)*C1",
+        "{1,2;3,4}",
+    ] {
+        let e = parse(src)?;
+        let mut visited = 0usize;
+        e.walk(&mut |_| visited += 1);
+        assert_eq!(e.node_count(), visited, "{src}: the count matches the nodes the walk visits");
+    }
+    let chain = parse(&(1..=60).map(|r| format!("A{r}")).collect::<Vec<_>>().join("+"))?;
+    let mut visited = 0usize;
+    chain.walk(&mut |_| visited += 1);
+    assert_eq!(chain.node_count(), visited, "a deep chain falls back and still counts every node");
+    Ok(())
+}
+
+#[test]
 fn missing_closing_parentheses_are_closed_and_errors_describe_the_typed_text() -> Result<(), Box<dyn std::error::Error>> {
     // #2030: `1+` reported "unexpected `)`", the error of the last retry with `)` appended.
     let entry = |src: &str| parse_closing_parens(src, parse);
