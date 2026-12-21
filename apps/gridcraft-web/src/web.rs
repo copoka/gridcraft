@@ -8,6 +8,13 @@ use wasm_bindgen::JsValue;
 const CANVAS_ID: &str = "gridcraft_canvas";
 const LOADING_ID: &str = "gridcraft_loading";
 
+/// The live room behind the browser shell (`collab` feature). The download path reads it to
+/// commit the room's replica instead of a stale local copy.
+#[cfg(feature = "collab")]
+type RoomSlot = std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<std::cell::RefCell<crate::room::Room>>>>>;
+#[cfg(not(feature = "collab"))]
+type RoomSlot = ();
+
 /// Starts the eframe web runner for the GridCraft canvas. It adjusts the WebGPU device limits to the adapter's, optionally selects the WebGL backend from the query string, and builds the shell with the requested sample or host bridge, browser language rules, stored preferences and the loading/error page state.
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
@@ -59,7 +66,11 @@ pub fn start() {
                     } else if q.contains("sample") {
                         let _ = session.execute("file.new", serde_json::json!({"sample": "sales"}));
                     }
-                    let mut services = services(inbox.clone(), cc.egui_ctx.clone());
+                    #[cfg(feature = "collab")]
+                    let room_slot: RoomSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    #[cfg(not(feature = "collab"))]
+                    let room_slot: RoomSlot = ();
+                    let mut services = services(inbox.clone(), cc.egui_ctx.clone(), room_slot.clone());
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
                     }
@@ -101,7 +112,32 @@ pub fn start() {
                         bridge.post_ready();
                     }
                     crate::api::install(&mut app, cc.egui_ctx.clone());
-                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs }))
+                    #[cfg(feature = "collab")]
+                    let (room, live_doc) = match room_config() {
+                        Some(config) => {
+                            let name = query_param("name")
+                                .filter(|name| !name.trim().is_empty())
+                                .or_else(|| query_param("author"))
+                                .unwrap_or_else(|| "Guest".to_owned());
+                            let room = std::rc::Rc::new(std::cell::RefCell::new(crate::room::Room::new(config, name, cc.egui_ctx.clone())));
+                            *room_slot.borrow_mut() = Some(room.clone());
+                            let uid = app.session.active().map(|doc| doc.uid);
+                            (Some(room), uid)
+                        }
+                        None => (None, None),
+                    };
+                    Ok(Box::new(WebShell {
+                        app,
+                        inbox,
+                        bridge: app_bridge,
+                        prefs,
+                        #[cfg(feature = "collab")]
+                        room,
+                        #[cfg(feature = "collab")]
+                        room_slot,
+                        #[cfg(feature = "collab")]
+                        live_doc,
+                    }))
                 }),
             )
             .await;
@@ -117,6 +153,27 @@ pub fn start() {
     });
 }
 
+#[cfg(feature = "collab")]
+fn room_config() -> Option<crate::room::Config> {
+    let room = query_param("room")?.trim().to_owned();
+    if room.is_empty() {
+        return None;
+    }
+    let relay = query_param("relay").filter(|value| !value.trim().is_empty()).unwrap_or_else(default_relay);
+    let token = query_param("token").filter(|value| !value.trim().is_empty());
+    let invite = query_param("invite").filter(|value| !value.trim().is_empty());
+    Some(crate::room::Config { room, relay: relay.trim().to_owned(), token, invite })
+}
+
+#[cfg(feature = "collab")]
+fn default_relay() -> String {
+    let Some(window) = web_sys::window() else { return "ws://127.0.0.1:8787".to_owned() };
+    let location = window.location();
+    let host = location.host().unwrap_or_else(|_| "127.0.0.1:8787".to_owned());
+    let scheme = if location.protocol().is_ok_and(|protocol| protocol == "https:") { "wss" } else { "ws" };
+    format!("{scheme}://{host}")
+}
+
 fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
 }
@@ -130,6 +187,12 @@ struct WebShell {
     inbox: Inbox,
     bridge: Option<crate::host::Bridge>,
     prefs: crate::prefs::PrefsSync,
+    #[cfg(feature = "collab")]
+    room: Option<std::rc::Rc<std::cell::RefCell<crate::room::Room>>>,
+    #[cfg(feature = "collab")]
+    room_slot: RoomSlot,
+    #[cfg(feature = "collab")]
+    live_doc: Option<u64>,
 }
 
 fn local_storage() -> Option<web_sys::Storage> {
@@ -139,6 +202,44 @@ fn local_storage() -> Option<web_sys::Storage> {
 /// A value stored on an earlier visit, if the browser allows storage.
 fn stored(key: &str) -> Option<String> {
     local_storage()?.get_item(key).ok()?
+}
+
+impl WebShell {
+    /// One room step per app frame: pump the relay, feed local changes, publish presence and
+    /// report the room view to the UI. The socket's events request a repaint; the room also asks
+    /// for a repaint every 200 ms so a quiet page still catches peers' sets.
+    #[cfg(feature = "collab")]
+    fn pump_room(&mut self, ctx: &egui::Context) {
+        let Some(slot) = self.room.clone() else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        let Some(doc) = self.app.session.active() else { return };
+        let uid = doc.uid;
+        if self.live_doc.is_none() {
+            self.live_doc = Some(uid);
+        }
+        if self.live_doc != Some(uid) {
+            self.room = None;
+            *self.room_slot.borrow_mut() = None;
+            self.app.collab = None;
+            return;
+        }
+        let workbook = doc.wb.clone();
+        let sheet = doc.wb.active().map(|sheet| sheet.name.clone());
+        let selection = doc.selection.current();
+        let adopted = slot.borrow_mut().tick(Some(&workbook), sheet.as_deref(), Some(selection));
+        if let Some(adopted) = adopted
+            && let Some(doc) = self.app.session.active_mut()
+        {
+            doc.wb = std::sync::Arc::new(adopted);
+            doc.calc.rebuild(&doc.wb);
+            doc.revision = doc.revision.wrapping_add(1);
+            doc.undo.clear();
+            doc.redo.clear();
+        }
+        let open = gridcraft_ui_egui::collab::panel_starts_open(self.app.collab.as_ref());
+        let view = slot.borrow().view(open);
+        self.app.collab = Some(view);
+    }
 }
 
 impl eframe::App for WebShell {
@@ -174,6 +275,8 @@ impl eframe::App for WebShell {
                 None => log::warn!("preferences: browser storage is unavailable"),
             }
         }
+        #[cfg(feature = "collab")]
+        self.pump_room(ctx);
     }
 
     /// Forwards a browser frame's raw input to the shared app before eframe handles it.
@@ -190,7 +293,7 @@ impl eframe::App for WebShell {
     }
 }
 
-fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+fn services(inbox: Inbox, ctx: egui::Context, _room_slot: RoomSlot) -> Services {
     let open_inbox = inbox.clone();
     let picture_ctx = ctx.clone();
     Services {
@@ -222,7 +325,12 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
                 ctx.request_repaint();
             });
         })),
-        download: Some(Box::new(|name: &str, bytes: &[u8]| {
+        download: Some(Box::new(move |name: &str, bytes: &[u8]| {
+            // In a live room a browser Save writes the room replica's commit, not a local copy.
+            #[cfg(feature = "collab")]
+            let committed = _room_slot.borrow().as_ref().and_then(|room| room.borrow().commit());
+            #[cfg(feature = "collab")]
+            let bytes = committed.as_deref().unwrap_or(bytes);
             if let Err(e) = download(name, bytes) {
                 log::error!("download of {name} failed: {e}");
             }

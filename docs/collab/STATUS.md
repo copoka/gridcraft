@@ -2958,3 +2958,35 @@ relay and `.github` untouched. Pushed to `fork:collab/integration`.
   `fork:collab/integration`.
 - Next: remaining RFC-0020 residuals (the 80 000-formula column-move command: undo snapshot band
   copy and row fit) and the external re-pin on the merged `craft-libs` (`#8139`/`#8201`).
+
+## 141. The browser room joins, pumps, feeds, shows presence and commits (2026-12-21)
+
+- **The gap.** `apps/gridcraft-web` had no `collab` feature or room, and no relay binary existed over
+  `crates/collab-server`.
+- **The relay binary.** `crates/collab-server/src/main.rs` (`gridcraft-relay`): `--listen`
+  (`Server::serve_rooms_on`), repeated `--room`, `--secret`/`GRIDCRAFT_RELAY_SECRET`, `--store`
+  (durable log per room), `--max-journal`, `--idle-ttl-ms`; its `token` subcommand mints a local
+  cabinet JWT with `auth::sign`; no token or secret is logged.
+- **The browser client.** `apps/gridcraft-web` feature `collab` (`default = []`,
+  `gridcraft-ui-egui/collab`): `?room=<id>&relay=<ws-url>&token=<jwt>` (or `&invite=<key>`) and
+  `&name=<display>`. `src/room.rs` is an async state machine over `web_sys::WebSocket` speaking the
+  same JSON frames as `RemoteSession` (token in the handshake query — a browser socket cannot set
+  `Authorization`), on the shared `Replica`: join (session, tail, snapshot/entry parts), pump
+  (`Subscribe`), feed (`Acquire`/`Submit`/`Release`, with `ops_between` moved into the adapter and
+  `Replica::proposal`/`apply_sequenced`), presence (`Publish`/`Snapshot` of sheet and selection),
+  reconnect (`Join::Session`, tail applied, local diff submitted on top) and `commit`
+  (`Replica::commit` backs the Save download). A view token joins read-only:
+  `collab::refuse_viewer_edit` gates edits and the room never submits. `collab.inspect` on the
+  control channel reports the room (`document`, `me`, `access`, `version`, `participants`) to a page
+  or script.
+- **Acceptance (headless Chromium).** `apps/gridcraft-web/tests/room_acceptance.{sh,mjs}` starts
+  `gridcraft-relay` with minted editor/viewer tokens, serves `trunk build --features collab`, and
+  drives three pages of one `?room=` over CDP (Node 22 built-in WebSocket/fetch): ann and bob edit
+  (A1=2, B1=`=A1*2`→4, C1=hello converge both ways), presence lists ann, bob and vic, vic (view
+  token) is refused `cell.set` while D1 stays empty, and Save As downloads the replica commit
+  (4027 bytes, formula `A1*2`, `hello` and `2` verified by python zipfile). PASS on `agents`.
+- **What did not move.** Contract pin `83724dbd`, the relay's journal/room logic, `.github`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps, 6627
+tests run, 6627 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `22f129173` (0 behind);
+`#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
+`.github` untouched. Pushed to `fork:collab/integration`.

@@ -47,7 +47,14 @@ impl Server {
     /// one room. A room removed from the registry stops taking new connections and probes while
     /// the rooms beside it keep serving.
     pub fn serve_rooms(rooms: Rooms, secret: Vec<u8>) -> std::io::Result<Server> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        Server::serve_rooms_on(("127.0.0.1", 0), rooms, secret)
+    }
+
+    /// Bind the listener on `addr` (a literal host and port, or an address a resolver knows) and
+    /// serve every room in `rooms`. The relay binary passes its `--listen` here; an embedder that
+    /// wants an ephemeral port keeps [`Server::serve_rooms`].
+    pub fn serve_rooms_on(addr: impl ToSocketAddrs, rooms: Rooms, secret: Vec<u8>) -> std::io::Result<Server> {
+        let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));

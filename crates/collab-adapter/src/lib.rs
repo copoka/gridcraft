@@ -58,7 +58,7 @@ use std::sync::Arc;
 use craft_live::{Body, DocumentId, Entry, Scope, Sequence, Session, SessionError, SessionId};
 use gridcraft_calc::{Calc, Edit, Key};
 use gridcraft_core::parse::parse_input;
-use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+use gridcraft_core::{CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust;
 use gridcraft_model::{Cell, CellPicture, Formula, PyCode, Sheet, Style, StyleId, Visibility, Workbook};
 use gridcraft_xlsx::{KeptDrawingParts, KeptDrawings};
@@ -1335,13 +1335,7 @@ impl Replica {
         actor: &str,
         ops: Vec<Op>,
     ) -> Result<ChangeSet, SubmitError> {
-        if !self.role.can_write() {
-            return Err(EditError::Viewer.into());
-        }
-        if ops.iter().any(is_reserved) {
-            return Err(EditError::ReservedOp.into());
-        }
-        let body = Proposal { actor: actor.to_owned(), origin: Origin::Edit, ops: ops.clone() }.to_body()?;
+        let body = self.proposal(actor, ops.clone())?;
         let scope = Scope::new(CHANGE_SCOPE);
         relay.acquire(document, session, &scope, CHANGE_LOCK_MS)?;
         let sequenced = relay.submit(document, session, body);
@@ -1350,7 +1344,31 @@ impl Replica {
         let released = relay.release(document, session, &scope);
         let sequence = sequenced?;
         released?;
-        let version = sequence.0;
+        self.apply_sequenced(actor, ops, sequence.0)
+    }
+
+    /// The versionless body a client sends to the relay for these operations. A transport that
+    /// awaits its socket (the browser room) sends this and applies the relay's answer through
+    /// [`Replica::apply_sequenced`], exactly as [`Replica::submit`] does over a blocking one.
+    pub fn proposal(&self, actor: &str, ops: Vec<Op>) -> Result<Body, SubmitError> {
+        if !self.role.can_write() {
+            return Err(EditError::Viewer.into());
+        }
+        if ops.iter().any(is_reserved) {
+            return Err(EditError::ReservedOp.into());
+        }
+        Ok(Proposal { actor: actor.to_owned(), origin: Origin::Edit, ops }.to_body()?)
+    }
+
+    /// Apply the operations the relay sequenced at `version`. A set the relay placed past the
+    /// document's next position is a gap and applies nothing; the caller replays the tail.
+    pub fn apply_sequenced(&mut self, actor: &str, ops: Vec<Op>, version: u64) -> Result<ChangeSet, SubmitError> {
+        if !self.role.can_write() {
+            return Err(EditError::Viewer.into());
+        }
+        if ops.iter().any(is_reserved) {
+            return Err(EditError::ReservedOp.into());
+        }
         let current = self.doc.version();
         if version != current.saturating_add(1) {
             return Err(SubmitError::Gap { current, got: version });
@@ -2136,6 +2154,199 @@ fn retarget_pivot_link(link: &str, old: &str, new: &str) -> String {
         return link.to_string();
     }
     format!("{}!{}", gridcraft_formula::quote_sheet(new), pivot.trim())
+}
+
+/// The ordered change set that turns `from` into `to` under the replica's sheet keys.
+///
+/// Shared by the native shell's room and the browser room: the feed path is one function, so
+/// the two clients cannot drift on what a cell write, style, merge or sheet change travels as.
+///
+/// Sheet operations come first (the cell operations address the keys after a rename, add, delete
+/// or move), then merges, then cells: a content write, a Python code change, a style change and a
+/// picture change per address. A cell the wire cannot carry faithfully is skipped rather than
+/// retyped: error/array caches and a text value that the formula bar would parse as a number.
+pub fn ops_between(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workbook) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut mapping: Vec<(String, SheetKey)> = from.sheets.iter().zip(from_keys).map(|(sheet, key)| (sheet.name.clone(), *key)).collect();
+    let now_names: Vec<&str> = to.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+
+    // A rename keeps the sheet's key, so its cells and history stay attached; only a workbook
+    // with the same sheet count can tell a rename from an add plus a delete.
+    if from.sheets.len() == to.sheets.len() {
+        for index in 0..to.sheets.len() {
+            let now_name = &to.sheets[index].name;
+            let Some((name, key)) = mapping.get(index).map(|(name, key)| (name.clone(), *key)) else {
+                continue;
+            };
+            // A name that still exists elsewhere in either workbook is a move, not a rename; a
+            // real rename has left the old name and taken a name nothing else holds.
+            if name == *now_name || now_names.contains(&name.as_str()) || mapping.iter().any(|(known, _)| known == now_name) {
+                continue;
+            }
+            ops.push(Op::RenameSheet { sheet: key, name: now_name.clone() });
+            if let Some((name, _)) = mapping.get_mut(index) {
+                *name = now_name.clone();
+            }
+        }
+    }
+
+    // Deleted sheets leave their keys behind; added ones get the next free key.
+    let mut kept: Vec<(String, SheetKey)> = Vec::with_capacity(mapping.len());
+    for (name, key) in mapping {
+        if now_names.contains(&name.as_str()) {
+            kept.push((name, key));
+        } else {
+            ops.push(Op::DeleteSheet { sheet: key });
+        }
+    }
+    let mut mapping = kept;
+    for name in &now_names {
+        if !mapping.iter().any(|(known, _)| known == name) {
+            let key = SheetKey(next_key);
+            next_key = next_key.saturating_add(1);
+            ops.push(Op::AddSheet { key, name: (*name).to_owned() });
+            mapping.push(((*name).to_owned(), key));
+        }
+    }
+    // Sheet order follows the target, one move at a time.
+    for (index, name) in now_names.iter().enumerate() {
+        if mapping.get(index).is_some_and(|(known, _)| known == name) {
+            continue;
+        }
+        if let Some(position) = mapping.iter().position(|(known, _)| known == name) {
+            let entry = mapping.remove(position);
+            ops.push(Op::MoveSheet { sheet: entry.1, to: index as u32 });
+            mapping.insert(index, entry);
+        }
+    }
+
+    // Per sheet, matched by name: a renamed sheet still compares against its own content.
+    let system = to.date_system;
+    for sheet in &to.sheets {
+        let Some(key) = mapping.iter().find(|(name, _)| name == &sheet.name).map(|(_, key)| *key) else {
+            continue;
+        };
+        let base = from.sheets.iter().find(|known| known.name == sheet.name);
+
+        // Merges first: a merge clears the cells it covers, so the content ops that follow see
+        // the sheet as it ends up.
+        let before_merges = base.map(|base| base.merges.clone()).unwrap_or_default();
+        for range in &before_merges {
+            if !sheet.merges.contains(range) {
+                ops.push(Op::Unmerge { sheet: key, range: *range });
+            }
+        }
+        for range in &sheet.merges {
+            if !before_merges.contains(range) {
+                ops.push(Op::Merge { sheet: key, range: *range });
+            }
+        }
+
+        let mut at: BTreeSet<CellRef> = sheet.cells.iter().map(|(at, _)| at).collect();
+        if let Some(base) = base {
+            at.extend(base.cells.iter().map(|(at, _)| at));
+        }
+        for cell_at in at {
+            let before = base.and_then(|base| base.cells.get(cell_at));
+            let after = sheet.cells.get(cell_at);
+
+            // Python is carried by its code (and kept result), not by input text: compare it
+            // separately and let the content op handle a transition to or from a Python cell.
+            let before_py = before.and_then(|cell| cell.py.as_deref());
+            let after_py = after.and_then(|cell| cell.py.as_deref());
+            if before_py != after_py {
+                ops.push(Op::SetPython { sheet: key, at: cell_at, py: after_py.cloned() });
+            }
+            match (before_py, after_py) {
+                (None, None) => {
+                    if !same_wire_content(before, after) {
+                        push_content(&mut ops, key, cell_at, after, system);
+                    }
+                }
+                // Both Python cells: the code op above carries the change.
+                (Some(_), Some(_)) => {}
+                // A transition needs the non-Python side's content as well.
+                _ => push_content(&mut ops, key, cell_at, after, system),
+            }
+
+            // Formatting travels as a style value, interned by the receiver; only a resolved
+            // difference is sent, so two style tables that number the same format differently
+            // do not produce a change.
+            let before_style = before.map(|cell| cell.style);
+            let after_style = after.map(|cell| cell.style);
+            let changed = match (before_style, after_style) {
+                (Some(before), Some(after)) => from.styles.get(before) != to.styles.get(after),
+                (Some(before), None) => *from.styles.get(before) != Style::default(),
+                (None, Some(after)) => *to.styles.get(after) != Style::default(),
+                (None, None) => false,
+            };
+            if changed {
+                let style = after_style.map(|id| to.styles.get(id).clone()).filter(|style| style != &Style::default());
+                ops.push(Op::SetStyle { sheet: key, at: cell_at, style });
+            }
+        }
+
+        // Pictures last: a cell write removes the picture at an address, so the picture op
+        // re-adds one the target still holds.
+        let mut pictures: BTreeSet<CellRef> = sheet.cell_pictures.keys().copied().collect();
+        if let Some(base) = base {
+            pictures.extend(base.cell_pictures.keys().copied());
+        }
+        for at in pictures {
+            let before = base.and_then(|base| base.cell_pictures.get(&at));
+            let after = sheet.cell_pictures.get(&at);
+            if before != after {
+                ops.push(Op::SetPicture { sheet: key, at, picture: after.cloned() });
+            }
+        }
+    }
+    ops
+}
+
+/// One cell's content op, or none when the wire cannot carry it faithfully.
+fn push_content(ops: &mut Vec<Op>, sheet: SheetKey, at: CellRef, after: Option<&Cell>, system: DateSystem) {
+    match after {
+        Some(cell) => {
+            if let Some(input) = wire_input(cell, system) {
+                ops.push(Op::Cell { sheet, at, input });
+            }
+        }
+        None => ops.push(Op::Cell { sheet, at, input: CellInput::Blank }),
+    }
+}
+
+/// Whether two cells carry the same wire content. Python cells are not compared: they do not
+/// travel in this increment.
+fn same_wire_content(before: Option<&Cell>, after: Option<&Cell>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) if before.py.is_some() || after.py.is_some() => true,
+        (Some(before), Some(after)) => before.input_text() == after.input_text(),
+        (None, None) => true,
+        (Some(before), None) => before.py.is_none() && before.input_text().is_empty(),
+        (None, Some(after)) => after.py.is_some() || after.input_text().is_empty(),
+    }
+}
+
+/// The wire input for a cell, or `None` when the formula bar would not read it back as the same
+/// value (a typed number is exact; text that parses as a number is skipped).
+fn wire_input(cell: &Cell, system: DateSystem) -> Option<CellInput> {
+    if cell.py.is_some() {
+        return None;
+    }
+    if cell.formula.is_some() {
+        return Some(CellInput::Auto(cell.input_text()));
+    }
+    match &cell.value {
+        // Shortest round-tripping form, so the peer's parse lands on the same `f64`.
+        Value::Number(number) => Some(CellInput::Auto(format!("{number}"))),
+        Value::Bool(flag) => Some(CellInput::Auto(if *flag { "TRUE" } else { "FALSE" }.to_owned())),
+        Value::Text(text) => {
+            let parsed = parse_input(text, system);
+            (parsed.value.as_text() == Some(text.as_ref())).then(|| CellInput::Auto(cell.input_text()))
+        }
+        Value::Empty => Some(CellInput::Blank),
+        Value::Error(_) | Value::Array(_) => None,
+    }
 }
 
 #[cfg(test)]

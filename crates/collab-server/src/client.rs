@@ -571,7 +571,7 @@ impl RemoteSession {
 /// change-set run becomes one entry at the set's own version. An empty run means the frame was
 /// inline; an incomplete, repeated or mixed run is refused rather than applied truncated, so a
 /// lost part never installs half an image and never moves a version on its own.
-fn assemble(parts: Vec<Reply>) -> Result<Vec<Entry>, SessionError> {
+pub(crate) fn assemble(parts: Vec<Reply>) -> Result<Vec<Entry>, SessionError> {
     let mut snapshot = Vec::new();
     let mut snapshot_sequence = None;
     let mut changes: BTreeMap<u64, Vec<crate::changes::Part>> = BTreeMap::new();

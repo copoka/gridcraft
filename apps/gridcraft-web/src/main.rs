@@ -19,6 +19,10 @@
 //! `?chrome=none|notitlebar|nofiletab` leaves the title bar and/or the File tab undrawn for a host
 //! that embeds the sheet in its own window (see `Chrome`). Preferences (theme, interface size,
 //! editing options…) are kept in `localStorage` (`prefs`).
+//! With the `collab` feature, `?room=<id>&relay=<ws-url>&token=<jwt>` (or `&invite=<key>`, and
+//! `&name=<display>`) opens the browser's live room (`room`): it joins the relay over WebSocket,
+//! pumps the ordered tail, feeds local changes, publishes presence and commits the room's `.xlsx`
+//! on Save; a view token joins read-only (`collab::refuse_viewer_edit`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -31,6 +35,8 @@ mod host_save;
 mod hostmode;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
+#[cfg(all(target_arch = "wasm32", feature = "collab"))]
+mod room;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

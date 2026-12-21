@@ -26,7 +26,7 @@
 //! compacted its journal is a snapshot installed in one step, so no change is lost and no version
 //! moves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -36,12 +36,11 @@ use craft_live::{
     TextOp, Texts,
 };
 use gridcraft_collab_adapter::{
-    CellInput, EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError, TextDraft, cell_text_id, range_text_id,
+    EditError, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, SubmitError, TextDraft, cell_text_id, range_text_id,
 };
 use gridcraft_collab_server::command_tail;
-use gridcraft_engine::core::parse::parse_input;
-use gridcraft_engine::core::{CellRef, RangeRef, Value};
-use gridcraft_engine::model::{Cell, Style, Workbook};
+use gridcraft_engine::core::{CellRef, RangeRef};
+use gridcraft_engine::model::Workbook;
 use gridcraft_ui_egui::collab::{Notice, NoticeKind};
 
 /// Where the room's link stands. Only `Live` publishes; a `Connecting` or `Down` tick is refused,
@@ -292,7 +291,7 @@ impl LiveRoom {
         let pending = match seed {
             Some(workbook) if role.can_write() && joined.tail.is_empty() => {
                 let next = replica.next_sheet_key().0;
-                let ops = diff(replica.workbook(), replica.sheet_keys(), next, workbook);
+                let ops = gridcraft_collab_adapter::ops_between(replica.workbook(), replica.sheet_keys(), next, workbook);
                 if !ops.is_empty() {
                     replica.submit(&*relay, &document, &joined.session, actor, ops).map_err(submit_error)?;
                 }
@@ -353,7 +352,7 @@ impl LiveRoom {
         let before: Vec<(SheetKey, String)> =
             self.replica.sheet_keys().iter().copied().zip(self.replica.workbook().sheets.iter().map(|sheet| sheet.name.clone())).collect();
         let next = self.replica.next_sheet_key().0;
-        let local = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
+        let local = gridcraft_collab_adapter::ops_between(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
         self.link = Link::Connecting;
         let request = JoinRequest { display: self.actor.clone(), role: self.role, resume: Join::Session(self.session.clone()) };
         match SessionContract::join(&*self.relay, &self.document, &request) {
@@ -660,7 +659,7 @@ impl LiveRoom {
         // the text surface is skipped for this tick: the entry travels lock-free, so an ordered
         // set replaying it would move the version and take a lock the contract keeps free.
         let next = self.replica.next_sheet_key().0;
-        let mut ops = diff(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
+        let mut ops = gridcraft_collab_adapter::ops_between(self.replica.workbook(), self.replica.sheet_keys(), next, engine);
         if !self.text_targets.is_empty() {
             let targets = std::mem::take(&mut self.text_targets);
             ops.retain(|op| !text_target_skipped(op, &targets));
@@ -992,150 +991,6 @@ fn text_target_skipped(op: &Op, targets: &[TextTarget]) -> bool {
     targets.iter().any(|target| target.sheet == sheet && target.range.contains(at))
 }
 
-/// The ordered change set that turns `from` into `to` under the replica's sheet keys.
-///
-/// Sheet operations come first (the cell operations address the keys after a rename, add, delete
-/// or move), then merges, then cells: a content write, a Python code change, a style change and a
-/// picture change per address. A cell the wire cannot carry faithfully is skipped rather than
-/// retyped: error/array caches and a text value that the formula bar would parse as a number.
-fn diff(from: &Workbook, from_keys: &[SheetKey], mut next_key: u64, to: &Workbook) -> Vec<Op> {
-    let mut ops = Vec::new();
-    let mut mapping: Vec<(String, SheetKey)> = from.sheets.iter().zip(from_keys).map(|(sheet, key)| (sheet.name.clone(), *key)).collect();
-    let now_names: Vec<&str> = to.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
-
-    // A rename keeps the sheet's key, so its cells and history stay attached; only a workbook
-    // with the same sheet count can tell a rename from an add plus a delete.
-    if from.sheets.len() == to.sheets.len() {
-        for index in 0..to.sheets.len() {
-            let now_name = &to.sheets[index].name;
-            let Some((name, key)) = mapping.get(index).map(|(name, key)| (name.clone(), *key)) else {
-                continue;
-            };
-            // A name that still exists elsewhere in either workbook is a move, not a rename; a
-            // real rename has left the old name and taken a name nothing else holds.
-            if name == *now_name || now_names.contains(&name.as_str()) || mapping.iter().any(|(known, _)| known == now_name) {
-                continue;
-            }
-            ops.push(Op::RenameSheet { sheet: key, name: now_name.clone() });
-            if let Some((name, _)) = mapping.get_mut(index) {
-                *name = now_name.clone();
-            }
-        }
-    }
-
-    // Deleted sheets leave their keys behind; added ones get the next free key.
-    let mut kept: Vec<(String, SheetKey)> = Vec::with_capacity(mapping.len());
-    for (name, key) in mapping {
-        if now_names.contains(&name.as_str()) {
-            kept.push((name, key));
-        } else {
-            ops.push(Op::DeleteSheet { sheet: key });
-        }
-    }
-    let mut mapping = kept;
-    for name in &now_names {
-        if !mapping.iter().any(|(known, _)| known == name) {
-            let key = SheetKey(next_key);
-            next_key = next_key.saturating_add(1);
-            ops.push(Op::AddSheet { key, name: (*name).to_owned() });
-            mapping.push(((*name).to_owned(), key));
-        }
-    }
-    // Sheet order follows the target, one move at a time.
-    for (index, name) in now_names.iter().enumerate() {
-        if mapping.get(index).is_some_and(|(known, _)| known == name) {
-            continue;
-        }
-        if let Some(position) = mapping.iter().position(|(known, _)| known == name) {
-            let entry = mapping.remove(position);
-            ops.push(Op::MoveSheet { sheet: entry.1, to: index as u32 });
-            mapping.insert(index, entry);
-        }
-    }
-
-    // Per sheet, matched by name: a renamed sheet still compares against its own content.
-    let system = to.date_system;
-    for sheet in &to.sheets {
-        let Some(key) = mapping.iter().find(|(name, _)| name == &sheet.name).map(|(_, key)| *key) else {
-            continue;
-        };
-        let base = from.sheets.iter().find(|known| known.name == sheet.name);
-
-        // Merges first: a merge clears the cells it covers, so the content ops that follow see
-        // the sheet as it ends up.
-        let before_merges = base.map(|base| base.merges.clone()).unwrap_or_default();
-        for range in &before_merges {
-            if !sheet.merges.contains(range) {
-                ops.push(Op::Unmerge { sheet: key, range: *range });
-            }
-        }
-        for range in &sheet.merges {
-            if !before_merges.contains(range) {
-                ops.push(Op::Merge { sheet: key, range: *range });
-            }
-        }
-
-        let mut at: BTreeSet<CellRef> = sheet.cells.iter().map(|(at, _)| at).collect();
-        if let Some(base) = base {
-            at.extend(base.cells.iter().map(|(at, _)| at));
-        }
-        for cell_at in at {
-            let before = base.and_then(|base| base.cells.get(cell_at));
-            let after = sheet.cells.get(cell_at);
-
-            // Python is carried by its code (and kept result), not by input text: compare it
-            // separately and let the content op handle a transition to or from a Python cell.
-            let before_py = before.and_then(|cell| cell.py.as_deref());
-            let after_py = after.and_then(|cell| cell.py.as_deref());
-            if before_py != after_py {
-                ops.push(Op::SetPython { sheet: key, at: cell_at, py: after_py.cloned() });
-            }
-            match (before_py, after_py) {
-                (None, None) => {
-                    if !same_content(before, after) {
-                        push_content(&mut ops, key, cell_at, after, system);
-                    }
-                }
-                // Both Python cells: the code op above carries the change.
-                (Some(_), Some(_)) => {}
-                // A transition needs the non-Python side's content as well.
-                _ => push_content(&mut ops, key, cell_at, after, system),
-            }
-
-            // Formatting travels as a style value, interned by the receiver; only a resolved
-            // difference is sent, so two style tables that number the same format differently
-            // do not produce a change.
-            let before_style = before.map(|cell| cell.style);
-            let after_style = after.map(|cell| cell.style);
-            let changed = match (before_style, after_style) {
-                (Some(before), Some(after)) => from.styles.get(before) != to.styles.get(after),
-                (Some(before), None) => *from.styles.get(before) != Style::default(),
-                (None, Some(after)) => *to.styles.get(after) != Style::default(),
-                (None, None) => false,
-            };
-            if changed {
-                let style = after_style.map(|id| to.styles.get(id).clone()).filter(|style| style != &Style::default());
-                ops.push(Op::SetStyle { sheet: key, at: cell_at, style });
-            }
-        }
-
-        // Pictures last: a cell write removes the picture at an address, so the picture op
-        // re-adds one the target still holds.
-        let mut pictures: BTreeSet<CellRef> = sheet.cell_pictures.keys().copied().collect();
-        if let Some(base) = base {
-            pictures.extend(base.cell_pictures.keys().copied());
-        }
-        for at in pictures {
-            let before = base.and_then(|base| base.cell_pictures.get(&at));
-            let after = sheet.cell_pictures.get(&at);
-            if before != after {
-                ops.push(Op::SetPicture { sheet: key, at, picture: after.cloned() });
-            }
-        }
-    }
-    ops
-}
-
 /// Re-point a local diff at the sheets the caught-up replica still holds.
 ///
 /// The diff was taken against the replica as it stood when the link dropped, so its keys name
@@ -1201,57 +1056,11 @@ fn rebase_local(ops: Vec<Op>, before: &[(SheetKey, String)], replica: &Replica) 
     out
 }
 
-/// One cell's content op, or none when the wire cannot carry it faithfully.
-fn push_content(ops: &mut Vec<Op>, sheet: SheetKey, at: CellRef, after: Option<&Cell>, system: gridcraft_engine::core::DateSystem) {
-    match after {
-        Some(cell) => {
-            if let Some(input) = wire_input(cell, system) {
-                ops.push(Op::Cell { sheet, at, input });
-            }
-        }
-        None => ops.push(Op::Cell { sheet, at, input: CellInput::Blank }),
-    }
-}
-
-/// Whether two cells carry the same wire content. Python cells are not compared: they do not
-/// travel in this increment.
-fn same_content(before: Option<&Cell>, after: Option<&Cell>) -> bool {
-    match (before, after) {
-        (Some(before), Some(after)) if before.py.is_some() || after.py.is_some() => true,
-        (Some(before), Some(after)) => before.input_text() == after.input_text(),
-        (None, None) => true,
-        (Some(before), None) => before.py.is_none() && before.input_text().is_empty(),
-        (None, Some(after)) => after.py.is_some() || after.input_text().is_empty(),
-    }
-}
-
-/// The wire input for a cell, or `None` when the formula bar would not read it back as the same
-/// value (a typed number is exact; text that parses as a number is skipped).
-fn wire_input(cell: &Cell, system: gridcraft_engine::core::DateSystem) -> Option<CellInput> {
-    if cell.py.is_some() {
-        return None;
-    }
-    if cell.formula.is_some() {
-        return Some(CellInput::Auto(cell.input_text()));
-    }
-    match &cell.value {
-        // Shortest round-tripping form, so the peer's parse lands on the same `f64`.
-        Value::Number(number) => Some(CellInput::Auto(format!("{number}"))),
-        Value::Bool(flag) => Some(CellInput::Auto(if *flag { "TRUE" } else { "FALSE" }.to_owned())),
-        Value::Text(text) => {
-            let parsed = parse_input(text, system);
-            (parsed.value.as_text() == Some(text.as_ref())).then(|| CellInput::Auto(cell.input_text()))
-        }
-        Value::Empty => Some(CellInput::Blank),
-        Value::Error(_) | Value::Array(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gridcraft_engine::core::RangeRef;
-    use gridcraft_engine::model::Sheet;
+    use gridcraft_engine::core::{RangeRef, Value};
+    use gridcraft_engine::model::{Cell, Sheet, Style};
 
     fn cell(_at: &str, input: &str) -> Cell {
         Cell::value(gridcraft_engine::core::parse::parse_input(input, gridcraft_engine::core::DateSystem::D1900).value)
@@ -1343,7 +1152,7 @@ mod tests {
 
         // Bob authors before replaying: the relay sequences at 4 and the submit reports the gap.
         let target = workbook(&[("A1", "1"), ("D1", "4")]);
-        let ops = diff(bob.replica.workbook(), bob.replica.sheet_keys(), bob.replica.next_sheet_key().0, &target);
+        let ops = gridcraft_collab_adapter::ops_between(bob.replica.workbook(), bob.replica.sheet_keys(), bob.replica.next_sheet_key().0, &target);
         let gap = bob
             .replica
             .submit(&*bob.relay, &bob.document, &bob.session, "bob", ops)

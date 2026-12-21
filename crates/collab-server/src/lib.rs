@@ -23,7 +23,7 @@ pub mod auth;
 mod changes;
 mod client;
 pub mod health;
-mod protocol;
+pub mod protocol;
 mod relay;
 mod rooms;
 mod server;
@@ -53,6 +53,14 @@ pub fn command_tail(tail: &[Entry]) -> Vec<Entry> {
             _ => entry.clone(),
         })
         .collect()
+}
+
+/// Assemble the part replies a join or tail streams ahead of its final answer into the entries
+/// they name (a snapshot run becomes one inline snapshot entry, a change-set run one entry at its
+/// own version). The browser room reads the same wire as [`RemoteSession`] and needs the same
+/// assembly; an incomplete, repeated or mixed run is refused rather than applied truncated.
+pub fn assemble_parts(parts: Vec<protocol::Reply>) -> Result<Vec<Entry>, String> {
+    client::assemble(parts).map_err(|error| error.to_string())
 }
 
 /// The frame a committed change set travels as in a relay tail.

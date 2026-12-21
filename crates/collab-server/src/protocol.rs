@@ -8,17 +8,17 @@ use craft_live::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PROTOCOL: &str = "gridcraft-live/2";
+pub const PROTOCOL: &str = "gridcraft-live/2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Request {
+pub struct Request {
     pub id: u64,
     pub call: Call,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum Call {
+pub enum Call {
     Join {
         document: String,
         display: String,
@@ -206,7 +206,7 @@ impl Call {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
-pub(crate) enum Resume {
+pub enum Resume {
     New,
     After { sequence: u64 },
     Session { session: String },
@@ -214,14 +214,14 @@ pub(crate) enum Resume {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "body", rename_all = "snake_case")]
-pub(crate) enum BodyDto {
+pub enum BodyDto {
     Command { scope: String, payload: String },
     Crdt { kind: String, payload: String },
     Frame { payload: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct EntryDto {
+pub struct EntryDto {
     pub sequence: u64,
     pub body: BodyDto,
 }
@@ -229,7 +229,7 @@ pub(crate) struct EntryDto {
 /// One character position on the wire. The element id is the causal name the engine merges by,
 /// never a byte offset.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(crate) struct ElementDto {
+pub struct ElementDto {
     pub replica: u64,
     pub counter: u64,
 }
@@ -238,7 +238,7 @@ pub(crate) struct ElementDto {
 /// run of these, so the engine's causal merge applies unchanged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum TextOpDto {
+pub enum TextOpDto {
     Insert { id: ElementDto, after: Option<ElementDto>, text: String },
     Delete { id: ElementDto },
 }
@@ -266,16 +266,16 @@ impl TextOpDto {
     }
 }
 
-fn element_out(id: ElementId) -> ElementDto {
+pub(crate) fn element_out(id: ElementId) -> ElementDto {
     ElementDto { replica: id.replica.0, counter: id.counter }
 }
 
-fn element_in(dto: ElementDto) -> ElementId {
+pub(crate) fn element_in(dto: ElementDto) -> ElementId {
     ElementId { replica: ReplicaId(dto.replica), counter: dto.counter }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct PeerDto {
+pub struct PeerDto {
     pub id: String,
     pub display: String,
     pub role: String,
@@ -283,21 +283,21 @@ pub(crate) struct PeerDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct LockDto {
+pub struct LockDto {
     pub scope: String,
     pub session: String,
     pub expires_in_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct PresenceDto {
+pub struct PresenceDto {
     pub peer: PeerDto,
     pub kind: String,
     pub payload: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct InviteDto {
+pub struct InviteDto {
     pub id: String,
     pub document: String,
     pub access: String,
@@ -305,7 +305,7 @@ pub(crate) struct InviteDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct PreviewDto {
+pub struct PreviewDto {
     pub document: String,
     pub access: String,
     pub expires_at_ms: Option<u64>,
@@ -313,7 +313,7 @@ pub(crate) struct PreviewDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct GrantDto {
+pub struct GrantDto {
     pub id: String,
     pub invite: String,
     pub document: String,
@@ -322,7 +322,7 @@ pub(crate) struct GrantDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct MessageDto {
+pub struct MessageDto {
     pub id: u64,
     pub author: String,
     pub body: String,
@@ -331,14 +331,14 @@ pub(crate) struct MessageDto {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum Response {
+pub enum Response {
     Ok { id: u64, reply: Reply },
     Error { id: u64, kind: String, message: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
-pub(crate) enum Reply {
+pub enum Reply {
     Joined {
         session: String,
         peer: PeerDto,
@@ -430,11 +430,11 @@ pub(crate) enum Reply {
     },
 }
 
-pub(crate) fn encode(bytes: &[u8]) -> String {
+pub fn encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
-pub(crate) fn decode(text: &str) -> Result<Vec<u8>, String> {
+pub fn decode(text: &str) -> Result<Vec<u8>, String> {
     STANDARD.decode(text).map_err(|_| "a byte payload is base64".to_owned())
 }
 
@@ -446,7 +446,7 @@ pub(crate) fn role_out(role: Role) -> &'static str {
     }
 }
 
-pub(crate) fn role_in(role: &str) -> Result<Role, String> {
+pub fn role_in(role: &str) -> Result<Role, String> {
     match role {
         "edit" => Ok(Role::Edit),
         "comment" => Ok(Role::Comment),
@@ -581,7 +581,7 @@ pub(crate) fn peer_in(peer: &PeerDto) -> Result<Peer, String> {
     Ok(Peer { id: peer.id.as_str().into(), display: peer.display.clone(), role: role_in(&peer.role)?, at: peer.at.clone() })
 }
 
-pub(crate) fn body_out(body: &Body) -> BodyDto {
+pub fn body_out(body: &Body) -> BodyDto {
     match body {
         Body::Command { scope, payload } => BodyDto::Command { scope: scope.as_str().to_owned(), payload: encode(payload) },
         Body::Crdt { kind, payload } => BodyDto::Crdt { kind: kind.clone(), payload: encode(payload) },
@@ -601,7 +601,7 @@ pub(crate) fn entry_out(entry: &Entry) -> EntryDto {
     EntryDto { sequence: entry.sequence.0, body: body_out(&entry.body) }
 }
 
-pub(crate) fn entry_in(entry: &EntryDto) -> Result<Entry, String> {
+pub fn entry_in(entry: &EntryDto) -> Result<Entry, String> {
     Ok(Entry { sequence: Sequence(entry.sequence), body: body_in(&entry.body)? })
 }
 
@@ -653,7 +653,7 @@ pub(crate) fn presence_out(value: &PeerPresence) -> PresenceDto {
     PresenceDto { peer: peer_out(&value.peer), kind: value.kind.clone(), payload: encode(&value.payload) }
 }
 
-pub(crate) fn presence_in(value: &PresenceDto) -> Result<PeerPresence, String> {
+pub fn presence_in(value: &PresenceDto) -> Result<PeerPresence, String> {
     Ok(PeerPresence { peer: peer_in(&value.peer)?, kind: value.kind.clone(), payload: decode(&value.payload)? })
 }
 

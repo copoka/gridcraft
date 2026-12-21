@@ -348,6 +348,42 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
         "engine.journal" => ok(json!(app.session.journal.iter().map(|(id, p)| json!({"command": id, "params": p})).collect::<Vec<_>>())),
         "document.inspect" | "sheet.read" | "cell.get" | "selection.stats" => wrap(direct(app, method, p, false)),
         "ui.inspect" => ok(inspect(app, ctx)),
+        // The live room's view as the shell reported it, for a page or a script driving a browser
+        // room: document, actor, access, link state, ordered version and the participant rows.
+        // `null` without a room (also in a build without the `collab` feature).
+        "collab.inspect" => {
+            #[cfg(feature = "collab")]
+            {
+                let access = |access: crate::collab::Access| match access {
+                    crate::collab::Access::Edit => "edit",
+                    crate::collab::Access::Comment => "comment",
+                    crate::collab::Access::View => "view",
+                };
+                let view = app.collab.as_ref().map(|view| {
+                    json!({
+                        "document": view.document.clone(),
+                        "me": view.me.clone(),
+                        "access": access(view.access),
+                        "connected": view.connected,
+                        "version": view.version,
+                        "open": view.open,
+                        "inRoom": view.in_room(),
+                        "canEdit": view.can_edit(),
+                        "stale": view.stale,
+                        "join": view.join.as_ref().map(|join| json!({"error": join.error, "ended": join.ended, "pending": join.pending})),
+                        "participants": view.participants.iter().map(|peer| json!({
+                            "name": peer.name.clone(),
+                            "access": access(peer.access),
+                            "at": peer.at.clone(),
+                            "sheet": peer.sheet.clone(),
+                        })).collect::<Vec<_>>(),
+                    })
+                });
+                ok(view.unwrap_or(Json::Null))
+            }
+            #[cfg(not(feature = "collab"))]
+            ok(Json::Null)
+        }
         "view.scrollTo" => scroll_to(app, p),
         "ui.ribbon" => {
             app.ui.ribbon_tab = s("tab").unwrap_or("Home").to_string();

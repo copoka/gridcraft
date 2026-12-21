@@ -9,6 +9,10 @@ description = "GridCraft live room: the authoritative replica, the ordered journ
 [lints]
 workspace = true
 
+[[bin]]
+name = "gridcraft-relay"
+path = "src/main.rs"
+
 [dependencies]
 gridcraft-collab-adapter = { workspace = true }
 craft-live = { workspace = true }
