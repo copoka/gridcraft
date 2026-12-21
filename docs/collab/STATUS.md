@@ -2926,3 +2926,17 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6582 tests run, 6582 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `2ab6feca1` (0
 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
 relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 139. Drift `origin/main` `867a11774` (+9, PivotTable field drag/reorder #988) merged (2026-12-21)
+
+- Merge `867a11774` into `collab/integration` as `a2d22535e` (`git merge --no-ff`); merge-tree was
+  clean before the merge and the merge had no conflicts. 8 files, +1128/-161: PivotTable field
+  dragging/reordering (`crates/ui-egui/src/pivot_pane.rs`, `crates/engine/src/cmd/pivot*`,
+  `crates/ui-egui/tests/it/pivot_field_dragging.rs`, `docs/ui-parity.md`). Pins (`craft-live`/
+  `craft-crdt` `83724dbd`), `Cargo.toml`/`Cargo.lock` and `.github` untouched.
+- Gate: `cargo xtask ci` on `agents` (`umask 022`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=4`,
+  `CRAFT_FONTS_DIR=$HOME/craft-fonts`): 10/10 steps passed (i18n-report, fmt, clippy, test,
+  doctest, assets, layers, wasm, parity 282/296, keytips).
+- `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) kept mergeable; pushed to `fork:collab/integration`.
+- Next: remaining RFC-0020 residuals (cell window and row fit at 80 000 formulas) and the external
+  re-pin on the merged `craft-libs`.
