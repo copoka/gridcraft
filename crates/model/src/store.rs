@@ -38,6 +38,7 @@ thread_local! {
     static ROWS_PUT_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CELL_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_REWRITE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HINTED_BAND_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_IN_PLACE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_FUSED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MOVE_COLS_PARALLEL_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -275,6 +276,26 @@ pub fn hinted_rewrite_cells() -> usize {
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_hinted_rewrite_cells() {
     HINTED_REWRITE_CELLS.with(|count| count.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_hinted_band_copy() {
+    HINTED_BAND_COPIES.with(|count| count.set(count.get().saturating_add(1)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_hinted_band_copy() {}
+
+/// Bands a hinted rewrite copied because they were still shared with a snapshot (its
+/// copy-on-write path) since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hinted_band_copies() -> usize {
+    HINTED_BAND_COPIES.with(std::cell::Cell::get)
+}
+
+/// Starts [`hinted_band_copies`] again from zero.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_hinted_band_copies() {
+    HINTED_BAND_COPIES.with(|count| count.set(0));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -557,6 +578,7 @@ fn rewrite_band_parallel(
     if changes.is_empty() {
         return;
     }
+    record_hinted_band_copy();
     let band = Arc::make_mut(slot);
     let mut pending = changes.into_iter().peekable();
     while let Some((first, first_new)) = pending.next() {
@@ -1542,6 +1564,7 @@ impl CellStore {
                     }
                 }
                 if let Some((k, hint, new)) = found {
+                    record_hinted_band_copy();
                     let band = Arc::make_mut(slot);
                     if let Some(cell) = band.rows.get_mut(&hint.row).and_then(|cols| cols.get_mut(&hint.col)) {
                         let old_array = cell.formula.as_ref().is_some_and(|formula| formula.array.is_some());
@@ -1818,19 +1841,32 @@ impl CellStore {
             bytes = bytes.saturating_add(size_of::<Band>());
             for (row, cols) in &band.rows {
                 bytes = bytes.saturating_add(size_of::<u32>() + 3 * size_of::<usize>());
-                let next_row = next.and_then(|b| b.rows.get(row));
+                // The next row's cells and this row's are both sorted by column: one merge walk
+                // finds each cell's counterpart instead of a lookup per cell.
+                let mut next_iter = next.and_then(|b| b.rows.get(row)).map(|r| r.iter().peekable());
                 for (col, cell) in cols {
                     // Cells and BTreeMap nodes are duplicated with a cloned band even when
                     // their formula/value Arcs are still shared with the next snapshot.
                     bytes = bytes.saturating_add(size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>());
-                    let next_cell = next_row.and_then(|r| r.get(col));
+                    let next_cell = next_iter.as_mut().and_then(|it| {
+                        while let Some(&(c, _)) = it.peek() {
+                            if *c < *col {
+                                it.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        match it.peek() {
+                            Some(&(c, next)) if *c == *col => Some(next),
+                            _ => None,
+                        }
+                    });
                     if let Some(formula) = &cell.formula
                         && !next_cell.and_then(|c| c.formula.as_ref()).is_some_and(|f| Arc::ptr_eq(f, formula))
                     {
                         bytes = bytes.saturating_add(size_of::<crate::cell::Formula>() + formula.text.len());
-                        formula.with_expr(|expr| {
-                            expr.walk(&mut |_| bytes = bytes.saturating_add(size_of::<gridcraft_formula::Expr>()));
-                        });
+                        let nodes = formula.with_expr(gridcraft_formula::Expr::node_count).unwrap_or(0);
+                        bytes = bytes.saturating_add(nodes.saturating_mul(size_of::<gridcraft_formula::Expr>()));
                     }
                     match &cell.value {
                         gridcraft_core::Value::Text(text)
@@ -2753,6 +2789,54 @@ mod tests {
         assert_eq!(serde_json::to_value(&inline)?, serde_json::to_value(&heap)?);
         let back: RowCols = serde_json::from_value(serde_json::to_value(&inline)?)?;
         assert_eq!(back, inline);
+        Ok(())
+    }
+
+    /// A band still shared with a snapshot is copied once when a hinted formula in it changes;
+    /// the snapshot keeps its old formula and the working store gets the new one.
+    #[test]
+    fn a_shared_hinted_band_copies_once_and_the_snapshot_keeps_its_formula() -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = CellStore::new();
+        s.set(c(0, 0), Cell { formula: Some(Arc::new(crate::Formula::new("=A1*2"))), ..Default::default() });
+        let snapshot = s.clone();
+        let hints = [c(0, 0)];
+        reset_hinted_band_copies();
+        let stats = s.rewrite_formulas_hinted_parallel(&hints, None, |_, _| Some(crate::Formula::new("=B1*2")));
+        assert_eq!(stats.replaced, 1);
+        assert_eq!(hinted_band_copies(), 1, "one shared band copied once for its changed formula");
+        let text = |store: &CellStore| -> String {
+            store.get(c(0, 0)).and_then(|cell| cell.formula.as_ref()).map(|f| f.text.to_string()).unwrap_or_default()
+        };
+        assert_eq!(text(&s), "B1*2");
+        assert_eq!(text(&snapshot), "A1*2", "the snapshot's band is untouched");
+        Ok(())
+    }
+
+    /// The undo-history charge walks the old store's cells against the newer row by column:
+    /// a changed formula pays its container, text and one tree node each, while a shared text
+    /// allocation or a formula Arc the newer snapshot still holds is not charged again.
+    #[test]
+    fn retained_bytes_charges_a_changed_formula_tree_and_spares_shared_arcs() -> Result<(), Box<dyn std::error::Error>> {
+        use std::mem::size_of;
+        let formula = |text: &str| Cell { formula: Some(Arc::new(crate::Formula::new(text))), ..Default::default() };
+        let mut s = CellStore::new();
+        s.set(c(0, 0), formula("=A1*2"));
+        s.set(c(0, 1), Cell::value(Value::text("shared")));
+        s.set(c(0, 2), formula("=1+1"));
+        let old = s.clone();
+        let changed = Arc::new(crate::Formula::new("=B1*2"));
+        s.update(c(0, 0), |cell| cell.formula = Some(changed));
+        // The newer row has its cells in other columns too: the merge walk still pairs by column.
+        s.set(c(1, 0), Cell::value(Value::Number(7.0)));
+        let bytes = old.retained_bytes_against(&s);
+        let band = size_of::<Band>();
+        let row = size_of::<u32>() + 3 * size_of::<usize>();
+        let cell = size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>();
+        let old_formula = old.get(c(0, 0)).and_then(|cell| cell.formula.as_ref()).ok_or("formula")?;
+        let nodes = old_formula.with_expr(gridcraft_formula::Expr::node_count).unwrap_or(0);
+        let formula_bytes = size_of::<crate::Formula>() + old_formula.text.len() + nodes * size_of::<gridcraft_formula::Expr>();
+        assert_eq!(bytes, band + row + 3 * cell + formula_bytes, "only the changed formula's own tree is charged");
+        assert_eq!(s.retained_bytes_against(&s), 0, "a store against itself retains nothing new");
         Ok(())
     }
 

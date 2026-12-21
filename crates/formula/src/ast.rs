@@ -223,30 +223,113 @@ pub enum Expr {
     Paren(Box<Expr>),
 }
 
+/// Pending nodes of [`Expr::walk`] kept on the stack before spilling to the heap.
+const WALK_INLINE: usize = 16;
+
+/// The explicit depth-first stack of [`Expr::walk`]: inline entries first, a heap vector only for
+/// the nodes past them. Pushes go to the vector while it is non-empty so the pop order stays last
+/// in, first out across both.
+struct WalkStack<'a> {
+    inline: [Option<&'a Expr>; WALK_INLINE],
+    len: usize,
+    spill: Vec<&'a Expr>,
+}
+
+impl<'a> WalkStack<'a> {
+    fn push(&mut self, e: &'a Expr) {
+        if self.spill.is_empty() && self.len < WALK_INLINE {
+            self.inline[self.len] = Some(e);
+            self.len += 1;
+        } else {
+            self.spill.push(e);
+        }
+    }
+    fn pop(&mut self) -> Option<&'a Expr> {
+        if let Some(e) = self.spill.pop() {
+            return Some(e);
+        }
+        if self.len > 0 {
+            self.len -= 1;
+            return self.inline[self.len].take();
+        }
+        None
+    }
+}
+
 impl Expr {
     /// A binary operation with its operator and both operands in one box.
     pub fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
         Expr::Binary(Box::new(Binary { op, lhs, rhs }))
     }
+    /// How many nodes the tree holds, parents and children counted alike: the storage estimate
+    /// undo history charges a formula's tree, without the dynamic dispatch of [`Expr::walk`].
+    pub fn node_count(&self) -> usize {
+        let mut stack = WalkStack { inline: [None; WALK_INLINE], len: 1, spill: Vec::new() };
+        stack.inline[0] = Some(self);
+        let mut count = 0usize;
+        while let Some(e) = stack.pop() {
+            count += 1;
+            match e {
+                Expr::Array(rows) => {
+                    for row in rows.iter().rev() {
+                        for x in row.iter().rev() {
+                            stack.push(x);
+                        }
+                    }
+                }
+                Expr::Unary(_, e) | Expr::Paren(e) => stack.push(e),
+                Expr::Binary(b) => {
+                    stack.push(&b.rhs);
+                    stack.push(&b.lhs);
+                }
+                Expr::Call(_, args) => {
+                    for x in args.iter().rev() {
+                        stack.push(x);
+                    }
+                }
+                Expr::Invoke(c, args) => {
+                    for x in args.iter().rev() {
+                        stack.push(x);
+                    }
+                    stack.push(c);
+                }
+                _ => {}
+            }
+        }
+        count
+    }
     /// Visits every node depth-first, parents before children, left to right.
     pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
-        // An explicit stack: a long operator chain must not recurse once per operand.
-        // Room for a typical formula up front, so walking one costs one allocation, not several.
-        let mut pending = Vec::with_capacity(8);
-        pending.push(self);
-        while let Some(e) = pending.pop() {
+        // An explicit stack: a long operator chain must not recurse once per operand. The first
+        // sixteen pending nodes stay in an inline array, so walking an ordinary formula allocates
+        // nothing; a deeper or wider tree spills to a vector only once that fills.
+        let mut stack = WalkStack { inline: [None; WALK_INLINE], len: 1, spill: Vec::new() };
+        stack.inline[0] = Some(self);
+        while let Some(e) = stack.pop() {
             f(e);
             match e {
-                Expr::Array(rows) => pending.extend(rows.iter().flatten().rev()),
-                Expr::Unary(_, e) | Expr::Paren(e) => pending.push(e),
-                Expr::Binary(b) => {
-                    pending.push(&b.rhs);
-                    pending.push(&b.lhs);
+                Expr::Array(rows) => {
+                    for row in rows.iter().rev() {
+                        for x in row.iter().rev() {
+                            stack.push(x);
+                        }
+                    }
                 }
-                Expr::Call(_, args) => pending.extend(args.iter().rev()),
+                Expr::Unary(_, e) | Expr::Paren(e) => stack.push(e),
+                Expr::Binary(b) => {
+                    stack.push(&b.rhs);
+                    stack.push(&b.lhs);
+                }
+                Expr::Call(_, args) => {
+                    for x in args.iter().rev() {
+                        stack.push(x);
+                    }
+                }
                 Expr::Invoke(c, args) => {
-                    pending.extend(args.iter().rev());
-                    pending.push(c);
+                    for x in args.iter().rev() {
+                        stack.push(x);
+                    }
+                    stack.push(c);
                 }
                 _ => {}
             }

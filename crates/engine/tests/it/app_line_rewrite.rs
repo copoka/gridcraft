@@ -542,6 +542,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         gridcraft_model::reset_rewrite_formulas_in_place();
         gridcraft_model::reset_rewrite_formulas_adjusted();
         gridcraft_model::reset_hinted_rewrite_cells();
+        gridcraft_model::reset_hinted_band_copies();
         gridcraft_model::reset_hinted_pool_jobs();
         gridcraft_model::reset_move_cols_counters();
         let started = Instant::now();
@@ -555,6 +556,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             );
             assert_eq!(gridcraft_model::rewrite_formulas_adjusted(), read, "and rebuilds each changed tree once, in the rewrite");
             assert_eq!(gridcraft_model::hinted_rewrite_cells(), read, "every changed hinted formula is stored through the store's one-walk batch");
+            assert_eq!(gridcraft_model::hinted_band_copies(), 0, "the touched bands arrive unique, so the rewrite patches them in place");
             assert!(gridcraft_model::hinted_pool_jobs() > 1, "the column move's rewrite runs its bands on the parked workers");
             assert!(read > 0, "the column move reaches formulas");
             assert_eq!(

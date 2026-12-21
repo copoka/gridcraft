@@ -2811,3 +2811,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6571 tests run, 6571 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `894b418bf` (0
 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
 relay and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 135. A hinted rewrite patches unique bands in place; the undo-history charge walks without copying (2026-12-21)
+
+The previous Next named two residuals at 80 000 formulas; measured first, neither is a copy inside the
+hinted rewrite: in the column move all 313 touched bands arrive unique (0 shared — the copy-on-write
+copy happened earlier in the cell window's `move_cols`, 0.6–0.9 ms of its 0.85–1.0 ms worker, for the
+undo snapshot), so the parallel rewrite already patches them in place. A new test-support counter
+`hinted_band_copies` records the shared-band copy path (0 in the engine column-move case, 1 in the
+new model case where a snapshot shares the band). And the old formula's `Arc<Formula>` is shared
+with the snapshot in all 60 000 rewritten formulas (`Arc::strong_count == 2`), so one fresh Arc per
+rewritten formula is the per-cell copy-on-write boundary; removing it needs a band-level formula
+arena (queued). The largest actual residual was the undo history's retained bytes charge:
+`history_retained_bytes` -> `retained_bytes_against` paid 18.8–19.0 ms of the 43–46 ms command,
+walking 200 000 cells and 60 000 trees, and `Expr::walk` allocated a `Vec` per formula.
+- **Changed.** `Expr::walk` keeps its first 16 pending nodes in an inline stack (heap only on spill);
+  new `Expr::node_count` counts tree nodes without the dynamic dispatch of `walk`;
+  `retained_bytes_against` merges the old and new row iterators by column instead of a lookup per
+  cell and charges trees through `node_count` (same byte values).
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas, load ~26–31): the command median
+  50.5 -> 41.4 ms (44.0–61.3 vs 37.6–58.5; wholesale 486–523 vs 486–536); rewrite, cell window and
+  first read within host noise; instrumented `push_entry` bytes 18.8–19.0 -> 15.2–15.8 ms.
+- **Correctness.** formula/model/calc/xlsx suites, `app_line_rewrite` (conformance, `.xlsx` commit,
+  three-steps oracle) and sequence fuzz green; new tests `retained_bytes_charges_a_changed_formula_tree_and_spares_shared_arcs`,
+  `a_shared_hinted_band_copies_once_and_the_snapshot_keeps_its_formula`, plus node_count/preorder checks.
+- **Next.** A band-level formula arena to remove the per-cell `Arc<Formula>` allocation on rewrite
+  (or a compact cell-window row); external item stays the re-pin on the merged `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6573 tests run, 6573 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `894b418bf` (0
+behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched. Pushed to `fork:collab/integration`.

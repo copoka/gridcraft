@@ -489,6 +489,7 @@ fn longest_flat_chains_clone_compare_walk_and_adjust_without_deep_recursion() ->
         let mut nodes = 0;
         e.walk(&mut |_| nodes += 1);
         assert_eq!(nodes, 2 * 4096 - 1);
+        assert_eq!(e.node_count(), nodes, "the stackless count walks the deep chain too");
         assert_eq!(print(&copy.map(&mut |x| x)), plus);
         // A chain of references: walk finds them in order, adjust rewrites every one.
         let refs = (1..=1000).map(|r| format!("A{r}")).collect::<Vec<_>>().join("+");
@@ -539,6 +540,15 @@ fn walk_is_preorder_and_map_is_postorder_left_to_right() -> Result<(), Box<dyn s
     let mut walked = Vec::new();
     e.walk(&mut |n| walked.push(print(n)));
     assert_eq!(walked, ["(A1+B1)+SUM(C1,D1)-E1", "(A1+B1)+SUM(C1,D1)", "(A1+B1)", "A1+B1", "A1", "B1", "SUM(C1,D1)", "C1", "D1", "E1"]);
+    assert_eq!(e.node_count(), walked.len(), "every visited node is counted once");
+    // A wide call spills the walk stack to the heap and keeps preorder; the count agrees.
+    let wide = parse(&format!("SUM({})", (1..=40).map(|r| format!("A{r}")).collect::<Vec<_>>().join(",")))?;
+    let mut wide_walked = Vec::new();
+    wide.walk(&mut |n| wide_walked.push(print(n)));
+    assert_eq!(wide_walked.len(), 41);
+    assert_eq!(wide_walked[1], "A1");
+    assert_eq!(wide_walked[40], "A40");
+    assert_eq!(wide.node_count(), 41);
     let mut mapped = Vec::new();
     let out = e.map(&mut |n| {
         mapped.push(print(&n));
