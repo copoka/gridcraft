@@ -629,19 +629,21 @@ fn rename_free_name(
         Expr::Invoke(callee, args) => Expr::Invoke(Box::new(walk(*callee, bound)), args.into_iter().map(|a| walk(a, bound)).collect()),
         Expr::Array(rows) => Expr::Array(rows.into_iter().map(|r| r.into_iter().map(|x| walk(x, bound)).collect()).collect()),
         Expr::Unary(op, x) => Expr::Unary(op, Box::new(walk(*x, bound))),
-        Expr::Binary(op, a, b) => {
+        Expr::Binary(b) => {
             // A long operator chain is unwound, not recursed into once per operand (as
             // `Expr::map` does), so its length doesn't count toward the nesting limit.
-            let mut spine = vec![(op, b)];
-            let mut node = *a;
-            while let Expr::Binary(op, a, b) = node {
-                spine.push((op, b));
-                node = *a;
+            let (op, lhs, rhs) = (b.op, b.lhs, b.rhs);
+            let mut spine = vec![(op, rhs)];
+            let mut node = lhs;
+            while let Expr::Binary(b) = node {
+                let (op, lhs, rhs) = (b.op, b.lhs, b.rhs);
+                spine.push((op, rhs));
+                node = lhs;
             }
             let mut acc = walk(node, bound);
             while let Some((op, b)) = spine.pop() {
-                let b = walk(*b, bound);
-                acc = Expr::Binary(op, Box::new(acc), Box::new(b));
+                let b = walk(b, bound);
+                acc = Expr::binary(op, acc, b);
             }
             acc
         }

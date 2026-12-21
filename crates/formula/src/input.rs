@@ -182,9 +182,9 @@ pub fn print_input(expr: &Expr, locale: FormulaLocale, known_name: impl Fn(&str)
         }
         match node {
             Expr::Unary(_, child) | Expr::Paren(child) => pending.push((child, depth + 1)),
-            Expr::Binary(_, left, right) => {
-                pending.push((left, depth));
-                pending.push((right, depth + 1));
+            Expr::Binary(b) => {
+                pending.push((&b.lhs, depth));
+                pending.push((&b.rhs, depth + 1));
             }
             Expr::Call(_, args) => pending.extend(args.iter().map(|e| (e, depth + 1))),
             Expr::Invoke(callee, args) => {
@@ -352,9 +352,9 @@ fn normalize(
             // Follow the left spine of a flat chain (A1+A2+…) in a loop: it is not nesting.
             // Each call leaves `bindings` as it found them, so the order does not matter.
             let mut node = expr;
-            while let Expr::Binary(_, left, right) = node {
-                normalize(right, locale, known_name, bindings, depth + 1, display)?;
-                node = left;
+            while let Expr::Binary(b) = node {
+                normalize(&mut b.rhs, locale, known_name, bindings, depth + 1, display)?;
+                node = &mut b.lhs;
             }
             normalize(node, locale, known_name, bindings, depth, display)?;
         }

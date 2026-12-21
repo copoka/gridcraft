@@ -34,7 +34,7 @@ fn intersection_with_deleted_operand_reparses() {
 
 fn strip_paren(e: &Expr) -> Expr {
     match e {
-        Expr::Binary(op, a, b) => Expr::Binary(*op, Box::new(strip_paren(a)), Box::new(strip_paren(b))),
+        Expr::Binary(b) => Expr::binary(b.op, strip_paren(&b.lhs), strip_paren(&b.rhs)),
         Expr::Paren(x) => strip_paren(x),
         other => other.clone(),
     }
@@ -131,14 +131,15 @@ fn delete_sheet_shrinks_3d_span() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn precedence() -> Result<(), Box<dyn std::error::Error>> {
     let e = parse("1+2*3")?;
-    assert!(matches!(e, Expr::Binary(BinOp::Add, _, _)));
+    assert!(matches!(e, Expr::Binary(b) if b.op == BinOp::Add));
     let e = parse("-2^2")?;
-    assert!(matches!(e, Expr::Binary(BinOp::Pow, _, _)));
+    assert!(matches!(e, Expr::Binary(b) if b.op == BinOp::Pow));
     let e = parse("1&2=\"12\"")?;
-    assert!(matches!(e, Expr::Binary(BinOp::Eq, _, _)));
+    assert!(matches!(e, Expr::Binary(b) if b.op == BinOp::Eq));
     let e = parse("2^3^2")?; // left associative: (2^3)^2
-    let Expr::Binary(BinOp::Pow, l, _) = e else { return Err("not a power".into()) };
-    assert!(matches!(*l, Expr::Binary(BinOp::Pow, _, _)));
+    let Expr::Binary(b) = e else { return Err("not a power".into()) };
+    assert_eq!(b.op, BinOp::Pow);
+    assert!(matches!(b.lhs, Expr::Binary(l) if l.op == BinOp::Pow));
     Ok(())
 }
 
@@ -309,8 +310,11 @@ fn spans() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn unbracketed_this_row_column() -> Result<(), Box<dyn std::error::Error>> {
     // Writers such as xlsxwriter spell `[@Units]` as `[[#This Row],Units]`.
-    let Expr::Binary(BinOp::Mul, a, _) = parse("[[#This Row],Units]*[[#This Row],Price]")? else { return Err("not a product".into()) };
-    let Expr::Struct(s) = *a else { return Err("not a struct".into()) };
+    let Expr::Binary(b) = parse("[[#This Row],Units]*[[#This Row],Price]")? else { return Err("not a product".into()) };
+    if b.op != BinOp::Mul {
+        return Err("not a product".into());
+    }
+    let Expr::Struct(s) = b.lhs else { return Err("not a struct".into()) };
     assert_eq!((s.specifiers.as_slice(), s.col_start.as_deref()), ([StructItem::ThisRow].as_slice(), Some("Units")));
     assert_eq!(rt("[[#This Row],Units]*[[#This Row],Price]"), "[@Units]*[@Price]");
     assert_eq!(rt("Sales[[#This Row],Units]"), "Sales[@Units]");
@@ -370,7 +374,7 @@ fn trim_references() -> Result<(), Box<dyn std::error::Error>> {
     let Expr::Call(_, args) = parse("SUM(A1:.E10)")? else { return Err("unexpected expression".into()) };
     assert!(matches!(args.as_slice(), [Expr::Unary(UnOp::Trim(TrimMode::Trailing), r)] if matches!(**r, Expr::Ref(_))));
     // Decimals, row ranges and dotted names keep their meaning.
-    assert_eq!(parse("1.5+.5")?, Expr::Binary(BinOp::Add, Box::new(Expr::Number(1.5)), Box::new(Expr::Number(0.5))));
+    assert_eq!(parse("1.5+.5")?, Expr::binary(BinOp::Add, Expr::Number(1.5), Expr::Number(0.5)));
     for f in ["SUM(1:5)", "Q1.2026!A1:B2", "my.name+1", "SUM(A1:B2)*1.5", "1.:5"] {
         assert_eq!(rt(f), f);
     }
@@ -410,7 +414,7 @@ fn prints_long_flat_chain_without_deep_recursion() -> Result<(), Box<dyn std::er
     let handle = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
         let mut e = Expr::Number(1.0);
         for _ in 0..20000 {
-            e = Expr::Binary(BinOp::Add, Box::new(e), Box::new(Expr::Number(1.0)));
+            e = Expr::binary(BinOp::Add, e, Expr::Number(1.0));
         }
         let text = print(&e);
         let r1c1 = print_r1c1(&e, gridcraft_core::CellRef { row: 0, col: 0 });
@@ -522,7 +526,7 @@ fn spanish_input_counts_left_operand_of_a_chain_at_the_same_depth() -> Result<()
     let es = |e: &Expr| crate::print_input(e, FormulaLocale::Es, |_| false);
     let deepest = (0..400).take_while(|&n| es(&wrap(n)).is_ok()).last().ok_or("none")?;
     assert!(deepest > 1 && deepest < 400);
-    let chain = Expr::Binary(BinOp::Add, Box::new(wrap(deepest)), Box::new(Expr::Number(1.0)));
+    let chain = Expr::binary(BinOp::Add, wrap(deepest), Expr::Number(1.0));
     assert!(es(&chain).is_ok());
     Ok(())
 }
@@ -645,7 +649,7 @@ fn parse_tokens_reads_another_syntaxs_tokens() -> Result<(), ParseError> {
     assert_eq!(e, parse("SUM(A1,B1)")?);
     assert_eq!(print(&e), "SUM(A1,B1)");
     let e = crate::parse_tokens(toks(vec![Tok::Ref(cell(0)), Tok::Space, Tok::Ref(cell(1))]))?;
-    assert!(matches!(e, Expr::Binary(BinOp::Intersect, ..)));
+    assert!(matches!(e, Expr::Binary(b) if b.op == BinOp::Intersect));
     // A trailing Eof is accepted; leftovers and an empty list are errors.
     assert!(crate::parse_tokens(toks(vec![Tok::Number(1.0), Tok::Eof])).is_ok());
     assert!(crate::parse_tokens(toks(vec![Tok::Number(1.0), Tok::Number(2.0)])).is_err());

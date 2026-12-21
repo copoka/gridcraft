@@ -182,6 +182,18 @@ impl BinOp {
     }
 }
 
+/// One binary operation and its two operands, held inline in a single heap block.
+///
+/// A formula's operator node is one `Box<Binary>`: one allocation per operator holding both
+/// operands, instead of one boxed operand on each side. `=A1*2` therefore builds one tree block,
+/// and a flat chain `=A1+A2+…` one per operator rather than two.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Binary {
+    pub op: BinOp,
+    pub lhs: Expr,
+    pub rhs: Expr,
+}
+
 /// A formula's syntax tree.
 ///
 /// A flat operator chain such as `=A1+A2+…` nests one [`Expr::Binary`] per operator on its
@@ -201,7 +213,7 @@ pub enum Expr {
     Name(String),
     Struct(Box<StructRef>),
     Unary(UnOp, Box<Expr>),
-    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Binary(Box<Binary>),
     /// Function call; the name is upper-case without `_xlfn.`.
     Call(String, Vec<Expr>),
     /// Calling the result of an expression, e.g. `LAMBDA(x,x+1)(2)`.
@@ -212,6 +224,10 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// A binary operation with its operator and both operands in one box.
+    pub fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+        Expr::Binary(Box::new(Binary { op, lhs, rhs }))
+    }
     /// Visits every node depth-first, parents before children, left to right.
     pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         // An explicit stack: a long operator chain must not recurse once per operand.
@@ -223,9 +239,9 @@ impl Expr {
             match e {
                 Expr::Array(rows) => pending.extend(rows.iter().flatten().rev()),
                 Expr::Unary(_, e) | Expr::Paren(e) => pending.push(e),
-                Expr::Binary(_, a, b) => {
-                    pending.push(b);
-                    pending.push(a);
+                Expr::Binary(b) => {
+                    pending.push(&b.rhs);
+                    pending.push(&b.lhs);
                 }
                 Expr::Call(_, args) => pending.extend(args.iter().rev()),
                 Expr::Invoke(c, args) => {
@@ -240,13 +256,13 @@ impl Expr {
     pub fn map(self, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
         // One operator on a non-chain operand (`A1*2`), the common case, needs no spine: rewrite
         // the operands in their boxes.
-        if let Expr::Binary(op, mut a, mut b) = self {
-            if !matches!(*a, Expr::Binary(..)) {
-                *a = std::mem::replace(&mut *a, Expr::Missing).map(f);
-                *b = std::mem::replace(&mut *b, Expr::Missing).map(f);
-                return f(Expr::Binary(op, a, b));
+        if let Expr::Binary(mut b) = self {
+            if !matches!(b.lhs, Expr::Binary(..)) {
+                let lhs = std::mem::replace(&mut b.lhs, Expr::Missing).map(f);
+                let rhs = std::mem::replace(&mut b.rhs, Expr::Missing).map(f);
+                return f(Expr::binary(b.op, lhs, rhs));
             }
-            return Expr::Binary(op, a, b).map_chain(f);
+            return Expr::Binary(b).map_chain(f);
         }
         self.map_chain(f)
     }
@@ -255,9 +271,10 @@ impl Expr {
         // innermost operand outwards, in the order a recursive rewrite would visit the nodes.
         let mut spine = Vec::new();
         let mut node = self;
-        while let Expr::Binary(op, a, b) = node {
-            spine.push((op, b));
-            node = *a;
+        while let Expr::Binary(b) = node {
+            let Binary { op, lhs, rhs } = *b;
+            spine.push((op, rhs));
+            node = lhs;
         }
         let e = match node {
             Expr::Array(rows) => Expr::Array(rows.into_iter().map(|r| r.into_iter().map(|e| e.map(f)).collect()).collect()),
@@ -270,7 +287,7 @@ impl Expr {
         let mut acc = f(e);
         while let Some((op, b)) = spine.pop() {
             let b = b.map(f);
-            acc = f(Expr::Binary(op, Box::new(acc), Box::new(b)));
+            acc = f(Expr::binary(op, acc, b));
         }
         acc
     }
@@ -299,17 +316,17 @@ impl Expr {
 impl Clone for Expr {
     fn clone(&self) -> Self {
         // One operator on a non-chain operand needs no spine.
-        if let Expr::Binary(op, a, b) = self
-            && !matches!(**a, Expr::Binary(..))
+        if let Expr::Binary(b) = self
+            && !matches!(b.lhs, Expr::Binary(..))
         {
-            return Expr::Binary(*op, a.clone(), b.clone());
+            return Expr::binary(b.op, b.lhs.clone(), b.rhs.clone());
         }
         // Copy the left spine of an operator chain in a loop (see [`Expr`]).
         let mut spine = Vec::new();
         let mut node = self;
-        while let Expr::Binary(op, a, b) = node {
-            spine.push((*op, b));
-            node = a;
+        while let Expr::Binary(b) = node {
+            spine.push((b.op, &b.rhs));
+            node = &b.lhs;
         }
         let mut acc = match node {
             Expr::Number(n) => Expr::Number(*n),
@@ -321,14 +338,14 @@ impl Clone for Expr {
             Expr::Name(n) => Expr::Name(n.clone()),
             Expr::Struct(s) => Expr::Struct(s.clone()),
             Expr::Unary(op, e) => Expr::Unary(*op, e.clone()),
-            Expr::Binary(op, a, b) => Expr::Binary(*op, a.clone(), b.clone()),
+            Expr::Binary(b) => Expr::binary(b.op, b.lhs.clone(), b.rhs.clone()),
             Expr::Call(n, args) => Expr::Call(n.clone(), args.clone()),
             Expr::Invoke(c, args) => Expr::Invoke(c.clone(), args.clone()),
             Expr::Missing => Expr::Missing,
             Expr::Paren(e) => Expr::Paren(e.clone()),
         };
         while let Some((op, b)) = spine.pop() {
-            acc = Expr::Binary(op, Box::new(acc), b.clone());
+            acc = Expr::binary(op, acc, b.clone());
         }
         acc
     }
@@ -343,13 +360,13 @@ impl PartialEq for Expr {
         let mut right_operands = Vec::new();
         let equal = loop {
             match (x, y) {
-                (Expr::Binary(o1, a1, b1), Expr::Binary(o2, a2, b2)) => {
-                    if o1 != o2 {
+                (Expr::Binary(b1), Expr::Binary(b2)) => {
+                    if b1.op != b2.op {
                         return false;
                     }
-                    right_operands.push((b1, b2));
-                    x = a1;
-                    y = a2;
+                    right_operands.push((&b1.rhs, &b2.rhs));
+                    x = &b1.lhs;
+                    y = &b2.lhs;
                 }
                 (Expr::Number(a), Expr::Number(b)) => break a == b,
                 (Expr::Text(a), Expr::Text(b)) => break a == b,

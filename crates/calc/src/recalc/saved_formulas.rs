@@ -132,9 +132,9 @@ fn contains_unknown_call(wb: &Workbook, sheet: usize, root: &Expr) -> bool {
             }
             Expr::Array(rows) => pending.extend(rows.iter().flatten().rev().map(Visit::Expr)),
             Expr::Unary(_, expr) | Expr::Paren(expr) => pending.push(Visit::Expr(expr)),
-            Expr::Binary(_, left, right) => {
-                pending.push(Visit::Expr(right));
-                pending.push(Visit::Expr(left));
+            Expr::Binary(b) => {
+                pending.push(Visit::Expr(&b.rhs));
+                pending.push(Visit::Expr(&b.lhs));
             }
             Expr::Invoke(callee, args) => {
                 pending.extend(args.iter().rev().map(Visit::Expr));

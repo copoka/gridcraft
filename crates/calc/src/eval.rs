@@ -489,17 +489,17 @@ impl<'h> Evaluator<'h> {
     /// `IF` branches or an inner step: `=A1-B1` is 0 over two numbers one ulp apart, `=(A1-B1)` is not.
     pub fn value_root(&mut self, e: &Expr) -> Value {
         match e {
-            Expr::Binary(op @ (BinOp::Add | BinOp::Sub), a, b) => {
+            Expr::Binary(b) if matches!(b.op, BinOp::Add | BinOp::Sub) => {
                 // The root skips `eval`, so it must pass `eval`'s guards itself: a name that refers to
                 // itself (directly or through cells) is bounded only by them.
                 if let Err(x) = self.enter() {
                     return Value::Error(x);
                 }
-                let x = self.value(a);
-                let y = self.value(b);
+                let x = self.value(&b.lhs);
+                let y = self.value(&b.rhs);
                 self.depth -= 1;
                 let sys = self.host.workbook().date_system;
-                zip2(&x, &y, |l, r| binary_scalar_snapped(*op, l, r, sys))
+                zip2(&x, &y, |l, r| binary_scalar_snapped(b.op, l, r, sys))
             }
             _ => self.value(e),
         }
@@ -662,7 +662,7 @@ impl<'h> Evaluator<'h> {
             Expr::Name(n) => self.name(n),
             Expr::Struct(s) => self.structured(s),
             Expr::Unary(op, x) => self.unary(*op, x),
-            Expr::Binary(op, a, b) => self.binary(*op, a, b),
+            Expr::Binary(b) => self.binary(b.op, &b.lhs, &b.rhs),
             Expr::Call(name, args) => self.call(name, args),
             Expr::Invoke(callee, args) => {
                 let f = self.eval(callee);
@@ -756,7 +756,7 @@ impl<'h> Evaluator<'h> {
             // the name is used (name probe, observed on Windows Excel 16.0.20430). Only a
             // value-producing add or subtract needs it; any other body, a range included, stays as it is.
             let r = match expr {
-                Expr::Binary(BinOp::Add | BinOp::Sub, ..) => Ev::V(self.value_root(expr)),
+                Expr::Binary(b) if matches!(b.op, BinOp::Add | BinOp::Sub) => Ev::V(self.value_root(expr)),
                 _ => self.eval(expr),
             };
             self.env = caller_env;
@@ -936,11 +936,11 @@ impl<'h> Evaluator<'h> {
                 // of one level of recursion per operator (past the depth limit it was an error).
                 let mut rest = vec![(op, b)];
                 let mut left = a;
-                while let Expr::Binary(o, l, r) = left
-                    && !matches!(o, BinOp::Range | BinOp::Union | BinOp::Intersect)
+                while let Expr::Binary(node) = left
+                    && !matches!(node.op, BinOp::Range | BinOp::Union | BinOp::Intersect)
                 {
-                    rest.push((*o, r.as_ref()));
-                    left = l.as_ref();
+                    rest.push((node.op, &node.rhs));
+                    left = &node.lhs;
                 }
                 let mut acc = self.value(left);
                 while let Some((o, r)) = rest.pop() {

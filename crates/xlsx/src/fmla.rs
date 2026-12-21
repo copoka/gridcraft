@@ -2,7 +2,7 @@
 //! prefixes for newer functions).
 
 use gridcraft_core::quote_sheet;
-use gridcraft_formula::Expr;
+use gridcraft_formula::{Binary, Expr};
 use gridcraft_model::{Formula, Sheet};
 
 struct Xlsx;
@@ -54,19 +54,24 @@ fn prefix_params(e: Expr, scope: &[String]) -> Expr {
         Expr::Name(n) if scope.iter().any(|s| s.eq_ignore_ascii_case(&n)) => Expr::Name(format!("{PARAM_PREFIX}{n}")),
         Expr::Unary(op, x) => Expr::Unary(op, sub(x, scope)),
         Expr::Paren(x) => Expr::Paren(sub(x, scope)),
-        Expr::Binary(op, a, b) if !matches!(*a, Expr::Binary(..)) => Expr::Binary(op, sub(a, scope), sub(b, scope)),
-        Expr::Binary(op, a, b) => {
+        Expr::Binary(b) if !matches!(b.lhs, Expr::Binary(..)) => {
+            let Binary { op, lhs, rhs } = *b;
+            Expr::binary(op, prefix_params(lhs, scope), prefix_params(rhs, scope))
+        }
+        Expr::Binary(b) => {
             // A long chain such as A1+A2+… nests on its left: follow it in a loop, not one
             // level of recursion per operand.
-            let mut spine = vec![(op, b)];
-            let mut left = *a;
-            while let Expr::Binary(op, a, b) = left {
-                spine.push((op, b));
-                left = *a;
+            let Binary { op, lhs, rhs } = *b;
+            let mut spine = vec![(op, rhs)];
+            let mut left = lhs;
+            while let Expr::Binary(b) = left {
+                let Binary { op, lhs, rhs } = *b;
+                spine.push((op, rhs));
+                left = lhs;
             }
             let mut acc = prefix_params(left, scope);
             while let Some((op, b)) = spine.pop() {
-                acc = Expr::Binary(op, Box::new(acc), sub(b, scope));
+                acc = Expr::binary(op, acc, prefix_params(b, scope));
             }
             acc
         }
@@ -148,7 +153,7 @@ fn expr_to_file(e: Expr) -> String {
 /// parser): a binary operation other than a union, and a prefix or postfix operator.
 fn rewrapped_by_single(e: &Expr) -> bool {
     use gridcraft_formula::{BinOp, UnOp};
-    matches!(e, Expr::Binary(op, ..) if *op != BinOp::Union) || matches!(e, Expr::Unary(UnOp::Neg | UnOp::Plus | UnOp::Percent, _))
+    matches!(e, Expr::Binary(b) if b.op != BinOp::Union) || matches!(e, Expr::Unary(UnOp::Neg | UnOp::Plus | UnOp::Percent, _))
 }
 
 /// `_xlpm.x` → `x` (any case, as the parser upper-cases function names).

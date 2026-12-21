@@ -185,15 +185,15 @@ pub fn references_in_order(wb: &Workbook, sheet: usize, e: &Expr) -> Vec<Area> {
             Expr::Ref(r) => {
                 push_area(wb, sheet, &mut out, None, r, r.range(), usize::MAX);
             }
-            Expr::Binary(BinOp::Range, a, b) => {
+            Expr::Binary(b) if b.op == BinOp::Range => {
                 ranges.push(Boxes::default());
                 pending.push(Step::Close);
-                pending.push(Step::Visit(b));
-                pending.push(Step::Visit(a));
+                pending.push(Step::Visit(&b.rhs));
+                pending.push(Step::Visit(&b.lhs));
             }
-            Expr::Binary(_, a, b) => {
-                pending.push(Step::Visit(b));
-                pending.push(Step::Visit(a));
+            Expr::Binary(b) => {
+                pending.push(Step::Visit(&b.rhs));
+                pending.push(Step::Visit(&b.lhs));
             }
             Expr::Unary(_, y) | Expr::Paren(y) => pending.push(Step::Visit(y)),
             Expr::Array(rows) => pending.extend(rows.iter().flatten().rev().map(Step::Visit)),
@@ -1259,7 +1259,7 @@ impl Walk<'_, '_> {
                 // references inside it, not only those references. A range whose left operand is a
                 // range (`X:(B1):(C1)`) is one list: its operands, the left one's included, fill it, and
                 // it closes once. A trim reference (`A1:.B9`) is the range operator with a modifier.
-                Expr::Binary(BinOp::Range, a, b) => {
+                Expr::Binary(b) if b.op == BinOp::Range => {
                     if !link {
                         // The range's own list: a name already added to the enclosing list still counts
                         // towards its box.
@@ -1267,12 +1267,12 @@ impl Walk<'_, '_> {
                         self.taken.push(Taken::default());
                         state.pending.push(Step::Close);
                     }
-                    state.pending.push(Step::Visit { expr: b, in_range: true, link: false });
-                    state.pending.push(Step::Visit { expr: a, in_range: true, link: matches!(**a, Expr::Binary(BinOp::Range, ..)) });
+                    state.pending.push(Step::Visit { expr: &b.rhs, in_range: true, link: false });
+                    state.pending.push(Step::Visit { expr: &b.lhs, in_range: true, link: matches!(&b.lhs, Expr::Binary(l) if l.op == BinOp::Range) });
                 }
-                Expr::Binary(_, a, b) => {
-                    state.pending.push(visit(b, false));
-                    state.pending.push(visit(a, matches!(&**a, Expr::Binary(op, ..) if *op != BinOp::Range)));
+                Expr::Binary(b) => {
+                    state.pending.push(visit(&b.rhs, false));
+                    state.pending.push(visit(&b.lhs, matches!(&b.lhs, Expr::Binary(l) if l.op != BinOp::Range)));
                 }
                 Expr::Invoke(callee, args) => {
                     state.pending.extend(args.iter().rev().map(|x| visit(x, false)));

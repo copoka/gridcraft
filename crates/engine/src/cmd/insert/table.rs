@@ -443,9 +443,10 @@ fn map_scoped(
     // followed in a loop and only real nesting recurses, which the parser bounds.
     let mut spine = Vec::new();
     let mut node = e;
-    while let Expr::Binary(op, a, b) = node {
-        spine.push((op, b));
-        node = *a;
+    while let Expr::Binary(b) = node {
+        let (op, lhs, rhs) = (b.op, b.lhs, b.rhs);
+        spine.push((op, rhs));
+        node = lhs;
     }
     let e = match node {
         Expr::Array(rows) => Expr::Array(rows.into_iter().map(|r| r.into_iter().map(|e| map_scoped(e, bound, f)).collect()).collect()),
@@ -498,8 +499,8 @@ fn map_scoped(
     // Rebuild the chain innermost first, so every parent sees its rewritten children.
     let mut e = f(e, bound);
     while let Some((op, b)) = spine.pop() {
-        let b = map_scoped(*b, bound, f);
-        e = f(Expr::Binary(op, Box::new(e), Box::new(b)), bound);
+        let b = map_scoped(b, bound, f);
+        e = f(Expr::binary(op, e, b), bound);
     }
     e
 }

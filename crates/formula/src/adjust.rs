@@ -264,11 +264,11 @@ fn changes_any(e: &Expr, target: &str, same_host: bool, edits: &[Edit]) -> bool 
     let mut node = e;
     loop {
         match node {
-            Expr::Binary(_, a, b) => {
-                if changes_any(b, target, same_host, edits) {
+            Expr::Binary(b) => {
+                if changes_any(&b.rhs, target, same_host, edits) {
                     return true;
                 }
-                node = a;
+                node = &b.lhs;
             }
             Expr::Unary(_, inner) | Expr::Paren(inner) => node = inner,
             Expr::Array(rows) => return rows.iter().flatten().any(|x| changes_any(x, target, same_host, edits)),
@@ -308,9 +308,9 @@ pub fn adjust_in_place(e: &mut Expr, host: &str, target: &str, edit: &Edit) -> b
     let mut node = &mut *e;
     loop {
         match node {
-            Expr::Binary(_, a, b) => {
-                changed |= adjust_in_place(b, host, target, edit);
-                node = &mut **a;
+            Expr::Binary(b) => {
+                changed |= adjust_in_place(&mut b.rhs, host, target, edit);
+                node = &mut b.lhs;
             }
             Expr::Unary(_, inner) | Expr::Paren(inner) => node = &mut **inner,
             Expr::Array(rows) => {
@@ -384,22 +384,22 @@ pub fn adjust_clone(e: &Expr, host: &str, target: &str, edit: &Edit) -> Option<E
 /// The owned tree [`adjust_clone_many`] answers, with `changed` recording whether any reference
 /// moved. A long left spine of operators is followed in a loop, as [`adjust_in_place`] does.
 fn clone_adjusted(e: &Expr, target: &str, same_host: bool, edits: &[Edit], changed: &mut bool) -> Expr {
-    if let Expr::Binary(op, a, b) = e
-        && !matches!(**a, Expr::Binary(..))
+    if let Expr::Binary(b) = e
+        && !matches!(b.lhs, Expr::Binary(..))
     {
-        let a = clone_adjusted(a, target, same_host, edits, changed);
-        let b = clone_adjusted(b, target, same_host, edits, changed);
-        return Expr::Binary(*op, Box::new(a), Box::new(b));
+        let lhs = clone_adjusted(&b.lhs, target, same_host, edits, changed);
+        let rhs = clone_adjusted(&b.rhs, target, same_host, edits, changed);
+        return Expr::binary(b.op, lhs, rhs);
     }
     let mut spine: Vec<(BinOp, Expr)> = Vec::new();
     let mut node = e;
-    while let Expr::Binary(op, a, b) = node {
-        spine.push((*op, clone_adjusted(b, target, same_host, edits, changed)));
-        node = a;
+    while let Expr::Binary(b) = node {
+        spine.push((b.op, clone_adjusted(&b.rhs, target, same_host, edits, changed)));
+        node = &b.lhs;
     }
     let mut acc = clone_leaf(node, target, same_host, edits, changed);
     while let Some((op, b)) = spine.pop() {
-        acc = Expr::Binary(op, Box::new(acc), Box::new(b));
+        acc = Expr::binary(op, acc, b);
     }
     acc
 }
@@ -480,10 +480,10 @@ fn clone_leaf(e: &Expr, target: &str, same_host: bool, edits: &[Edit], changed: 
             Box::new(clone_adjusted(callee, target, same_host, edits, changed)),
             args.iter().map(|x| clone_adjusted(x, target, same_host, edits, changed)).collect(),
         ),
-        Expr::Binary(op, a, b) => {
-            let a = clone_adjusted(a, target, same_host, edits, changed);
-            let b = clone_adjusted(b, target, same_host, edits, changed);
-            Expr::Binary(*op, Box::new(a), Box::new(b))
+        Expr::Binary(b) => {
+            let lhs = clone_adjusted(&b.lhs, target, same_host, edits, changed);
+            let rhs = clone_adjusted(&b.rhs, target, same_host, edits, changed);
+            Expr::binary(b.op, lhs, rhs)
         }
     }
 }

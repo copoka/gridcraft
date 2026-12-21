@@ -2784,3 +2784,30 @@ REGEXEXTRACT horizontal spill — multi-match results spill across a row instead
 - **State.** `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) remain
   `mergeable=true` (API); `.opencode/agents/gridcraft-envoy.md` refreshed for
   the current phase and drift. Pushed to `fork:collab/integration`.
+
+## 134. A binary operation holds both operands in one box; drift origin/main 894b418bf merged (2026-12-21)
+
+The column move's rewrite still paid two boxed operand allocations per binary node: `=B2*1.1`
+allocated its left and right operands separately, so 60 000 rewritten formulas paid three
+allocations each (two operands and the formula's `Arc`). `Expr::Binary` now holds one
+`Box<Binary>` — `Binary { op, lhs, rhs }` — with both operands inline in that block, so an
+operator node is one allocation (120 B instead of two 56 B blocks with their headers); `Expr`
+stays 56 B and `Formula` 112 B, the binary payload in `Expr` shrinks 24 -> 8 B.
+- **Measured** (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, before/after
+  binaries interleaved on one host, 20 000 rows / 80 000 formulas, load ~7–12): the rewrite
+  2.9–3.4 -> 2.5–3.1 ms (medians 3.1 -> 2.8, ~10%), the first read of the rewritten trees
+  1.1–1.4 -> 0.8–0.9 ms (~30%, operands inline), the command 39–41 -> 38–39 ms against
+  440–480 ms through the wholesale walk; plan and cell window unchanged.
+- **Correctness.** formula/calc/model/xlsx suites, `app_line_rewrite` (conformance, `.xlsx`
+  commit, three-steps store oracle) and sequence fuzz green.
+- **Drift.** `origin/main` `894b418bf` (+10 after `ecf2ba809`: shared Region parser for
+  DATEVALUE/TIMEVALUE #1886, region display #3712, chart style index, point mode, native Mac
+  workflows) merged as `47b496b10`: `apps/gridcraft/src/main.rs` conflict resolved by keeping
+  both `--live-link` and `--region`; `.github` stays on the branch base; pins/Cargo untouched.
+- **Next.** Remaining at 80 000 formulas: the hinted rewrite's per-band copy of the touched
+  bands and the formula's own `Arc` allocation; external item stays the re-pin on the merged
+  `craft-libs`.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps,
+6571 tests run, 6571 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `894b418bf` (0
+behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`,
+relay and `.github` untouched. Pushed to `fork:collab/integration`.

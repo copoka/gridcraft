@@ -242,7 +242,11 @@ fn has_incomplete_list_range(source: &str) -> bool {
     if !source.contains(':') || !source.contains('$') {
         return false;
     }
-    let Ok(Expr::Binary(BinOp::Range, left, right)) = gridcraft_formula::parse(source) else { return false };
+    let Ok(Expr::Binary(b)) = gridcraft_formula::parse(source) else { return false };
+    if b.op != BinOp::Range {
+        return false;
+    }
+    let (left, right) = (&b.lhs, &b.rhs);
     let cell = |expr: &Expr| matches!(expr, Expr::Ref(Reference { kind: RefKind::Cell(_), .. }));
     let incomplete = |expr: &Expr| {
         let Expr::Name(name) = expr else { return false };
@@ -251,7 +255,7 @@ fn has_incomplete_list_range(source: &str) -> bool {
         let column = endpoint.strip_suffix('$').unwrap_or(endpoint);
         gridcraft_core::letters_to_col(column).is_some() || endpoint.parse::<u32>().is_ok_and(|row| (1..=gridcraft_core::MAX_ROWS).contains(&row))
     };
-    (cell(&left) && incomplete(&right)) || (incomplete(&left) && cell(&right))
+    (cell(left) && incomplete(right)) || (incomplete(left) && cell(right))
 }
 
 /// Whether a list rule's source is a literal list (`"a,b"`, or `a,b` typed without quotes) rather

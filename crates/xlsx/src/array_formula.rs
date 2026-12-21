@@ -437,7 +437,7 @@ impl<'a> Legacy<'a> {
         let (e, kind) = self.node(e, sheet, ctx, depth);
         self.union_arg = false;
         if ctx == Ctx::Value && kind == Kind::Ref {
-            if matches!(e, Expr::Binary(BinOp::Union, ..)) && !union_arg {
+            if matches!(&e, Expr::Binary(b) if b.op == BinOp::Union) && !union_arg {
                 // A union, which only stands in parentheses, as an operand: Excel has no legacy
                 // text for its `@` (it shows `(F25,F26)%`), and the operator gives #VALUE! either
                 // way. A function's argument is intersected, as the function would spill it.
@@ -627,7 +627,7 @@ impl<'a> Legacy<'a> {
             while let Expr::Paren(x) | Expr::Unary(UnOp::At, x) = operand {
                 operand = x;
             }
-            self.union_arg = arg_ctx == Ctx::Value && matches!(operand, Expr::Binary(BinOp::Union, ..));
+            self.union_arg = arg_ctx == Ctx::Value && matches!(operand, Expr::Binary(b) if b.op == BinOp::Union);
             let (arg, kind) = self.expr(arg, sheet, arg_ctx, depth);
             // A value parameter given several values evaluates the function once per value.
             lifted |= match param {
@@ -739,7 +739,8 @@ impl Legacy<'_> {
         let mut spine = Vec::new();
         let mut cur = e;
         let mut cur_ctx = ctx;
-        while let Expr::Binary(op, a, b) = cur {
+        while let Expr::Binary(b) = cur {
+            let gridcraft_formula::Binary { op, lhs, rhs } = *b;
             if !spine.is_empty() {
                 // The caller's `expr` counted the outermost operation.
                 if self.remaining == 0 {
@@ -748,14 +749,14 @@ impl Legacy<'_> {
                     self.remaining -= 1;
                 }
             }
-            spine.push((op, *b, cur_ctx));
+            spine.push((op, rhs, cur_ctx));
             cur_ctx = operand(op, cur_ctx);
-            cur = *a;
+            cur = lhs;
         }
         let (mut acc, mut kind) = self.expr(cur, sheet, cur_ctx, depth);
         for (i, (op, b, node_ctx)) in spine.into_iter().enumerate().rev() {
             let (b, kb) = self.expr(b, sheet, operand(op, node_ctx), depth);
-            let node = Expr::Binary(op, Box::new(acc), Box::new(b));
+            let node = Expr::binary(op, acc, b);
             let k = if matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect) {
                 Kind::Ref
             } else if kind == Kind::Scalar && kb == Kind::Scalar {

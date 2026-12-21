@@ -1188,9 +1188,10 @@ impl Workbook {
                     areas.push((si, r.range()));
                 }
                 Expr::Paren(x) => pending.push((home, *x, depth)),
-                Expr::Binary(BinOp::Union, a, b) => {
-                    pending.push((home, *b, depth));
-                    pending.push((home, *a, depth));
+                Expr::Binary(b) if b.op == BinOp::Union => {
+                    let gridcraft_formula::Binary { lhs, rhs, .. } = *b;
+                    pending.push((home, rhs, depth));
+                    pending.push((home, lhs, depth));
                 }
                 Expr::Name(n) => {
                     if depth >= MAX_NAME_DEPTH || names_left == 0 {

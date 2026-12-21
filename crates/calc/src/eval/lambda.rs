@@ -101,7 +101,7 @@ impl<'h> Evaluator<'h> {
         // on Windows Excel 16.0.20430). A LET, IF, parenthesis or unary sign at the root of the body does not.
         // A call in tail position replaces this one instead of nesting under it, so a tail recursion
         // uses no more native stack at 5,000 deep than at 5. Each link still spends fuel.
-        let snap_root = |body: &Expr| matches!(body, Expr::Binary(BinOp::Add | BinOp::Sub, ..));
+        let snap_root = |body: &Expr| matches!(body, Expr::Binary(b) if matches!(b.op, BinOp::Add | BinOp::Sub));
         let mut tails = 0;
         let mut step = if snap_root(&l.body) { Tail::Done(Ev::V(self.value_root(&l.body))) } else { self.tail_step(&l.body) };
         let r = loop {

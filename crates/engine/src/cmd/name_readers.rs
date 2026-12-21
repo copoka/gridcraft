@@ -222,9 +222,9 @@ fn may_give_reference(formula: &str) -> bool {
         match x {
             Expr::Ref(_) | Expr::Struct(_) | Expr::Invoke(..) | Expr::Name(_) => return true,
             Expr::Paren(y) | Expr::Unary(UnOp::At | UnOp::Spill | UnOp::Trim(_), y) => pending.push(y),
-            Expr::Binary(BinOp::Range | BinOp::Union | BinOp::Intersect, a, b) => {
-                pending.push(a);
-                pending.push(b);
+            Expr::Binary(b) if matches!(b.op, BinOp::Range | BinOp::Union | BinOp::Intersect) => {
+                pending.push(&b.lhs);
+                pending.push(&b.rhs);
             }
             Expr::Call(f, _) => match gridcraft_calc::call_gives(f) {
                 CallGives::Value => {}
@@ -324,9 +324,9 @@ fn for_each_mention(e: &Expr, mut f: impl FnMut(&str)) {
             }
             Expr::Array(rows) => pending.extend(rows.iter().flatten().rev().map(Step::Visit)),
             Expr::Unary(_, y) | Expr::Paren(y) => pending.push(Step::Visit(y)),
-            Expr::Binary(_, a, b) => {
-                pending.push(Step::Visit(b));
-                pending.push(Step::Visit(a));
+            Expr::Binary(b) => {
+                pending.push(Step::Visit(&b.rhs));
+                pending.push(Step::Visit(&b.lhs));
             }
             Expr::Invoke(callee, args) => {
                 pending.extend(args.iter().rev().map(Step::Visit));

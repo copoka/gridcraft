@@ -405,10 +405,10 @@ fn write_expr(s: &mut String, e: &Expr, d: &dyn Dialect) {
                 }
                 UnOp::Trim(mode) => match &**x {
                     Expr::Ref(r) if !matches!(r.kind, RefKind::Cell(_)) => d.reference(s, r, mode.symbol()),
-                    Expr::Binary(BinOp::Range, a, b) => {
-                        write_expr(s, a, d);
+                    Expr::Binary(b) if b.op == BinOp::Range => {
+                        write_expr(s, &b.lhs, d);
                         s.push_str(mode.symbol());
-                        write_expr(s, b, d);
+                        write_expr(s, &b.rhs, d);
                     }
                     // A reference that became #REF! stays `#REF!`.
                     Expr::Error(_) => write_expr(s, x, d),
@@ -427,9 +427,9 @@ fn write_expr(s: &mut String, e: &Expr, d: &dyn Dialect) {
             // tree one level deeper per operator, and recursing on it could exhaust the stack.
             let mut rest: Vec<(&BinOp, &Expr)> = Vec::new();
             let mut first = e;
-            while let Expr::Binary(op, a, b) = first {
-                rest.push((op, b));
-                first = a;
+            while let Expr::Binary(b) = first {
+                rest.push((&b.op, &b.rhs));
+                first = &b.lhs;
             }
             write_expr(s, first, d);
             for (op, right) in rest.into_iter().rev() {

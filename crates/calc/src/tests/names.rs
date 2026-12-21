@@ -849,9 +849,10 @@ fn nesting_past_what_the_parser_allows_resolves_on_a_small_stack() {
         while let Some(e) = pending.pop() {
             match e {
                 Expr::Unary(_, inner) | Expr::Paren(inner) => pending.push(*inner),
-                Expr::Binary(_, left, right) => {
-                    pending.push(*left);
-                    pending.push(*right);
+                Expr::Binary(b) => {
+                    let gridcraft_formula::Binary { lhs, rhs, .. } = *b;
+                    pending.push(lhs);
+                    pending.push(rhs);
                 }
                 _ => {}
             }
@@ -865,8 +866,8 @@ fn nesting_past_what_the_parser_allows_resolves_on_a_small_stack() {
                 ("unary minus", |e| Expr::Unary(UnOp::Neg, Box::new(e))),
                 ("parentheses", |e| Expr::Paren(Box::new(e))),
                 ("percent", |e| Expr::Unary(UnOp::Percent, Box::new(e))),
-                ("ranges", |e| Expr::Binary(BinOp::Range, Box::new(e), Box::new(Expr::Number(1.0)))),
-                ("additions", |e| Expr::Binary(BinOp::Add, Box::new(e), Box::new(Expr::Number(1.0)))),
+                ("ranges", |e| Expr::binary(BinOp::Range, e, Expr::Number(1.0))),
+                ("additions", |e| Expr::binary(BinOp::Add, e, Expr::Number(1.0))),
             ];
             for (kind, wrap) in wraps {
                 for levels in [255, 256, 10_000, 100_000] {

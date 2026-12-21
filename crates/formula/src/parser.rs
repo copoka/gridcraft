@@ -219,7 +219,7 @@ fn wrapper_height(e: &Expr) -> usize {
                 pending.push((callee, h + 1));
                 pending.extend(args.iter().map(|a| (a, h + 1)));
             }
-            Expr::Binary(_, a, b) => pending.extend([(&**a, h), (&**b, h)]),
+            Expr::Binary(b) => pending.extend([(&b.lhs, h), (&b.rhs, h)]),
             Expr::Call(_, args) => pending.extend(args.iter().map(|a| (a, h))),
             Expr::Array(rows) => pending.extend(rows.iter().flatten().map(|a| (a, h))),
             _ => {}
@@ -628,7 +628,7 @@ fn combine(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     {
         return Expr::Ref(Reference { sheet: a.sheet.clone(), kind: RefKind::Range(*x, *y) });
     }
-    Expr::Binary(op, Box::new(lhs), Box::new(rhs))
+    Expr::binary(op, lhs, rhs)
 }
 
 /// Parses the inside of `Table[...]`. Text between the bracketed items may only be the `,` and
