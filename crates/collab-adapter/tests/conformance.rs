@@ -4,7 +4,7 @@
 
 use gridcraft_collab_adapter::{
     ApplyError, Axis, CellInput, ChangeSet, DocumentImage, EditError, Op, Origin, Presence, PresenceKind, PresenceValue, Replica, Role, Room,
-    SheetKeptDrawings, SheetKey, presence_kind,
+    SheetKeptDrawings, SheetKey, Snapshot, presence_kind,
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{
@@ -233,7 +233,7 @@ fn a_replayed_change_set_changes_nothing() {
 #[test]
 fn a_version_gap_is_refused() {
     let mut bob = Replica::blank("bob", Role::Edit);
-    let ahead = ChangeSet { version: 2, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "5")] };
+    let ahead = ChangeSet { version: 2, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "5")], recalc: None };
     assert_eq!(bob.apply_remote(&ahead), Err(ApplyError::VersionGap { current: 0, got: 2 }));
     assert_eq!(bob.value(key(0), "A1"), Some(Value::Empty));
 }
@@ -495,7 +495,7 @@ fn a_structural_change_set_and_its_undo_survive_the_wire() {
 #[test]
 fn the_last_visible_sheet_cannot_be_deleted() {
     let mut bob = Replica::blank("bob", Role::Edit);
-    let delete = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::DeleteSheet { sheet: key(0) }] };
+    let delete = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::DeleteSheet { sheet: key(0) }], recalc: None };
     assert_eq!(bob.apply_remote(&delete), Err(ApplyError::LastSheet));
     assert_eq!(bob.sheet_key("Sheet1"), Some(key(0)));
     assert_eq!(bob.version(), 0);
@@ -505,9 +505,11 @@ fn the_last_visible_sheet_cannot_be_deleted() {
 fn a_reversed_range_is_refused_before_it_can_underflow() {
     let mut bob = Replica::blank("bob", Role::Edit);
     let reversed = RangeRef { start: CellRef::new(1, 0), end: CellRef::new(0, 0) };
-    let merge = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Merge { sheet: key(0), range: reversed }] };
+    let merge =
+        ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Merge { sheet: key(0), range: reversed }], recalc: None };
     assert_eq!(bob.apply_remote(&merge), Err(ApplyError::InvalidRange(reversed)));
-    let unmerge = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Unmerge { sheet: key(0), range: reversed }] };
+    let unmerge =
+        ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Unmerge { sheet: key(0), range: reversed }], recalc: None };
     assert_eq!(bob.apply_remote(&unmerge), Err(ApplyError::InvalidRange(reversed)));
     assert_eq!(bob.workbook().sheet(0).map(|sheet| sheet.merges.len()), Some(0));
 }
@@ -552,7 +554,7 @@ fn a_viewer_has_presence_but_the_relay_refuses_its_write() {
     room.join("vic", Role::View);
     room.announce("vic", PresenceValue::Cursor(at("D4"))).expect("a viewer may send presence");
 
-    let forged = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "9")] };
+    let forged = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "9")], recalc: None };
     assert_eq!(room.submit("vic", forged), Err(ApplyError::Forbidden("vic".into())));
     assert_eq!(room.presence().get("vic", PresenceKind::Cursor), Some(&PresenceValue::Cursor(at("D4"))), "the viewer stays visible");
 }
@@ -563,7 +565,7 @@ fn the_relay_takes_the_author_from_the_session_not_the_change_set() {
     room.join("ann", Role::Edit);
     room.join("vic", Role::View);
 
-    let change = ChangeSet { version: 1, actor: "vic".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "7")] };
+    let change = ChangeSet { version: 1, actor: "vic".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "7")], recalc: None };
     let accepted = room.submit("ann", change).expect("the session author writes");
     assert_eq!(accepted.actor, "ann", "the body's author is not trusted");
 }
@@ -578,7 +580,7 @@ fn a_revoked_peer_loses_its_write_and_its_presence() {
     assert_eq!(room.role("ann"), None);
     assert!(room.presence().peers().is_empty(), "revocation clears presence");
 
-    let change = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "1")] };
+    let change = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "1")], recalc: None };
     assert_eq!(room.submit("ann", change), Err(ApplyError::NotInSession("ann".into())));
     assert_eq!(room.announce("ann", PresenceValue::Cursor(at("A2"))), Err(ApplyError::NotInSession("ann".into())));
 }
@@ -624,6 +626,7 @@ fn the_relay_refuses_a_reserved_op_from_an_editor() {
         actor: "ann".into(),
         origin: Origin::Undo,
         ops: vec![Op::RestoreCell { sheet: key(0), at: at("A1"), cell: None, picture: None }],
+        recalc: None,
     };
     assert_eq!(room.submit("ann", change), Err(ApplyError::ReservedOp));
 }
@@ -1190,7 +1193,8 @@ fn a_structural_image_carries_the_kept_anchors_to_a_receiver() {
     let drawings = gridcraft_xlsx::snapshot_kept_drawings(sheet).expect("the kept anchors read");
     let parts = gridcraft_xlsx::snapshot_kept_parts(sheet);
     let image = DocumentImage { workbook: source, keys: vec![key(0)], version: 0, kept: vec![SheetKeptDrawings { key: key(0), drawings, parts }] };
-    let set = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Undo, ops: vec![Op::RestoreStructure { image: Box::new(image) }] };
+    let set =
+        ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Undo, ops: vec![Op::RestoreStructure { image: Box::new(image) }], recalc: None };
     // The anchors travel through the wire form, not only the in-memory image.
     let wire = serde_json::to_string(&set).expect("an image serialises");
     let set: ChangeSet = serde_json::from_str(&wire).expect("and parses back");
@@ -1267,6 +1271,7 @@ fn a_structural_image_recorded_at_or_after_its_set_is_stale() {
         ops: vec![Op::RestoreStructure {
             image: Box::new(DocumentImage { workbook: Workbook::new(), keys: vec![key(0)], version: 5, kept: Vec::new() }),
         }],
+        recalc: None,
     };
     assert_eq!(bob.apply_remote(&forced), Err(ApplyError::Stale { image: 5, set: 2 }), "an image cannot be a state the set has not reached");
     assert_eq!(bob.version(), 1, "the document did not move");
@@ -1444,7 +1449,7 @@ use gridcraft_collab_adapter::{CHANGE_SCOPE, ContractError, EntryError, SubmitEr
 fn a_change_set_round_trips_through_the_contract_body() {
     use craft_live::Body;
 
-    let change = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "1")] };
+    let change = ChangeSet { version: 1, actor: "ann".into(), origin: Origin::Edit, ops: vec![cell(0, "A1", "1")], recalc: None };
     let body = change.to_body().expect("the set encodes as an opaque command");
     assert_eq!(ChangeSet::from_body(&body).expect("the set decodes back"), change);
 
@@ -2077,4 +2082,75 @@ fn two_editors_writing_one_cell_keep_the_ordered_last_write() {
         assert_eq!(peer.value(key(0), "A1"), Some(Value::Number(3.0)), "the ordered last write wins for {}", peer.actor());
     }
     assert_eq!(session.peer_mut("bob").undo(), Err(EditError::CellChanged { sheet: key(0), at: at("A1") }), "bob cannot undo over ann's later write");
+}
+
+/// Volatile formulas read the host clock and RNG. The ordered set carries the stamp of its
+/// recalculation, so the author, the relay and every peer draw the same values for them and for
+/// everything reading them; a commit and a snapshot keep those values instead of drawing again.
+#[test]
+fn volatile_formula_results_travel_with_the_ordered_set() {
+    let mut ann = Replica::blank("ann", Role::Edit);
+    let mut bob = Replica::blank("bob", Role::Edit);
+
+    commit(
+        &mut ann,
+        &mut bob,
+        vec![
+            cell(0, "A1", "=NOW()"),
+            cell(0, "B1", "=RAND()"),
+            cell(0, "C1", "=RANDBETWEEN(1,1000)"),
+            cell(0, "D1", "=RANDARRAY(2,2)"),
+            cell(0, "F1", "=B1*2"),
+        ],
+    );
+    for at in ["A1", "B1", "C1", "D1", "E1", "D2", "E2", "F1"] {
+        let left = ann.value(key(0), at);
+        assert_ne!(left, Some(Value::Empty), "ann computed {at}");
+        assert_eq!(left, bob.value(key(0), at), "the peer agrees on volatile {at}");
+    }
+    let (now, rand, between) = (ann.value(key(0), "A1"), ann.value(key(0), "B1"), ann.value(key(0), "C1"));
+    assert!(matches!(now, Some(Value::Number(n)) if n > 40_000.0), "NOW is a date serial: {now:?}");
+    assert!(matches!(rand, Some(Value::Number(n)) if (0.0..1.0).contains(&n)), "RAND is in [0,1): {rand:?}");
+    assert!(matches!(between, Some(Value::Number(n)) if n.fract() == 0.0 && (1.0..=1000.0).contains(&n)), "RANDBETWEEN: {between:?}");
+    let number = |value: Option<Value>| match value {
+        Some(Value::Number(n)) => n,
+        _ => f64::NAN,
+    };
+    assert_eq!(number(ann.value(key(0), "F1")), number(ann.value(key(0), "B1")) * 2.0, "the dependent uses the shared random value");
+
+    // A replica opened from the commit has the same document but a different calculation
+    // generator history; the next set's stamp still lands both on the same values.
+    let opened = ann.commit().expect("ann commits");
+    let mut synced = Replica::from_commit("synced", Role::Edit, opened).expect("a peer opens the commit");
+    // Scalar volatile caches keep their committed value; the `.xlsx` reader drops cached spill
+    // cells, so a volatile spill anchor lays its spill out again from the commit's version stamp.
+    for at in ["A1", "B1", "C1", "F1"] {
+        assert_eq!(synced.value(key(0), at), ann.value(key(0), at), "the commit keeps volatile {at}");
+    }
+    for at in ["D1", "E1", "D2", "E2"] {
+        assert!(matches!(synced.value(key(0), at), Some(Value::Number(_))), "the commit spills a value at {at}");
+    }
+    let change = ann.author(vec![cell(0, "G1", "=RAND()")]).expect("ann authors the next set");
+    bob.apply_remote(&change).expect("bob applies");
+    synced.apply_remote(&change).expect("the opened peer applies");
+    assert_eq!(ann.value(key(0), "G1"), bob.value(key(0), "G1"));
+    assert_eq!(ann.value(key(0), "G1"), synced.value(key(0), "G1"));
+    assert_ne!(ann.value(key(0), "G1"), rand, "a new set draws a fresh value");
+    for at in ["A1", "B1", "C1", "D1", "E1", "D2", "E2", "F1"] {
+        assert_eq!(ann.value(key(0), at), bob.value(key(0), at), "the earlier volatile cell stays convergent at {at}");
+        assert_eq!(ann.value(key(0), at), synced.value(key(0), at), "the opened peer keeps the earlier volatile {at}");
+    }
+
+    // The peer authors a volatile set: its stamp travels back the other way.
+    commit(&mut bob, &mut synced, vec![cell(0, "H1", "=RAND()")]);
+    assert_eq!(bob.value(key(0), "H1"), synced.value(key(0), "H1"), "a peer's stamp agrees with the receiver");
+    assert_ne!(synced.value(key(0), "H1"), rand, "the peer's set draws a fresh value");
+
+    // A snapshot handed to a late replica keeps them too, spill included.
+    let snapshot = Snapshot::new(ann.document().image());
+    let mut late = Replica::blank("late", Role::Edit);
+    late.apply_snapshot(snapshot).expect("the late replica installs the snapshot");
+    for at in ["A1", "B1", "C1", "D1", "E1", "D2", "E2", "F1", "G1"] {
+        assert_eq!(late.value(key(0), at), ann.value(key(0), at), "the snapshot keeps volatile {at}");
+    }
 }

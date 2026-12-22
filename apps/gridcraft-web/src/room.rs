@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use craft_live::{DocumentId, PeerPresence, Role, SessionId};
-use gridcraft_collab_adapter::{CHANGE_LOCK_MS, CHANGE_SCOPE, Op, PresenceKind, PresenceValue, Replica, RoleWrite, SheetKey, ops_between};
+use gridcraft_collab_adapter::{CHANGE_LOCK_MS, CHANGE_SCOPE, Op, PresenceKind, PresenceValue, Recalc, Replica, RoleWrite, SheetKey, ops_between};
 use gridcraft_collab_server::protocol::{self, Call, EntryDto, Reply, Request, Response, Resume};
 use gridcraft_collab_server::{assemble_parts, command_tail};
 use gridcraft_engine::core::RangeRef;
@@ -38,7 +38,7 @@ enum Pending {
     Join { resumed: bool },
     Open,
     Acquire { ops: Vec<Op> },
-    Submit { ops: Vec<Op> },
+    Submit { ops: Vec<Op>, recalc: Recalc },
     Release,
     Publish,
     Subscribe,
@@ -288,7 +288,7 @@ impl Room {
                 self.send_submit(ops);
                 None
             }
-            (Pending::Submit { ops }, Reply::Sequence { sequence }) => self.on_sequenced(ops, sequence),
+            (Pending::Submit { ops, recalc }, Reply::Sequence { sequence }) => self.on_sequenced(ops, sequence, recalc),
             (Pending::Subscribe, Reply::Tail { entries, .. }) => self.on_tail(entries, parts),
             (Pending::Snapshot, Reply::Presence { peers }) => {
                 self.presence = peers.iter().filter_map(|peer| protocol::presence_in(peer).ok()).collect();
@@ -380,8 +380,8 @@ impl Room {
 
     fn send_submit(&mut self, ops: Vec<Op>) {
         let (Some(replica), Some(session)) = (self.replica.as_ref(), self.session.clone()) else { return };
-        let body = match replica.proposal(&self.actor, ops.clone()) {
-            Ok(body) => body,
+        let (body, recalc) = match replica.proposal(&self.actor, ops.clone()) {
+            Ok(proposal) => proposal,
             Err(error) => {
                 self.error = Some(error.to_string());
                 return;
@@ -389,7 +389,7 @@ impl Room {
         };
         let call =
             Call::Submit { document: self.document.as_str().to_owned(), session: session.as_str().to_owned(), body: protocol::body_out(&body) };
-        self.send(call, Pending::Submit { ops });
+        self.send(call, Pending::Submit { ops, recalc });
     }
 
     fn send_acquire(&mut self, ops: Vec<Op>) {
@@ -403,9 +403,9 @@ impl Room {
         self.send(call, Pending::Acquire { ops });
     }
 
-    fn on_sequenced(&mut self, ops: Vec<Op>, sequence: u64) -> Option<Workbook> {
+    fn on_sequenced(&mut self, ops: Vec<Op>, sequence: u64, recalc: Recalc) -> Option<Workbook> {
         let adopted = match self.replica.as_mut() {
-            Some(replica) => match replica.apply_sequenced(&self.actor, ops, sequence) {
+            Some(replica) => match replica.apply_sequenced_with(&self.actor, ops, sequence, Some(recalc)) {
                 Ok(_) if self.adopt_after_submit => {
                     self.adopt_after_submit = false;
                     Some(replica.workbook().clone())

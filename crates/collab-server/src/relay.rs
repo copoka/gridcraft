@@ -607,7 +607,8 @@ impl LiveRelay {
         // The relay is the document's version authority: the next ordered position is its own
         // counter, never the replica's guess, and the set is authored at exactly that version.
         let version = state.head.saturating_add(1);
-        let change = state.replica.author_at(session.as_str(), proposal.ops, version).map_err(|error| match error {
+        let recalc = proposal.recalc;
+        let change = state.replica.author_at_with(session.as_str(), proposal.ops, version, recalc).map_err(|error| match error {
             EditError::Viewer => SessionError::ReadOnly,
             EditError::Apply(ApplyError::VersionGap { current, got }) => {
                 SessionError::Invalid(format!("the relay's version {got} is not the replica's next position after {current}"))

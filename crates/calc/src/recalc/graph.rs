@@ -1241,14 +1241,17 @@ impl IntoIterator for RowMap {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Node {
     pub(super) areas: Areas,
+    /// The formula calls a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`),
+    /// itself or in a name it reads. Volatile formulas are also dynamic.
+    pub(super) volatile: bool,
 }
 
 impl Node {
     #[inline]
-    pub(super) fn new(areas: Areas, dynamic: bool) -> Self {
+    pub(super) fn new(areas: Areas, dynamic: bool, volatile: bool) -> Self {
         let mut areas = areas;
         areas.set_dynamic(dynamic);
-        Node { areas }
+        Node { areas, volatile }
     }
 
     #[inline]

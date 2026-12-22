@@ -760,7 +760,7 @@ fn a_change_set_submitted_in_parts_takes_one_version_and_a_lost_part_holds_it_ba
     let (bob_session, _) = join(&bob, &document, "bob", Join::New);
     let at = CellRef::parse("A1").expect("a cell address");
     let ops = vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("hello chunk".into()) }];
-    let proposal = Proposal { actor: "ann".into(), origin: Origin::Edit, ops };
+    let proposal = Proposal { actor: "ann".into(), origin: Origin::Edit, ops, recalc: None };
     let body = proposal.to_body().expect("the proposal encodes");
     Session::acquire(&ann, &document, &ann_session, &Scope::new(CHANGE_SCOPE), 5_000).expect("the change scope is locked");
     let payload = match &body {
@@ -928,8 +928,12 @@ fn an_image_set_the_contract_keeps_local_is_refused_in_parts_not_by_dropping_the
     // Nothing moved and the link is alive: the next ordered set lands exactly where the journal
     // stood, and the peer reads the first set and that one, with no image between them.
     let at = CellRef::parse("C1").expect("a cell address");
-    let next =
-        Proposal { actor: "ann".into(), origin: Origin::Edit, ops: vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("3".into()) }] };
+    let next = Proposal {
+        actor: "ann".into(),
+        origin: Origin::Edit,
+        ops: vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("3".into()) }],
+        recalc: None,
+    };
     let sequenced = Session::submit(&ann, &document, &ann_session, next.to_body().expect("the next set encodes")).expect("the next set is sequenced");
     assert_eq!(sequenced, Sequence(2), "the refusal took no version");
     let tail = bob.subscribe(&document, &bob_session, Sequence(0)).expect("bob subscribes");
@@ -1007,6 +1011,7 @@ fn a_real_oversized_change_set_travels_both_ways_in_parts() {
         actor: "ann".into(),
         origin: Origin::Edit,
         ops: vec![Op::Cell { sheet: SheetKey(0), at, input: CellInput::Auto("after".into()) }],
+        recalc: None,
     };
     let sequenced = Session::submit(&ann, &document, &ann_session, next.to_body().expect("the next set encodes")).expect("the next set is sequenced");
     assert_eq!(sequenced, Sequence(2), "the refusal took no version");
@@ -1022,3 +1027,41 @@ mod big_workbook;
 mod health;
 mod persistence;
 mod rooms;
+
+/// The relay evaluates the set with the proposal's recalculation stamp, so its own document, the
+/// author's local replica and a peer joining later agree on volatile formulas and their spills.
+#[test]
+fn volatile_formulas_agree_on_the_relay_and_both_editors() {
+    let (server, document) = start("volatile");
+    let ann = RemoteSession::connect(&server.url(), &token("ann", "volatile", Role::Edit, "s-ann"), document.clone()).expect("ann connects");
+    let (ann_session, _) = join(&ann, &document, "ann", Join::New);
+    let mut ann_replica = Replica::blank("ann", Role::Edit);
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "A1", "=NOW()");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "B1", "=RAND()");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "C1", "=RANDBETWEEN(1,1000)");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "D1", "=RANDARRAY(2,2)");
+    write(&mut ann_replica, &ann, &document, &ann_session, "ann", "F1", "=B1*2");
+    assert_eq!(ann_replica.version(), 5);
+
+    // Bob joins after the sets: the relay replays them with their stamps.
+    let bob = RemoteSession::connect(&server.url(), &token("bob", "volatile", Role::Edit, "s-bob"), document.clone()).expect("bob connects");
+    let (bob_session, tail) = join(&bob, &document, "bob", Join::After(Sequence(0)));
+    let mut bob_replica = Replica::blank("bob", Role::Edit);
+    bob_replica.apply_entries(&command_tail(&tail)).expect("bob applies the tail");
+    assert_eq!(bob_replica.version(), 5);
+    let cells = ["A1", "B1", "C1", "D1", "E1", "D2", "E2", "F1"];
+    for at in cells {
+        let value = ann_replica.value(SheetKey(0), at);
+        assert_ne!(value, Some(Value::Empty), "ann computed {at}");
+        assert_eq!(value, bob_replica.value(SheetKey(0), at), "the relay replay keeps volatile {at}");
+    }
+
+    // Bob edits further; ann catches up from the relay tail and still agrees on the same cells.
+    write(&mut bob_replica, &bob, &document, &bob_session, "bob", "G1", "=RAND()");
+    let (_, tail) = join(&ann, &document, "ann", Join::After(Sequence(5)));
+    ann_replica.apply_entries(&command_tail(&tail)).expect("ann applies bob's tail");
+    assert_eq!(ann_replica.version(), 6);
+    for at in cells.iter().copied().chain(["G1"]) {
+        assert_eq!(ann_replica.value(SheetKey(0), at), bob_replica.value(SheetKey(0), at), "after the new set {at} still agrees");
+    }
+}

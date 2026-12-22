@@ -51,9 +51,9 @@ Not in increment 1, on purpose: row/column insert and delete, sheet delete/move,
 beyond the local viewer gate, commit to `.xlsx`, snapshots and reconnect. Three local limits to
 know while reading the tests: typed dates do not apply their automatic number format yet (the
 value is right, the cell format is not), a bare number typed into a percentage-formatted cell is
-stored as-is instead of being divided by 100 the way the app's formula-bar rule does, and
-volatile functions (`NOW`, `RAND`) are evaluated by each replica, so their results need to travel
-in the ordered set before they can be asserted across replicas.
+stored as-is instead of being divided by 100 the way the app's formula-bar rule does. (Volatile
+functions — `NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY` — used to be evaluated per replica;
+since increment 85 their results travel in the ordered set's `Recalc` stamp, see STATUS §142.)
 
 ## Increment 2 in this branch: structural lines and sheets
 

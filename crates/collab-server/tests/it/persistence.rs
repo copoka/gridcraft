@@ -226,6 +226,7 @@ fn texts_and_a_repeated_submission_survive_a_restart() {
             at: CellRef::parse("B1").expect("a cell address"),
             input: CellInput::Auto("=".to_owned() + &"1+".repeat(40) + "1"),
         }],
+        recalc: None,
     }
     .to_body()
     .expect("the proposal encodes");
@@ -282,6 +283,7 @@ fn texts_and_a_repeated_submission_survive_a_restart() {
         actor: "bob".into(),
         origin: Origin::Edit,
         ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("A2").expect("a cell address"), input: CellInput::Auto("2".into()) }],
+        recalc: None,
     }
     .to_body()
     .expect("the proposal encodes");
@@ -301,6 +303,7 @@ fn a_compaction_keeps_the_texts_and_the_finished_names() {
         actor: "ann".into(),
         origin: Origin::Edit,
         ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("A1").expect("a cell address"), input: CellInput::Auto("1+".repeat(40) + "1") }],
+        recalc: None,
     }
     .to_body()
     .expect("the proposal encodes");
@@ -324,6 +327,7 @@ fn a_compaction_keeps_the_texts_and_the_finished_names() {
             actor: "ann".into(),
             origin: Origin::Edit,
             ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::parse("B1").expect("a cell address"), input: CellInput::Auto("2".into()) }],
+            recalc: None,
         }
         .to_body()
         .expect("the proposal encodes");

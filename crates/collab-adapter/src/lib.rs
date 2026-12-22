@@ -524,6 +524,51 @@ impl Op {
     }
 }
 
+/// The clock and random stream of one ordered set's recalculation.
+///
+/// Volatile formulas (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`) read the host clock and
+/// generator during evaluation. They are not a function of the workbook, so without a shared stamp
+/// the author, the relay and every peer would draw different values. The author picks the stamp
+/// when it builds the proposal and it travels in the ordered set; every replica seeds its
+/// recalculation pass with it, so the same operations over the same pre-state give the same
+/// values everywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recalc {
+    pub seed: u64,
+    pub now: f64,
+}
+
+impl Recalc {
+    /// A fresh stamp for a new set: the wall clock (through the platform clock, browser-safe),
+    /// a process-wide counter and the author mixed into a seed.
+    fn fresh(author: &str) -> Recalc {
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let count = NEXT.fetch_add(1, Ordering::Relaxed);
+        let now = gridcraft_calc::now_serial();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        author.hash(&mut hasher);
+        let seed = mix_recalc_seed(now.to_bits() ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hasher.finish().rotate_left(17));
+        Recalc { seed, now }
+    }
+
+    /// The stamp for a set that carried none (an older writer): a function of its version only, so
+    /// every replica that decodes the same set still seeds the same pass.
+    fn for_version(version: u64) -> Recalc {
+        Recalc { seed: mix_recalc_seed(version.wrapping_add(0x51_7C_C1_B7_27_22_0A_95)), now: 25569.0 }
+    }
+}
+
+fn mix_recalc_seed(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x | 1
+}
+
 /// The ordered unit of collaboration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChangeSet {
@@ -534,6 +579,10 @@ pub struct ChangeSet {
     #[serde(default)]
     pub origin: Origin,
     pub ops: Vec<Op>,
+    /// The clock and random stream the set's recalculation uses (see [`Recalc`]). Absent in sets
+    /// written before it existed; those fall back to a stamp derived from the version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalc: Option<Recalc>,
 }
 
 impl ChangeSet {
@@ -579,6 +628,9 @@ pub struct Proposal {
     #[serde(default)]
     pub origin: Origin,
     pub ops: Vec<Op>,
+    /// The stamp the author will apply the set with (and every receiver will use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalc: Option<Recalc>,
 }
 
 impl Proposal {
@@ -602,7 +654,7 @@ impl Proposal {
 
     /// Pair the proposal with the relay's sequence: the authoritative change set.
     pub fn into_change(self, sequence: Sequence) -> ChangeSet {
-        ChangeSet { version: sequence.0, actor: self.actor, origin: self.origin, ops: self.ops }
+        ChangeSet { version: sequence.0, actor: self.actor, origin: self.origin, ops: self.ops, recalc: self.recalc }
     }
 }
 
@@ -627,11 +679,29 @@ pub struct Applied {
 /// same sheets and replay only the sets after [`Commit::version`]. The key order cannot live inside
 /// the workbook: the model has no stable sheet id, and a `.xlsx` handed to the cabinet must stay a
 /// plain workbook.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The envelope also carries the cached result of each volatile formula (and its spill): a
+/// `.xlsx` reader drops formula caches because opening the workbook recalculates them, so without
+/// them a joiner would draw `NOW`/`RAND` again instead of keeping the room's values. A cabinet
+/// that stores only `bytes` falls back to the deterministic per-version stamp.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
     pub version: u64,
     pub keys: Vec<SheetKey>,
     pub bytes: Vec<u8>,
+    pub volatile: Vec<VolatileCache>,
+}
+
+/// One volatile formula cell's cached result at commit time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VolatileCache {
+    pub sheet: SheetKey,
+    pub at: CellRef,
+    pub value: Value,
+    /// The spill range the anchor filled, and the spilled cells' values (`None` when it spilled
+    /// nowhere).
+    pub spill_range: Option<RangeRef>,
+    pub spill: Vec<(CellRef, Value)>,
 }
 
 /// Why a commit could not be written or read back.
@@ -844,7 +914,8 @@ impl Document {
         self.keys.iter().position(|known| *known == key)
     }
 
-    fn apply_ops(&mut self, version: u64, ops: &[Op]) -> Result<Applied, ApplyError> {
+    fn apply_ops(&mut self, version: u64, ops: &[Op], recalc: Option<&Recalc>) -> Result<Applied, ApplyError> {
+        let stamp = recalc.copied().unwrap_or_else(|| Recalc::for_version(version));
         let mut wb = self.wb.clone();
         let mut keys = self.keys.clone();
         let mut changed = Vec::new();
@@ -1011,23 +1082,34 @@ impl Document {
             }
         }
         if self.calc.is_none() {
-            recalc_all(&mut self.calc, &mut wb);
+            recalc_all(&mut self.calc, &mut wb, Some(&stamp));
         } else if moves.is_empty() {
             // Nothing moved: a content set writes cells, and a merge or a rename changes cells or
             // names in place. The graph already holds every formula, so the changed cells and what
             // reads them are what the calculation owes.
             let keys_changed: Vec<Key> = changed.iter().filter_map(|(sheet, at)| sheet_index(&keys, *sheet).ok().map(|index| (index, *at))).collect();
-            recalc_changed(&mut self.calc, &mut wb, &keys_changed);
+            if !keys_changed.is_empty()
+                && let Some(calc) = self.calc.as_mut()
+            {
+                calc.seed_recalc(stamp.seed, stamp.now);
+                calc.cells_changed(&mut wb, &keys_changed);
+                calc.end_recalc();
+            }
         } else if ops.len() == 1 && moves.len() == 1 {
             // The set is one structural edit: the graph follows the cells, so the formulas outside
             // the move keep their nodes. A set that both moves and writes cells is left to the
             // wholesale pass, which is also the safety net for a spilled sheet.
-            let patched = self.calc.as_mut().is_some_and(|calc| calc.restructure(&mut wb, moves[0].clone()));
+            let patched = self.calc.as_mut().is_some_and(|calc| {
+                calc.seed_recalc(stamp.seed, stamp.now);
+                let patched = calc.restructure(&mut wb, moves[0].clone());
+                calc.end_recalc();
+                patched
+            });
             if !patched {
-                recalc_all(&mut self.calc, &mut wb);
+                recalc_all(&mut self.calc, &mut wb, Some(&stamp));
             }
         } else {
-            recalc_all(&mut self.calc, &mut wb);
+            recalc_all(&mut self.calc, &mut wb, Some(&stamp));
         }
         self.wb = wb;
         self.keys = keys;
@@ -1169,12 +1251,38 @@ impl Replica {
     /// history; a client that reconnects while holding its own replica uses [`Replica::reconnect`]
     /// instead and keeps the history it has.
     pub fn from_commit(actor: impl Into<String>, role: Role, commit: Commit) -> Result<Replica, CommitError> {
-        let (wb, _) = gridcraft_xlsx::read_xlsx(&commit.bytes).map_err(|error| CommitError::Read(error.to_string()))?;
+        let (mut wb, _) = gridcraft_xlsx::read_xlsx(&commit.bytes).map_err(|error| CommitError::Read(error.to_string()))?;
         if commit.keys.len() != wb.sheets.len() {
             return Err(CommitError::KeyCount { sheets: wb.sheets.len(), keys: commit.keys.len() });
         }
+        // A `.xlsx` reader drops cached formula results (opening the workbook recalculates them).
+        // Put the volatile cells' caches back before the pass, so the pass keeps them and every
+        // dependent formula reads the room's values instead of drawing a new clock or random
+        // number.
+        for cache in &commit.volatile {
+            let Some(si) = commit.keys.iter().position(|key| *key == cache.sheet) else { continue };
+            let Some(sheet) = wb.sheet_mut(si) else { continue };
+            if let Some(cell) = sheet.cells.value_mut(cache.at) {
+                cell.value = cache.value.clone();
+            }
+            if let Some(range) = cache.spill_range {
+                if let Some(old) = sheet.spill_ranges.remove(&cache.at) {
+                    for cell in old.iter() {
+                        sheet.spill.remove(&cell);
+                    }
+                }
+                sheet.spill_ranges.insert(cache.at, range);
+                for (cell, value) in &cache.spill {
+                    sheet.spill.insert(*cell, value.clone());
+                }
+            }
+        }
         let mut doc = Document::new(wb);
-        recalc_all(&mut doc.calc, &mut doc.wb);
+        // Any volatile formula without a cache (or a spill the reader dropped) lays its result out
+        // again: seed that pass from the commit's version so every joiner opening the same commit
+        // draws the same values.
+        let stamp = Recalc::for_version(commit.version);
+        recalc_all(&mut doc.calc, &mut doc.wb, Some(&stamp));
         doc.keys = commit.keys;
         doc.version = commit.version;
         Ok(Replica { actor: actor.into(), role, doc, history: History::default() })
@@ -1246,7 +1354,7 @@ impl Replica {
                 write_cell(&mut wb, sheet, index, at, &CellInput::Auto(input.to_owned()))?;
             }
         }
-        recalc_all(&mut self.doc.calc, &mut wb);
+        recalc_all(&mut self.doc.calc, &mut wb, None);
         self.doc.wb = wb;
         Ok(())
     }
@@ -1254,8 +1362,35 @@ impl Replica {
     /// Save the current document as a `.xlsx` commit, with the session version and key order that
     /// the caller keeps beside the bytes. The cabinet receives only [`Commit::bytes`].
     pub fn commit(&self) -> Result<Commit, CommitError> {
+        let volatile: Vec<VolatileCache> = self
+            .doc
+            .calc
+            .as_ref()
+            .map(Calc::volatile_cells)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(si, at)| {
+                let key = *self.doc.keys.get(si)?;
+                let sheet = self.doc.wb.sheet(si)?;
+                let cell = sheet.cell(at)?;
+                if cell.value == Value::Empty {
+                    return None;
+                }
+                let spill_range = sheet.spill_ranges.get(&at).copied();
+                let spill = spill_range
+                    .map(|range| {
+                        range
+                            .iter()
+                            .filter(|cell| *cell != at)
+                            .filter_map(|cell| sheet.spill.get(&cell).cloned().map(|value| (cell, value)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(VolatileCache { sheet: key, at, value: cell.value.clone(), spill_range, spill })
+            })
+            .collect();
         let bytes = gridcraft_xlsx::write_xlsx(&self.doc.wb).map_err(|error| CommitError::Write(error.to_string()))?;
-        Ok(Commit { version: self.doc.version(), keys: self.doc.keys.clone(), bytes })
+        Ok(Commit { version: self.doc.version(), keys: self.doc.keys.clone(), bytes, volatile })
     }
 
     pub fn value(&self, sheet: SheetKey, a1: &str) -> Option<Value> {
@@ -1295,7 +1430,7 @@ impl Replica {
     /// resolved the role for the connection; a client that authors for itself uses [`Replica::author`].
     pub fn author_as(&mut self, actor: &str, ops: Vec<Op>) -> Result<ChangeSet, EditError> {
         let version = self.doc.version().saturating_add(1);
-        self.author_at(actor, ops, version)
+        self.author_at_with(actor, ops, version, Some(Recalc::fresh(actor)))
     }
 
     /// Writes the next change set at the version an authoritative relay assigned it.
@@ -1305,6 +1440,14 @@ impl Replica {
     /// a local counter. The version must be the document's next position; anything else means the
     /// replica and the relay disagree, and nothing is written.
     pub fn author_at(&mut self, actor: &str, ops: Vec<Op>, version: u64) -> Result<ChangeSet, EditError> {
+        self.author_at_with(actor, ops, version, Some(Recalc::fresh(actor)))
+    }
+
+    /// Writes the next change set at `version` with the recalculation stamp `recalc` (the one a
+    /// proposal carried, or `None` to derive it from the version). The relay calls this with the
+    /// proposal's stamp so its own replica, the author and every peer compute the same volatile
+    /// results.
+    pub fn author_at_with(&mut self, actor: &str, ops: Vec<Op>, version: u64, recalc: Option<Recalc>) -> Result<ChangeSet, EditError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer);
         }
@@ -1315,7 +1458,7 @@ impl Replica {
         if version != current.saturating_add(1) {
             return Err(ApplyError::VersionGap { current, got: version }.into());
         }
-        self.apply_local(actor, ops, version, Origin::Edit)
+        self.apply_local(actor, ops, version, Origin::Edit, recalc)
     }
 
     /// Writes and relays one change set: the relay assigns the ordered position that becomes the
@@ -1335,7 +1478,7 @@ impl Replica {
         actor: &str,
         ops: Vec<Op>,
     ) -> Result<ChangeSet, SubmitError> {
-        let body = self.proposal(actor, ops.clone())?;
+        let (body, recalc) = self.proposal(actor, ops.clone())?;
         let scope = Scope::new(CHANGE_SCOPE);
         relay.acquire(document, session, &scope, CHANGE_LOCK_MS)?;
         let sequenced = relay.submit(document, session, body);
@@ -1344,25 +1487,33 @@ impl Replica {
         let released = relay.release(document, session, &scope);
         let sequence = sequenced?;
         released?;
-        self.apply_sequenced(actor, ops, sequence.0)
+        self.apply_sequenced_with(actor, ops, sequence.0, Some(recalc))
     }
 
     /// The versionless body a client sends to the relay for these operations. A transport that
     /// awaits its socket (the browser room) sends this and applies the relay's answer through
     /// [`Replica::apply_sequenced`], exactly as [`Replica::submit`] does over a blocking one.
-    pub fn proposal(&self, actor: &str, ops: Vec<Op>) -> Result<Body, SubmitError> {
+    pub fn proposal(&self, actor: &str, ops: Vec<Op>) -> Result<(Body, Recalc), SubmitError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer.into());
         }
         if ops.iter().any(is_reserved) {
             return Err(EditError::ReservedOp.into());
         }
-        Ok(Proposal { actor: actor.to_owned(), origin: Origin::Edit, ops }.to_body()?)
+        let recalc = Recalc::fresh(actor);
+        let body = Proposal { actor: actor.to_owned(), origin: Origin::Edit, ops, recalc: Some(recalc) }.to_body()?;
+        Ok((body, recalc))
     }
 
     /// Apply the operations the relay sequenced at `version`. A set the relay placed past the
     /// document's next position is a gap and applies nothing; the caller replays the tail.
     pub fn apply_sequenced(&mut self, actor: &str, ops: Vec<Op>, version: u64) -> Result<ChangeSet, SubmitError> {
+        self.apply_sequenced_with(actor, ops, version, None)
+    }
+
+    /// Apply a relay-sequenced set with the recalculation stamp its proposal carried, so the
+    /// author's local values match the relay's and every peer's (see [`Recalc`]).
+    pub fn apply_sequenced_with(&mut self, actor: &str, ops: Vec<Op>, version: u64, recalc: Option<Recalc>) -> Result<ChangeSet, SubmitError> {
         if !self.role.can_write() {
             return Err(EditError::Viewer.into());
         }
@@ -1373,17 +1524,18 @@ impl Replica {
         if version != current.saturating_add(1) {
             return Err(SubmitError::Gap { current, got: version });
         }
-        Ok(self.apply_local(actor, ops, version, Origin::Edit)?)
+        Ok(self.apply_local(actor, ops, version, Origin::Edit, recalc)?)
     }
 
     /// Apply one set locally at `version`, recording its undo step for `actor`. The caller has
     /// already validated the role and the reserved operations.
-    fn apply_local(&mut self, actor: &str, ops: Vec<Op>, version: u64, origin: Origin) -> Result<ChangeSet, EditError> {
+    fn apply_local(&mut self, actor: &str, ops: Vec<Op>, version: u64, origin: Origin, recalc: Option<Recalc>) -> Result<ChangeSet, EditError> {
+        let recalc = recalc.unwrap_or_else(|| Recalc::for_version(version));
         let structural = ops.iter().any(Op::is_structural);
         let undoable = !ops.is_empty() && !structural;
         let before = if structural { Some(self.doc.image()) } else { None };
         let snapshots = if undoable { self.capture(&ops) } else { Vec::new() };
-        self.doc.apply_ops(version, &ops)?;
+        self.doc.apply_ops(version, &ops, Some(&recalc))?;
         if structural {
             // A structural edit is recorded as an image pair: cells cannot express a deleted row,
             // and references in other sheets have already been rewritten.
@@ -1406,7 +1558,7 @@ impl Replica {
                 .collect();
             self.history.record(actor, Step::Cells(states));
         }
-        Ok(ChangeSet { version, actor: actor.to_owned(), origin, ops })
+        Ok(ChangeSet { version, actor: actor.to_owned(), origin, ops, recalc: Some(recalc) })
     }
 
     /// Applies an ordered change set from another replica (or its own echoed one). A version at or
@@ -1419,7 +1571,7 @@ impl Replica {
         if change.version != self.doc.version().saturating_add(1) {
             return Err(ApplyError::VersionGap { current: self.doc.version(), got: change.version });
         }
-        let applied = self.doc.apply_ops(change.version, &change.ops)?;
+        let applied = self.doc.apply_ops(change.version, &change.ops, change.recalc.as_ref())?;
         // Any remote write invalidates every user's redo: the state it would return to is gone.
         self.history.clear_all_redo();
         if applied.structural {
@@ -1466,7 +1618,7 @@ impl Replica {
         keep_local_provenance(&mut restored, &image.keys, &self.doc.wb, &self.doc.keys);
         restore_kept_parts(&mut restored, &image.keys, &image.kept);
         restore_kept_anchors(&mut restored, &image.keys, &image.kept)?;
-        recalc_all(&mut self.doc.calc, &mut restored);
+        recalc_all(&mut self.doc.calc, &mut restored, None);
         self.doc.wb = restored;
         self.doc.keys = image.keys;
         self.doc.version = image.version;
@@ -1531,7 +1683,8 @@ impl Replica {
             }
         };
         let version = self.doc.version().saturating_add(1);
-        match self.doc.apply_ops(version, &ops) {
+        let recalc = Recalc::fresh(actor);
+        match self.doc.apply_ops(version, &ops, Some(&recalc)) {
             Ok(_) => {
                 if let Step::Cells(states) = &mut step {
                     // The restore is now the newest write of these cells; an older peer touch no
@@ -1541,7 +1694,7 @@ impl Replica {
                     }
                 }
                 self.history.user(actor).redo.push(step);
-                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Undo, ops })
+                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Undo, ops, recalc: Some(recalc) })
             }
             Err(error) => {
                 self.history.user(actor).undo.push(step);
@@ -1572,7 +1725,8 @@ impl Replica {
             }
         };
         let version = self.doc.version().saturating_add(1);
-        match self.doc.apply_ops(version, &ops) {
+        let recalc = Recalc::fresh(actor);
+        match self.doc.apply_ops(version, &ops, Some(&recalc)) {
             Ok(_) => {
                 if let Step::Cells(states) = &mut step {
                     for state in states {
@@ -1580,7 +1734,7 @@ impl Replica {
                     }
                 }
                 self.history.user(actor).undo.push(step);
-                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Redo, ops })
+                Ok(ChangeSet { version, actor: actor.to_owned(), origin: Origin::Redo, ops, recalc: Some(recalc) })
             }
             Err(error) => {
                 self.history.user(actor).redo.push(step);
@@ -1691,9 +1845,17 @@ fn sheet_index(keys: &[SheetKey], key: SheetKey) -> Result<usize, ApplyError> {
 /// A structural set moved the formulas themselves (a row insert shifts every reference, a sheet
 /// add changes the indices), so the graph is rebuilt from the workbook; so does a snapshot, a
 /// block of text, and the first set of a document that arrived without a calculation.
-fn recalc_all(calc: &mut Option<Calc>, wb: &mut Workbook) {
+fn recalc_all(calc: &mut Option<Calc>, wb: &mut Workbook, stamp: Option<&Recalc>) {
     let mut fresh = Calc::default();
+    // The collaboration document keeps a volatile formula's cached value (and spill) through a
+    // wholesale pass: that value travelled in the ordered set, so a snapshot, a commit or a
+    // structural rebuild must not draw a new clock or random number and diverge from it.
+    fresh.preserve_volatile = true;
+    if let Some(stamp) = stamp {
+        fresh.seed_recalc(stamp.seed, stamp.now);
+    }
     fresh.recalc_all(wb);
+    fresh.end_recalc();
     *calc = Some(fresh);
 }
 
@@ -1708,7 +1870,7 @@ fn recalc_changed(calc: &mut Option<Calc>, wb: &mut Workbook, changed: &[Key]) {
         return;
     }
     if calc.is_none() {
-        recalc_all(calc, wb);
+        recalc_all(calc, wb, None);
     } else if let Some(built) = calc.as_mut() {
         built.cells_changed(wb, changed);
     }

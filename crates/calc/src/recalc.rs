@@ -17,7 +17,7 @@ use gridcraft_formula::Expr;
 use gridcraft_formula::adjust::Axis;
 use gridcraft_model::{CalcMode, Formula, Workbook};
 
-use crate::eval::{Area, Evaluator, Host, NameCache, precedents, precedents_with, stack_position};
+use crate::eval::{Area, Evaluator, Host, NameCache, precedents_with_volatile, stack_position};
 use crate::spill_index::{SpillIndex, indexing_pays};
 
 /// Changed cells (in one `cells_changed`) from which a sheet's spill areas may be indexed.
@@ -105,13 +105,13 @@ fn sheet_after_move(i: usize, from: usize, to: usize) -> usize {
 fn node_at(wb: &Workbook, (si, c): Key) -> Option<(Node, bool)> {
     let cell = wb.sheet(si)?.cell(c)?;
     if let Some(formula) = &cell.formula {
-        let (areas, dynamic, positioned) = formula.with_expr(|e| {
-            let (areas, dynamic) = precedents(wb, si, e);
-            (areas, dynamic, crate::eval::position_dependent(e))
+        let (areas, dynamic, volatile, positioned) = formula.with_expr(|e| {
+            let (areas, dynamic, volatile) = precedents_with_volatile(wb, si, e, &mut NameCache::default());
+            (areas, dynamic, volatile, crate::eval::position_dependent(e))
         })?;
-        return Some((Node::new(areas.into(), dynamic), positioned));
+        return Some((Node::new(areas.into(), dynamic, volatile), positioned));
     }
-    cell.py.is_some().then_some((Node::new(Areas::default(), false), false))
+    cell.py.is_some().then_some((Node::new(Areas::default(), false, false), false))
 }
 
 /// `cell` as `lines` carry a cell of the edited sheet: each edit moves the index on `axis`, and a
@@ -139,6 +139,10 @@ pub struct Calc {
     rng: u64,
     /// Fixed "now" for deterministic tests; `None` = system clock.
     pub fixed_now: Option<f64>,
+    /// Whether a full pass keeps the cached result (and spill) of a volatile formula instead of
+    /// evaluating it again. The collaboration document sets this: a snapshot, a commit and a
+    /// structural pass keep the value the ordered set carried, so every replica agrees on it.
+    pub preserve_volatile: bool,
     /// Cells whose formulas have errors from cycles.
     pub circular: Vec<Key>,
     pub last_recalc_cells: usize,
@@ -263,6 +267,7 @@ impl Default for Calc {
             graph: Graph::default(),
             rng: 0x9E37_79B9_7F4A_7C15,
             fixed_now: None,
+            preserve_volatile: false,
             circular: vec![],
             last_recalc_cells: 0,
             standing: Standing::default(),
@@ -344,6 +349,24 @@ impl Calc {
         Self::default()
     }
 
+    /// Runs the next pass with the ordered set's clock and RNG stream: the author, the relay and
+    /// every receiver seed the same pass from the same pre-state, so volatile results agree.
+    pub fn seed_recalc(&mut self, seed: u64, now: f64) {
+        self.rng = seed;
+        self.fixed_now = Some(now);
+    }
+
+    /// Ends a seeded pass: later work that is not part of the set reads the system clock again.
+    pub fn end_recalc(&mut self) {
+        self.fixed_now = None;
+    }
+
+    /// The formula cells whose graph nodes call a volatile function: their cached results are the
+    /// ones a commit carries beside its bytes so a joiner does not draw them again.
+    pub fn volatile_cells(&self) -> Vec<Key> {
+        self.graph.nodes.keys_where(|_, node| node.volatile)
+    }
+
     /// Recalculates a loaded workbook while keeping saved scalar results for cells that
     /// need an unavailable external workbook or function. Call before normal calculation
     /// can overwrite the saved results. Returns each retained cell and the reason.
@@ -390,8 +413,8 @@ impl Calc {
                 if cell.value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert((si, c));
                 }
-                if let Some((areas, dynamic, positioned)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
-                    self.graph.insert((si, c), Node::new(areas.into(), dynamic));
+                if let Some((areas, dynamic, volatile, positioned)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
+                    self.graph.insert((si, c), Node::new(areas.into(), dynamic, volatile));
                     self.graph.set_positioned((si, c), positioned);
                     if cell.value == Value::Error(CellError::Circ) {
                         circ.push((si, c));
@@ -399,7 +422,7 @@ impl Calc {
                 } else if cell.py.is_some() {
                     // A Python cell lays out its kept result, so it is calculated like a formula
                     // that reads nothing: its spill is blocked and unblocked like a formula's.
-                    self.graph.insert((si, c), Node::new(Areas::default(), false));
+                    self.graph.insert((si, c), Node::new(Areas::default(), false, false));
                 }
             }
         }
@@ -426,7 +449,7 @@ impl Calc {
     /// parse) against `names`, giving back what the cell was charged before (a key met twice in one
     /// batch) and recording what it is charged now, so the running total in `names` stays the sum
     /// of the charges in `name_charges`.
-    fn resolve_charged(&mut self, names: &mut NameCache, wb: &Workbook, k: Key, formula: Option<&Formula>) -> Option<(Vec<Area>, bool, bool)> {
+    fn resolve_charged(&mut self, names: &mut NameCache, wb: &Workbook, k: Key, formula: Option<&Formula>) -> Option<(Vec<Area>, bool, bool, bool)> {
         // Most workbooks charge no formula: then nothing is looked up.
         if !self.name_charges.is_empty()
             && let Some(old) = self.name_charges.remove(&k)
@@ -436,8 +459,8 @@ impl Calc {
         let before = names.stored();
         let resolved = formula.and_then(|f| {
             f.with_expr(|e| {
-                let (areas, dynamic) = precedents_with(wb, k.0, e, names);
-                (areas, dynamic, crate::eval::position_dependent(e))
+                let (areas, dynamic, volatile) = precedents_with_volatile(wb, k.0, e, names);
+                (areas, dynamic, volatile, crate::eval::position_dependent(e))
             })
         })?;
         let charge = names.stored().saturating_sub(before);
@@ -510,6 +533,45 @@ impl Calc {
 
     fn recalc_all_recording(&mut self, wb: &mut Workbook, retained: Option<&mut HashMap<Key, SavedFormulaReason>>) {
         self.rebuild(wb);
+        // With `preserve_volatile`, a volatile formula that already holds a cached result keeps it
+        // (and its spill): its value travelled in the ordered set, so a wholesale pass on another
+        // replica must not draw a new clock or random number and diverge from it.
+        let preserved: HashSet<Key> = if self.preserve_volatile {
+            self.graph
+                .nodes
+                .keys_where(|_, node| node.volatile)
+                .into_iter()
+                .filter(|k| {
+                    let Some(sh) = wb.sheet(k.0) else { return false };
+                    let Some(cell) = sh.cell(k.1) else { return false };
+                    if cell.value == Value::Empty {
+                        return false;
+                    }
+                    // A spill anchor keeps its result only when its spilled cells are still there
+                    // (a snapshot or an image carries them); a workbook read from `.xlsx` dropped
+                    // them, so the formula has to lay its spill out again.
+                    sh.spill_ranges.get(&k.1).is_none_or(|range| range.iter().filter(|c| *c != k.1).all(|c| sh.spill.contains_key(&c)))
+                })
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        struct SavedSpill {
+            sheet: usize,
+            anchor: CellRef,
+            range: RangeRef,
+            cells: Vec<(CellRef, Value)>,
+        }
+        let saved_spills: Vec<SavedSpill> = preserved
+            .iter()
+            .filter_map(|&(si, anchor)| {
+                let sh = wb.sheet(si)?;
+                let range = sh.spill_ranges.get(&anchor).copied()?;
+                let cells: Vec<(CellRef, Value)> =
+                    range.iter().filter(|c| *c != anchor).filter_map(|c| sh.spill.get(&c).cloned().map(|v| (c, v))).collect();
+                Some(SavedSpill { sheet: si, anchor, range, cells })
+            })
+            .collect();
         // The layout the sheets hold now decides who keeps cells two arrays both want.
         // (A Python cell that holds a spill counts too, as it does in the incremental pass.)
         let mut areas: HashMap<Key, RangeRef> = HashMap::default();
@@ -534,7 +596,15 @@ impl Calc {
                 sh.spill_ranges.clear();
             }
         }
-        let all: Vec<Key> = self.graph.nodes.all_keys();
+        for saved in saved_spills {
+            if let Some(sh) = wb.sheet_mut(saved.sheet) {
+                sh.spill_ranges.insert(saved.anchor, saved.range);
+                for (cell, value) in saved.cells {
+                    sh.spill.insert(cell, value);
+                }
+            }
+        }
+        let all: Vec<Key> = self.graph.nodes.all_keys().into_iter().filter(|k| !preserved.contains(k)).collect();
         self.standing = Standing { held: true, keys: held, areas };
         self.run_and_resolve(wb, all, true, retained);
         self.standing = Standing::default();
@@ -596,8 +666,8 @@ impl Calc {
         for &k in keys {
             let Some(f) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_deref()) else { continue };
             match self.resolve_charged(&mut names, wb, k, Some(f)) {
-                Some((areas, dynamic, positioned)) => {
-                    self.graph.insert(k, Node::new(areas.into(), dynamic));
+                Some((areas, dynamic, volatile, positioned)) => {
+                    self.graph.insert(k, Node::new(areas.into(), dynamic, volatile));
                     self.graph.set_positioned(k, positioned);
                 }
                 None => self.graph.remove(k),
@@ -645,13 +715,13 @@ impl Calc {
             // A Python cell whose result (if any) is not an array spills nothing.
             let spills = py.and_then(|p| p.result_value()).is_some_and(|v| matches!(v, Value::Array(_)));
             match precedent {
-                Some((areas, dynamic, positioned)) => {
-                    self.graph.insert(k, Node::new(areas.into(), dynamic));
+                Some((areas, dynamic, volatile, positioned)) => {
+                    self.graph.insert(k, Node::new(areas.into(), dynamic, volatile));
                     self.graph.set_positioned(k, positioned);
                 }
                 // See `rebuild`: its spill is laid out again from its result when it is calculated.
                 None if python => {
-                    self.graph.insert(k, Node::new(Areas::default(), false));
+                    self.graph.insert(k, Node::new(Areas::default(), false, false));
                     // New code has no result yet: the spill the cell had (its old result's, or a
                     // formula's) goes, and what read it is recalculated, as for a formula
                     // replaced by a constant.
@@ -2509,7 +2579,7 @@ pub(crate) mod tests {
                 if let Some(sh) = wb.sheet_mut(0) {
                     sh.cells.set(k.1, Cell::formula(Formula::new("=1")));
                 }
-                calc.graph.insert(k, Node::new(areas.into(), false));
+                calc.graph.insert(k, Node::new(areas.into(), false, false));
                 keys.push(k);
                 if rng(&mut s).is_multiple_of(7) {
                     calc.graph.settle();

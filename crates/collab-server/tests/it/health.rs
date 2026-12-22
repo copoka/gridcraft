@@ -163,6 +163,7 @@ fn a_refused_call_is_counted_and_moves_no_version() {
         actor: "ann".into(),
         origin: Origin::Edit,
         ops: vec![Op::Cell { sheet: SheetKey(0), at: CellRef::new(0, 0), input: CellInput::Auto("1".into()) }],
+        recalc: None,
     };
     let refused = Session::submit(&ann, &document, &ann_session, proposal.to_body().expect("the set encodes"));
     assert!(refused.is_err(), "a set outside its scope is refused");

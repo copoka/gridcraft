@@ -102,6 +102,13 @@ pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
 /// [`precedents`] with the defined names resolved through `names`, shared across the formulas of
 /// one graph build.
 pub fn precedents_with(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCache) -> (Vec<Area>, bool) {
+    let (areas, dynamic, _) = precedents_with_volatile(wb, sheet, e, names);
+    (areas, dynamic)
+}
+
+/// Like [`precedents_with`], also reporting whether the formula calls a volatile function
+/// (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`), in the formula or in a name it reads.
+pub fn precedents_with_volatile(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCache) -> (Vec<Area>, bool, bool) {
     // Room for the formula's list and a few nested ones (a range's operands, a name's
     // definition), without growing.
     let mut taken = Vec::with_capacity(4);
@@ -119,7 +126,7 @@ pub fn precedents_with(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCa
         budgeted: false,
         bound_only: HashMap::new(),
     };
-    let (mut out, mut dynamic) = walk.collect(sheet, e, 0);
+    let (mut out, mut dynamic, volatile) = walk.collect(sheet, e, 0);
     // A database function's computed criteria read cells no reference names (see
     // `computed_criterion`): a formula calling one is dynamic.
     dynamic |= walk.database;
@@ -138,7 +145,7 @@ pub fn precedents_with(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCa
     if walk.names_met && !dynamic {
         dynamic = out.iter().any(|a| may_be_cut(&a.range));
     }
-    (out, dynamic)
+    (out, dynamic, volatile)
 }
 
 /// The references `e` writes, in reading order, with their sheets resolved: each reference where it
@@ -512,6 +519,10 @@ struct Summary {
     spill: bool,
     /// Whether the definition calls SUBTOTAL or AGGREGATE, those of the names it uses included.
     budgeted: bool,
+    /// Whether the definition calls a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`,
+    /// `RANDARRAY`), those of the names it uses included: its cached value travels in the change
+    /// set instead of being recomputed by every replica.
+    volatile: bool,
 }
 
 /// Adds `range` to `out` on the sheet(s) `r` names, or on `sheet` for an unqualified reference; a
@@ -958,7 +969,7 @@ impl Walk<'_, '_> {
     /// in a LET and LAMBDA scope of its own, so the caller's bound names don't reach it. The
     /// engine's `name_readers` must match every name this resolves. The order of resolution is the
     /// one `Evaluator::name` in `eval.rs` declares.
-    fn name(&mut self, sheet: usize, name: &str, out: &mut Vec<Area>, dynamic: &mut bool, site: Site) {
+    fn name(&mut self, sheet: usize, name: &str, out: &mut Vec<Area>, dynamic: &mut bool, volatile: &mut bool, site: Site) {
         let wb = self.wb;
         // Found as the evaluator finds it: `[0]!Name` only as the workbook-wide name; otherwise
         // split at the last `!`, the sheet used as is, since the parser stores it unquoted.
@@ -1003,7 +1014,7 @@ impl Walk<'_, '_> {
                 *dynamic = true;
                 return;
             }
-            Some(NameEntry::Resolved(_)) => return self.apply(&key, out, dynamic, site),
+            Some(NameEntry::Resolved(_)) => return self.apply(&key, out, dynamic, volatile, site),
             None => {}
         }
         let parsed = self.names.parsed.saturating_add(definition.formula.len());
@@ -1018,13 +1029,13 @@ impl Walk<'_, '_> {
         self.names.cached = cached;
         let summary = self.resolve(&key, wb.names.parsed(position), name_sheet, site.depth);
         self.names.entries.insert(key.clone(), NameEntry::Resolved(summary));
-        self.apply(&key, out, dynamic, site);
+        self.apply(&key, out, dynamic, volatile, site);
     }
 
     /// Resolves the definition of the name `key`, its stored parse `expr` (`None` when it doesn't
     /// parse), entered at `depth`, against `name_sheet`, within the build's budgets.
     fn resolve(&mut self, key: &NameKey, expr: Option<&std::sync::Arc<Expr>>, name_sheet: usize, depth: usize) -> Summary {
-        let mut summary = Summary { areas: Rc::default(), boxes: None, dynamic: true, spill: false, budgeted: false };
+        let mut summary = Summary { areas: Rc::default(), boxes: None, dynamic: true, spill: false, budgeted: false, volatile: false };
         let mut areas = Vec::new();
         let outer_spill = std::mem::replace(&mut self.spill, false);
         let outer_budgeted = std::mem::replace(&mut self.budgeted, false);
@@ -1033,7 +1044,7 @@ impl Walk<'_, '_> {
                 self.names.entries.insert(key.clone(), NameEntry::Resolving { depth });
                 let outer_overflowed = std::mem::replace(&mut self.overflowed, false);
                 self.taken.push(Taken::default());
-                (areas, summary.dynamic) = self.collect(name_sheet, expr, depth + 1);
+                (areas, summary.dynamic, summary.volatile) = self.collect(name_sheet, expr, depth + 1);
                 self.taken.pop();
                 if std::mem::replace(&mut self.overflowed, outer_overflowed) {
                     areas.clear();
@@ -1066,11 +1077,12 @@ impl Walk<'_, '_> {
     /// resolved around the use (if any) takes on the name's spill reference; and the name's areas
     /// join `out` (in a range's operand, its boxes standing for them), within the budgets of
     /// [`Walk::may_add`], unless `out` holds them already.
-    fn apply(&mut self, key: &NameKey, out: &mut Vec<Area>, dynamic: &mut bool, site: Site) {
+    fn apply(&mut self, key: &NameKey, out: &mut Vec<Area>, dynamic: &mut bool, volatile: &mut bool, site: Site) {
         let Some(NameEntry::Resolved(summary)) = self.names.entries.get(key) else {
             return;
         };
         *dynamic |= summary.dynamic || (summary.spill && site.in_range);
+        *volatile |= summary.volatile;
         self.spill |= summary.spill;
         self.budgeted |= summary.budgeted;
         let count = summary.areas.len();
@@ -1159,14 +1171,18 @@ impl Walk<'_, '_> {
     /// now. The walk keeps its own stack of [`Step`]s, so its native stack use doesn't grow with
     /// the expression's nesting; it recurses only into a name's definition, through
     /// [`Walk::name`], which [`NAME_DEPTH`] bounds.
-    fn collect<'e>(&mut self, sheet: usize, root: &'e Expr, depth: usize) -> (Vec<Area>, bool) {
+    fn collect<'e>(&mut self, sheet: usize, root: &'e Expr, depth: usize) -> (Vec<Area>, bool, bool) {
         let wb = self.wb;
         // The areas of `root`, and one list for each range operator whose operands are being
         // visited (innermost last), which closes into the enclosing list as bounding boxes.
         let mut out = Vec::new();
         let mut ranges: Vec<Vec<Area>> = Vec::new();
-        let mut state =
-            Collecting { pending: vec![Step::Visit { expr: root, in_range: false, link: false }], bound: Bound::default(), dynamic: false };
+        let mut state = Collecting {
+            pending: vec![Step::Visit { expr: root, in_range: false, link: false }],
+            bound: Bound::default(),
+            dynamic: false,
+            volatile: false,
+        };
         while let Some(step) = state.pending.pop() {
             let (e, in_range, link) = match step {
                 Step::Visit { expr, in_range, link } => (expr, in_range, link),
@@ -1213,7 +1229,7 @@ impl Walk<'_, '_> {
                         .and_then(|f| self.find_spelling(&f));
                     if !spelling.is_some_and(|n| state.bound.contains(n)) {
                         let list = ranges.last_mut().unwrap_or(&mut out);
-                        self.name(sheet, name, list, &mut state.dynamic, Site { depth, in_range });
+                        self.name(sheet, name, list, &mut state.dynamic, &mut state.volatile, Site { depth, in_range });
                     } else {
                         state.dynamic |= in_range;
                     }
@@ -1282,7 +1298,7 @@ impl Walk<'_, '_> {
                 Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
             }
         }
-        (out, state.dynamic)
+        (out, state.dynamic, state.volatile)
     }
 
     /// Queues a call's steps: a LAMBDA body, its parameters bound until an `Unbind`; LET values,
@@ -1295,6 +1311,9 @@ impl Walk<'_, '_> {
         // and runs DSUM). The functions the evaluator implements itself go by the name as parsed,
         // as its dispatch reads them.
         let spec = gridcraft_functions::lookup(n);
+        // A volatile function's value is not a function of the workbook: the graph marks the
+        // formula so a wholesale pass can keep its cached result while replicas agree on it.
+        state.volatile |= spec.is_some_and(|f| f.volatile);
         let into = Collected { list, distinct: self.taken.last_mut().map(|t| &mut t.areas) };
         call_reads(self.wb, sheet, n, args, site.depth > 0, into, &mut state.dynamic);
         // A database function makes the formula dynamic (see `precedents_with`), and inside a
@@ -1358,6 +1377,8 @@ struct Collecting<'e> {
     bound: Bound,
     /// Whether anything met so far can't be resolved now.
     dynamic: bool,
+    /// Whether anything met so far calls a volatile function (`NOW`, `RAND`, ...).
+    volatile: bool,
 }
 
 /// One entry of [`Walk::collect`]'s explicit stack. Steps run last in, first out: a node queues its
