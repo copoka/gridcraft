@@ -2788,9 +2788,8 @@ mod tests {
         assert_eq!(new, old, "{what}");
         assert_eq!(new.len(), new.iter().count(), "{what}: len");
         assert!(new.iter().map(|(c, x)| (c, x.clone())).eq(old.iter().map(|(c, x)| (c, x.clone()))), "{what}: iteration");
-        let brute = |s: &CellStore| {
-            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
-        };
+        let brute =
+            |s: &CellStore| s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))));
         assert_eq!(new.used_range(), brute(new), "{what}: used range matches a cell scan");
         assert_eq!(new.used_range(), old.used_range(), "{what}: used range");
         assert!(new.bands.values().all(|b| !b.rows.is_empty() && b.rows.values().all(|r| !r.is_empty())), "{what}: empty band or row");
@@ -3246,9 +3245,8 @@ mod tests {
 
     #[test]
     fn used_range_tracks_the_extreme_columns_of_packed_and_heap_rows() {
-        let brute = |s: &CellStore| {
-            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
-        };
+        let brute =
+            |s: &CellStore| s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))));
         let mut s = CellStore::new();
         s.set(c(0, 3), Cell::value(1.0.into()));
         s.set(c(70, 12), Cell::value(2.0.into()));
@@ -3276,9 +3274,8 @@ mod tests {
 
     #[test]
     fn used_range_remembers_its_extent_until_an_extreme_changes() {
-        let brute = |s: &CellStore| {
-            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
-        };
+        let brute =
+            |s: &CellStore| s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))));
         let mut s = CellStore::new();
         s.set(c(0, 2), Cell::value(1.0.into()));
         s.set(c(5, 7), Cell::value(2.0.into()));

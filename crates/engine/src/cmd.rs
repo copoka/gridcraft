@@ -1027,14 +1027,12 @@ fn changed_fit_rows(wb: &Workbook, changed: &[Key]) -> Vec<(usize, u32)> {
     if changed.is_empty() {
         return fits;
     }
-    let default_plain =
-        wb.styles.iter().next().is_none_or(|(_, st)| st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap);
+    let default_plain = wb.styles.iter().next().is_none_or(|(_, st)| st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap);
     let mut needed: Vec<Option<bool>> = vec![None; wb.sheets.len()];
     for &(si, c) in changed {
         let Some(slot) = needed.get_mut(si) else { continue };
-        let fits_here = *slot.get_or_insert_with(|| {
-            wb.sheet(si).is_some_and(|sh| !(default_plain && sh.cells.styled_cells() == Some(0) && sh.rows.is_empty()))
-        });
+        let fits_here =
+            *slot.get_or_insert_with(|| wb.sheet(si).is_some_and(|sh| !(default_plain && sh.cells.styled_cells() == Some(0) && sh.rows.is_empty())));
         if fits_here {
             fits.push((si, c.row));
         }
