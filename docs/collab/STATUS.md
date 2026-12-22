@@ -3015,3 +3015,25 @@ tests run, 6627 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `22f1
   (i18n-report, fmt, clippy, test, doctest, assets, layers, wasm, parity 282/296, keytips). `origin/main`
   `43b24aee4` (0 behind); `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) kept mergeable; pin `83724dbd`, relay
   and `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 143. A deleted line moves whole rows, not cells one by one; drift `origin/main` `0c0490b28` merged (2026-12-22)
+
+- **Drift.** Merge `0c0490b28` into `collab/integration` as `46b0385de` (`git merge --no-ff`, merge-tree clean,
+  no conflicts): `+29` after `43b24aee4` (19 files, +787/-71) — Solver/Goal Seek precision (#3983/#4476),
+  ACCRINT/PRICEMAT/YIELDMAT US 30/360 and calc_method fixes (#4093/#3955), array-formula xlsx round-trip,
+  protected-sheet Edit objects/scenarios (#3910), legacy defined-name index (#4438), packaging bash checks and
+  vendored hayro patches (#5621). `.github` matches the first parent; `craft-live`/`craft-crdt` stay `83724dbd`;
+  `Cargo.toml`/`Cargo.lock` gained only upstream's hayro patch entries.
+- **The gap.** Measured (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 20 000 rows / 80 000
+  formulas): the multi-area delete (`home.deleteRows`) command 41.3 ms (wholesale 211.3 ms, whole recalculation
+  150.4 ms; graph patch 10 ms, its edit phase 28.9 ms), while the column move is 8.0 ms. `CellStore::delete_lines`
+  (both axes) lists every cell from the first deleted line on (`iter_range`), removes each one with `remove` and
+  stores it back with `set`, cell by cell; `shift_rows`/`shift_cols` already move whole rows through
+  `take_rows`/`put_rows`.
+- **Plan.** Rewrite `CellStore::delete_lines` to take the rows/row-parts from the first deleted line through
+  `take_rows` and put them back remapped through `put_rows` (row keys or column keys per span), keeping off-grid
+  and blank-cell behaviour and snapshot band sharing exactly. Tests: a model oracle against the old per-cell loop
+  on random stores (rows/columns, band edges, several spans, blanks, off-grid, snapshots), test-support
+  `rows_taken_cells`/`rows_put_cells` (the cell-by-cell path leaves both at 0), the engine conformance/`.xlsx`
+  commit/sequence fuzz, and the measurement before/after. Gate: `cargo xtask ci` on `agents`; pin/relay/`.github`
+  untouched.
