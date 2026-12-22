@@ -56,6 +56,8 @@ thread_local! {
     static HINTED_QUEUE_CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HINTED_POOL_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETAINED_CHARGE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static USED_RANGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static USED_RANGE_CACHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -99,6 +101,41 @@ fn record_move_cols_copied_bands(n: usize) {
 }
 #[cfg(not(any(test, feature = "test-support")))]
 fn record_move_cols_copied_bands(_: usize) {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_used_range_scan() {
+    USED_RANGE_SCANS.with(|count| count.set(count.get().saturating_add(1)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_used_range_scan() {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_used_range_cached() {
+    USED_RANGE_CACHED.with(|count| count.set(count.get().saturating_add(1)));
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn record_used_range_cached() {}
+
+/// `used_range` calls that walked the store's rows instead of answering from the remembered
+/// column extent, since the last reset. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn used_range_scans() -> usize {
+    USED_RANGE_SCANS.with(std::cell::Cell::get)
+}
+
+/// `used_range` calls that answered from the remembered column extent since the last reset.
+/// Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn used_range_cached() -> usize {
+    USED_RANGE_CACHED.with(std::cell::Cell::get)
+}
+
+/// Starts [`used_range_scans`] and [`used_range_cached`] again from zero. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_used_range_counters() {
+    USED_RANGE_SCANS.with(|count| count.set(0));
+    USED_RANGE_CACHED.with(|count| count.set(0));
+}
 
 /// Dense rows a column move permuted by rotating its cells among the keys already in its row
 /// map (no cell extracted from the tree or inserted back) on this thread since the last reset.
@@ -1052,6 +1089,28 @@ impl RowCols {
     fn keys(&self) -> impl DoubleEndedIterator<Item = &u32> {
         self.iter().map(|(col, _)| col)
     }
+    /// The smallest column this row holds. A packed row keeps its cells in the first `len` slots,
+    /// so its edge is a slot read instead of a key iterator construction: `used_range` asks every
+    /// row of a large sheet for its first and last column.
+    fn first_col(&self) -> Option<u32> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                if n == 0 { None } else { cells.first().and_then(|slot| slot.as_ref().map(|(col, _)| *col)) }
+            }
+            RowCols::Heap(map) => map.keys().next().copied(),
+        }
+    }
+    /// The largest column this row holds, the other edge [`RowCols::first_col`] reads.
+    fn last_col(&self) -> Option<u32> {
+        match self {
+            RowCols::Inline { len, cells } => {
+                let n = *len as usize;
+                if n == 0 { None } else { cells.get(n - 1).and_then(|slot| slot.as_ref().map(|(col, _)| *col)) }
+            }
+            RowCols::Heap(map) => map.keys().next_back().copied(),
+        }
+    }
     fn range<R: RangeBounds<u32>>(&self, range: R) -> ColsIter<'_> {
         let bounds = owned_bounds(range);
         match self {
@@ -1162,7 +1221,7 @@ struct Band {
     rows: BTreeMap<u32, RowCols>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CellStore {
     bands: BTreeMap<u32, Arc<Band>>,
     len: usize,
@@ -1175,6 +1234,22 @@ pub struct CellStore {
     /// Cells whose style is not the default; `None` like [`CellStore::python`].
     #[serde(skip)]
     styled: Option<usize>,
+    /// Smallest and largest column holding a cell: an unset lock is unknown, `Some(None)` an
+    /// empty store. A sheet built cell by cell remembers its extent and a scan remembers what it
+    /// found, so `used_range` answers without walking every row again until a change may have
+    /// moved or dropped an extreme.
+    #[serde(skip)]
+    cols: std::sync::OnceLock<Option<(u32, u32)>>,
+}
+
+impl Clone for CellStore {
+    fn clone(&self) -> Self {
+        let cols = std::sync::OnceLock::new();
+        if let Some(extent) = self.cols.get() {
+            let _ = cols.set(*extent);
+        }
+        CellStore { bands: self.bands.clone(), len: self.len, python: self.python, arrays: self.arrays, styled: self.styled, cols }
+    }
 }
 
 /// Counts are derived state: a store compares by what it holds, not by whether it knows the counts.
@@ -1579,7 +1654,9 @@ fn move_cols_jobs(
 
 impl CellStore {
     pub fn new() -> Self {
-        Self { python: Some(0), arrays: Some(0), styled: Some(0), ..Self::default() }
+        let cols = std::sync::OnceLock::new();
+        let _ = cols.set(None);
+        Self { python: Some(0), arrays: Some(0), styled: Some(0), cols, ..Self::default() }
     }
     pub fn len(&self) -> usize {
         self.len
@@ -1821,6 +1898,16 @@ impl CellStore {
         let old = band.rows.entry(c.row).or_default().insert(c.col, cell);
         if old.is_none() {
             self.len += 1;
+            // A new key widens the remembered column extent; an unknown extent stays unknown
+            // until a scan (which remembers its answer).
+            if let Some(extent) = self.cols.get().copied() {
+                let next = match extent {
+                    Some((c0, c1)) => Some((c0.min(c.col), c1.max(c.col))),
+                    None => Some((c.col, c.col)),
+                };
+                self.cols = std::sync::OnceLock::new();
+                let _ = self.cols.set(next);
+            }
         }
         self.shift_counts(old.as_ref().map(cell_counts), false);
         self.shift_counts(Some(counts), true);
@@ -1864,6 +1951,16 @@ impl CellStore {
         }
         if old.is_some() {
             self.len -= 1;
+            // Dropping an extreme column leaves the remembered extent unknown until the next scan.
+            if let Some(extent) = self.cols.get().copied() {
+                let forget = match extent {
+                    Some((c0, c1)) => c.col == c0 || c.col == c1,
+                    None => true,
+                };
+                if forget {
+                    self.cols = std::sync::OnceLock::new();
+                }
+            }
         }
         self.shift_counts(old.as_ref().map(cell_counts), false);
         old
@@ -1923,25 +2020,39 @@ impl CellStore {
         }
         all
     }
-    /// Smallest range containing every stored cell, `None` when empty.
+    /// Smallest range containing every stored cell, `None` when empty. A store built cell by cell
+    /// remembers its column extent, so a large sheet answers from it instead of walking every
+    /// row; a structural change leaves the extent unknown and the walk happens once.
     pub fn used_range(&self) -> Option<RangeRef> {
         let first_band = self.bands.values().next()?;
         let last_band = self.bands.values().next_back()?;
         let r0 = *first_band.rows.keys().next()?;
         let r1 = *last_band.rows.keys().next_back()?;
-        let mut c0 = u32::MAX;
-        let mut c1 = 0;
-        for band in self.bands.values() {
-            for cols in band.rows.values() {
-                if let (Some(a), Some(b)) = (cols.keys().next(), cols.keys().next_back()) {
-                    c0 = c0.min(*a);
-                    c1 = c1.max(*b);
-                }
+        let extent = match self.cols.get().copied() {
+            Some(extent) => {
+                record_used_range_cached();
+                extent
             }
-        }
-        if c0 == u32::MAX {
-            return None;
-        }
+            None => {
+                record_used_range_scan();
+                let mut extent: Option<(u32, u32)> = None;
+                for band in self.bands.values() {
+                    for cols in band.rows.values() {
+                        // A packed row's edges are read without building a key iterator.
+                        if let (Some(a), Some(b)) = (cols.first_col(), cols.last_col()) {
+                            extent = Some(match extent {
+                                Some((c0, c1)) => (c0.min(a), c1.max(b)),
+                                None => (a, b),
+                            });
+                        }
+                    }
+                }
+                // The scan remembers what it found; a racing check computes the same extent.
+                let _ = self.cols.set(extent);
+                extent
+            }
+        };
+        let (c0, c1) = extent?;
         Some(RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)))
     }
     /// Last stored row in column `col` at or above `below_or_at` (for Ctrl+arrow navigation).
@@ -2127,6 +2238,8 @@ impl CellStore {
         if count == 0 || from == to || far > gridcraft_core::MAX_COLS {
             return Vec::new();
         }
+        // The window permutes columns; the remembered column extent is no longer known.
+        self.cols = std::sync::OnceLock::new();
         // The window the permutation touches: the block and the columns it displaces. Every cell
         // in it keeps its row and band, so each touched row's column map is permuted in place:
         // the cells never leave the store (`len` and the derived counts do not move) and a band
@@ -2262,6 +2375,8 @@ impl CellStore {
         if r0 > r1 || c0 > c1 {
             return out;
         }
+        // Taking cells out can drop an extreme column; the remembered extent is no longer known.
+        self.cols = std::sync::OnceLock::new();
         let whole_rows = c0 == 0 && c1 == u32::MAX;
         let keys: Vec<u32> = self
             .bands
@@ -2329,6 +2444,8 @@ impl CellStore {
     /// replaces what is there, and a blank cell clears its destination instead of being stored.
     /// A row with nothing stored yet takes the whole map. Rows in order share one band lookup.
     fn put_rows(&mut self, rows: impl Iterator<Item = (u32, RowCols)>) {
+        // Cells landing here can widen the store's extent (or clear a blank's key).
+        self.cols = std::sync::OnceLock::new();
         let mut rows = rows.peekable();
         let mut group = Vec::new();
         while let Some((first, cols)) = rows.next() {
@@ -2671,6 +2788,11 @@ mod tests {
         assert_eq!(new, old, "{what}");
         assert_eq!(new.len(), new.iter().count(), "{what}: len");
         assert!(new.iter().map(|(c, x)| (c, x.clone())).eq(old.iter().map(|(c, x)| (c, x.clone()))), "{what}: iteration");
+        let brute = |s: &CellStore| {
+            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
+        };
+        assert_eq!(new.used_range(), brute(new), "{what}: used range matches a cell scan");
+        assert_eq!(new.used_range(), old.used_range(), "{what}: used range");
         assert!(new.bands.values().all(|b| !b.rows.is_empty() && b.rows.values().all(|r| !r.is_empty())), "{what}: empty band or row");
         // Copy-on-write: every band the old code left shared with the snapshot stays shared.
         for (k, b) in &base.bands {
@@ -3077,6 +3199,125 @@ mod tests {
         assert_eq!(row.keys().copied().collect::<Vec<_>>(), [0, 6, 8, 10, 12]);
         assert!(matches!(row, RowCols::Inline { len: 5, .. }), "a shrunk row packs back inline");
         Ok(())
+    }
+
+    #[test]
+    fn row_edges_match_the_iterated_keys_across_forms_and_mutations() {
+        let edges = |row: &RowCols| (row.first_col(), row.last_col());
+        let iterated = |row: &RowCols| (row.keys().next().copied(), row.keys().next_back().copied());
+        let mut row = RowCols::new();
+        assert_eq!(edges(&row), (None, None));
+        for col in [2u32, 5, 9, 14, 1] {
+            row.insert(col, Cell::value(f64::from(col).into()));
+            assert_eq!(edges(&row), iterated(&row), "after inserting column {col}");
+        }
+        // Ten columns stay packed inline; the eleventh spills to the map.
+        let mut inline = RowCols::new();
+        for col in 0..10u32 {
+            inline.insert(col, Cell::value(f64::from(col).into()));
+        }
+        assert!(matches!(inline, RowCols::Inline { .. }), "ten columns stay packed inline");
+        assert_eq!(edges(&inline), (Some(0), Some(9)));
+        inline.remove(&0);
+        inline.insert(10, Cell::value(1.0.into()));
+        assert!(matches!(inline, RowCols::Inline { .. }), "ten columns after removing the first stay inline");
+        assert_eq!(edges(&inline), iterated(&inline), "after removing the first and appending");
+        let mut heap = inline.clone();
+        for col in 11..17u32 {
+            heap.insert(col, Cell::value(f64::from(col).into()));
+        }
+        assert!(matches!(heap, RowCols::Heap(_)), "past ten columns the row spills to a tree");
+        assert_eq!(edges(&heap), (Some(1), Some(16)));
+        assert_eq!(edges(&heap), iterated(&heap));
+        let rest = heap.split_off(&9);
+        assert_eq!(edges(&heap), iterated(&heap), "the left side of a split");
+        assert_eq!(edges(&rest), iterated(&rest), "the right side of a split");
+        heap.retain(|col, _| *col % 2 == 0);
+        assert_eq!(edges(&heap), iterated(&heap), "after retain");
+        let mut row = RowCols::new();
+        for col in [3u32, 7, 11, 15] {
+            row.insert(col, Cell::value(f64::from(col).into()));
+        }
+        let taken: Vec<u32> = row.extract_if(..=10, |_, _| true).map(|(col, _)| col).collect();
+        assert_eq!(taken, vec![3, 7]);
+        assert_eq!(edges(&row), (Some(11), Some(15)));
+        assert_eq!(edges(&row), iterated(&row), "after extracting a prefix");
+    }
+
+    #[test]
+    fn used_range_tracks_the_extreme_columns_of_packed_and_heap_rows() {
+        let brute = |s: &CellStore| {
+            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
+        };
+        let mut s = CellStore::new();
+        s.set(c(0, 3), Cell::value(1.0.into()));
+        s.set(c(70, 12), Cell::value(2.0.into()));
+        for col in 0..15u32 {
+            s.set(c(130, col), Cell::value(f64::from(col).into()));
+        }
+        reset_used_range_counters();
+        assert_eq!(s.used_range().map(|r| r.a1()).as_deref(), Some("A1:O131"));
+        assert_eq!((used_range_scans(), used_range_cached()), (0, 1), "a store built cell by cell remembers its column extent");
+        assert_eq!(s.used_range(), brute(&s));
+        // A column move, a row delete and a column delete keep the extrema equal to a cell scan
+        // and leave the remembered extent to the next scan.
+        reset_used_range_counters();
+        s.move_cols(3, 2, 10);
+        assert_eq!(s.used_range(), brute(&s));
+        assert_eq!(used_range_scans(), 1, "a column move walks the rows on the next check");
+        reset_used_range_counters();
+        s.delete_rows(&[(0, 1)]);
+        assert_eq!(s.used_range(), brute(&s));
+        reset_used_range_counters();
+        s.delete_cols(&[(0, 4)]);
+        assert_eq!(s.used_range(), brute(&s));
+        assert_eq!(used_range_scans(), 1, "a deleted column line leaves the extent to the next scan");
+    }
+
+    #[test]
+    fn used_range_remembers_its_extent_until_an_extreme_changes() {
+        let brute = |s: &CellStore| {
+            s.iter().fold(None::<RangeRef>, |acc, (at, _)| Some(acc.map_or(RangeRef::cell(at), |r| r.union(&RangeRef::cell(at)))))
+        };
+        let mut s = CellStore::new();
+        s.set(c(0, 2), Cell::value(1.0.into()));
+        s.set(c(5, 7), Cell::value(2.0.into()));
+        reset_used_range_counters();
+        assert_eq!(s.used_range().map(|r| r.a1()).as_deref(), Some("C1:H6"));
+        assert_eq!((used_range_scans(), used_range_cached()), (0, 1), "a store built by set answers from the extent");
+        // An interior key coming and going leaves the remembered extent exact.
+        s.set(c(3, 4), Cell::value(3.0.into()));
+        s.remove(c(3, 4));
+        reset_used_range_counters();
+        assert_eq!(s.used_range(), brute(&s));
+        assert_eq!((used_range_scans(), used_range_cached()), (0, 1), "an interior removal keeps the extent");
+        // Dropping an extreme column leaves the extent unknown; the next check walks the rows
+        // once and remembers what it found.
+        s.remove(c(0, 2));
+        reset_used_range_counters();
+        assert_eq!(s.used_range().map(|r| r.a1()).as_deref(), Some("H6"));
+        assert_eq!((used_range_scans(), used_range_cached()), (1, 0));
+        assert_eq!(s.used_range().map(|r| r.a1()).as_deref(), Some("H6"));
+        assert_eq!((used_range_scans(), used_range_cached()), (1, 1), "the scan's answer is remembered");
+        // A set on a remembered store widens it; on an unknown one it stays unknown.
+        s.set(c(0, 0), Cell::value(4.0.into()));
+        reset_used_range_counters();
+        assert_eq!(s.used_range(), brute(&s));
+        assert_eq!((used_range_scans(), used_range_cached()), (0, 1), "the gauge grew with the new column");
+        // A store read from a file has no remembered extent until a check scans it.
+        let mut back: CellStore = serde_json::from_value(serde_json::to_value(&s).expect("json")).expect("a store");
+        assert_eq!(back, s);
+        reset_used_range_counters();
+        assert_eq!(back.used_range(), brute(&s));
+        assert_eq!(used_range_scans(), 1, "a deserialized store answers the first check with a scan");
+        assert_eq!(back.used_range(), brute(&s));
+        assert_eq!((used_range_scans(), used_range_cached()), (1, 1));
+        // `shift_rows` keeps the columns of every cell, but its rows can leave the grid, so the
+        // extent is asked again rather than trusted.
+        back.shift_rows(0, 1);
+        reset_used_range_counters();
+        assert_eq!(back.used_range(), brute(&back));
+        assert_eq!(used_range_scans(), 1);
     }
 
     #[test]

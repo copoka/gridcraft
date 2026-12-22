@@ -167,6 +167,7 @@ fn app_recalc_args_read(wb: &Workbook, command: &str, args: serde_json::Value) -
     let mut s = session(wb);
     gridcraft_model::reset_rewrite_formulas_read();
     gridcraft_model::reset_rewrite_formulas_in_place();
+    gridcraft_model::reset_used_range_counters();
     s.execute(command, args).expect("the command");
     let read = gridcraft_model::rewrite_formulas_read();
     assert_eq!(gridcraft_model::rewrite_formulas_in_place(), read, "{command}: the structural rewrite adjusts every formula it reads in place");
@@ -516,13 +517,15 @@ impl Structural {
 /// What one structural command pays: the command end to end, the same edit through the wholesale
 /// walk and a whole recalculation, the whole recalculation alone (the term the command no longer
 /// pays), the formulas the command's recalculation evaluated, and — for a column move — the
-/// phases left in the command's edit: the graph's plan, the cell window and the narrowed rewrite.
+/// phases left in the command's edit: the sheet's used-range check before the plan, the graph's
+/// plan, the cell window and the narrowed rewrite.
 struct Paid {
     command: Duration,
     wholesale: Duration,
     recalc: Duration,
     evaluated: usize,
     read: usize,
+    edge: Duration,
     plan: Duration,
     rewrite: Duration,
     cells: Duration,
@@ -550,6 +553,7 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         gridcraft_model::reset_move_cols_counters();
         gridcraft_model::reset_retained_charge_workers();
         gridcraft_model::reset_rows_moved();
+        gridcraft_model::reset_used_range_counters();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
         let read = gridcraft_model::rewrite_formulas_read();
@@ -573,6 +577,10 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             );
             assert!(gridcraft_model::hinted_pool_jobs() > 1, "the column move's rewrite runs its bands on the parked workers");
             assert!(gridcraft_model::retained_charge_workers() > 1, "the command's undo-history charge walks its bands on the parked workers");
+            assert!(
+                gridcraft_model::used_range_cached() > 0 && gridcraft_model::used_range_scans() == 0,
+                "the column move reads the sheet's remembered column extent without walking its rows"
+            );
             assert!(read > 0, "the column move reaches formulas");
             assert_eq!(
                 gridcraft_model::move_cols_fused_rows(),
@@ -622,9 +630,19 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
     let wholesale = before();
     // The column move's remaining edit terms, each timed on its own: the graph's plan over the
     // editable workbook, and the narrowed rewrite on the moved cells with that plan.
-    let (plan, rewrite, cells, resolve) = match kind {
-        Structural::Areas => (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO),
+    let (edge, plan, rewrite, cells, resolve) = match kind {
+        Structural::Areas => (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO),
         Structural::MoveColumns => {
+            // The boundary check the command runs before it asks the graph for a plan: whether
+            // the move would push the sheet's used extent off the last column.
+            let time_edge = || {
+                let started = Instant::now();
+                let used = workbook.sheet(0).and_then(|sh| sh.used_range());
+                (started.elapsed(), used)
+            };
+            time_edge();
+            let edge = time_edge().0;
+            assert!(edge < Duration::from_secs(5), "the used-range check is a scan of the sheet's rows");
             let mut calc = Calc::new();
             calc.recalc_all(&mut workbook.clone());
             let time_plan = || {
@@ -693,10 +711,10 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
             };
             time_cells();
             let cells = time_cells();
-            (plan, rewrite, cells, resolve)
+            (edge, plan, rewrite, cells, resolve)
         }
     };
-    Paid { command, wholesale, recalc, evaluated, read, plan, rewrite, cells, resolve }
+    Paid { command, wholesale, recalc, evaluated, read, edge, plan, rewrite, cells, resolve }
 }
 
 #[test]
@@ -713,7 +731,8 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
             eprintln!(
                 "app_line_rewrite: {:>6} rows, {:>6} formulas, {}: the command {:.1} ms against {:.1} ms through the \
                  wholesale walk and a whole recalculation (the whole recalculation alone {:.1} ms, {} of {} formulas \
-                 evaluated, the rewrite read {} formulas; plan {:.1} ms, cell window {:.1} ms, rewrite {:.1} ms, first read {:.1} ms)",
+                 evaluated, the rewrite read {} formulas; used range {:.1} ms, plan {:.1} ms, cell window {:.1} ms, \
+                 rewrite {:.1} ms, first read {:.1} ms)",
                 rows,
                 total,
                 kind.name(),
@@ -723,6 +742,7 @@ fn the_app_structural_commands_pay_the_edit_and_not_the_workbook() {
                 p.evaluated,
                 total,
                 p.read,
+                ms(p.edge),
                 ms(p.plan),
                 ms(p.cells),
                 ms(p.rewrite),

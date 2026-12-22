@@ -461,7 +461,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         log.extend(edits.iter().cloned());
     }
     if changed.len() <= 200_000 {
-        fit_rows.extend(changed.iter().map(|(s, c)| (*s, c.row)));
+        fit_rows.extend(changed_fit_rows(&wb, &changed));
     }
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", since(t0), changed.len());
@@ -1019,6 +1019,29 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
     }
 }
 
+/// The rows `changed` cells ask to refit: a sheet whose `fit_row_heights` would return at once —
+/// default style small and unwrapped, no styled cell, no stored line height — contributes none,
+/// so a plain sheet's commit no longer pushes, sorts and dedups its changed rows for a no-op.
+fn changed_fit_rows(wb: &Workbook, changed: &[Key]) -> Vec<(usize, u32)> {
+    let mut fits = Vec::new();
+    if changed.is_empty() {
+        return fits;
+    }
+    let default_plain =
+        wb.styles.iter().next().is_none_or(|(_, st)| st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap);
+    let mut needed: Vec<Option<bool>> = vec![None; wb.sheets.len()];
+    for &(si, c) in changed {
+        let Some(slot) = needed.get_mut(si) else { continue };
+        let fits_here = *slot.get_or_insert_with(|| {
+            wb.sheet(si).is_some_and(|sh| !(default_plain && sh.cells.styled_cells() == Some(0) && sh.rows.is_empty()))
+        });
+        if fits_here {
+            fits.push((si, c.row));
+        }
+    }
+    fits
+}
+
 /// Fits the sorted unique `rows` of one sheet: rows whose cells all use a small, unwrapped
 /// style keep the default height (clearing a stored automatic size), rows with a custom height
 /// keep it, and the rest go through [`fit_row_height`]. The plain check walks the store's bands
@@ -1115,6 +1138,29 @@ mod merge_sweep_tests {
         let mut second = MergeSweep::new(first.left());
         assert!(second.at(&sheet, 0).is_none());
         assert!(MergeSweep::new(MERGE_FIT_WORK).at(&sheet, 0).is_some());
+    }
+
+    #[test]
+    fn changed_rows_are_fitted_only_where_the_sheet_can_need_it() {
+        use gridcraft_core::{CellRef, Value};
+        use gridcraft_model::{Alignment, Cell, LineInfo, Style, StyleId, StyleTable};
+        let mut wb = Workbook::new();
+        let changed = [(0usize, CellRef::new(4, 1))];
+        assert!(changed_fit_rows(&wb, &changed).is_empty(), "a plain sheet with no stored height fits nothing");
+        assert!(changed_fit_rows(&wb, &[]).is_empty());
+        // A styled cell on the sheet asks for its changed rows to be fitted.
+        wb.sheet_mut(0).expect("a sheet").cells.set(CellRef::new(2, 2), Cell::styled(Value::Number(1.0), StyleId(1)));
+        assert_eq!(changed_fit_rows(&wb, &changed), vec![(0, 4)]);
+        // A stored line height does the same while the sheet stays unstyled.
+        let mut wb = Workbook::new();
+        wb.sheet_mut(0).expect("a sheet").rows.insert(9, LineInfo { size: Some(30.0), ..LineInfo::default() });
+        assert_eq!(changed_fit_rows(&wb, &changed), vec![(0, 4)]);
+        // A wrapped default style makes every changed row a fit candidate.
+        let mut wb = Workbook::new();
+        wb.styles = StyleTable::with_default(Style { align: Alignment { wrap: true, ..Default::default() }, ..Default::default() });
+        assert_eq!(changed_fit_rows(&wb, &changed), vec![(0, 4)]);
+        // A sheet the workbook no longer holds contributes no row.
+        assert!(changed_fit_rows(&wb, &[(4, CellRef::new(0, 0))]).is_empty());
     }
 
     #[test]
