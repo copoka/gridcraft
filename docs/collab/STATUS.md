@@ -3098,3 +3098,34 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 6683 tests run, 6683 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `9d1b49a57` (0 behind);
 `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
 `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 146. A row line edit moves whole rows in the graph's node and precedent indexes (2026-12-22)
+
+- **The gap.** Measured (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 20 000 rows /
+  80 000 formulas): the column move's graph patch is down to 1–2 ms, while the multi-area delete
+  (`home.deleteRows`, two areas) paid **17–29 ms** (median ~19.5) inside a 47–56 ms command: nodes
+  10.0–16.7 ms (`take_where` extracted 40 004 nodes and re-inserted each through the row table) and
+  cell deps 6.0–10.5 ms (the whole map was taken and every precedent column's `RowMap` rebuilt row by
+  row, 79 992 rows). The 80 000-formula row axis moved every row below the deletion one key at a time.
+- **The fix.** `Graph::restructure_row_line_nodes` walks the edited sheet's chunked rows once in order
+  and moves each surviving row's `RowCols` whole to its mapped row; precedent areas map in place
+  through `map_row_line_area` (single-row precedents through `map_lines`, spans through
+  `map_span_areas`; columns unchanged), an unplaceable area drops the node to `rederive` under its new
+  key and puts the old key in `dropped`, and other sheets keep rows and map only areas reading the
+  edited sheet. `RowMap::remap_row_lines` shifts each precedent column's row keys monotonically in
+  place block by block and remaps dependent sets through `Deps::remap_row_lines` / `remap_set_row_lines`
+  keyed by row (deleted and emptied rows drop); `restructure_cell_deps` remaps only other sheets' sets.
+- **Measured** (before/after binaries interleaved on one host, load 11.8–19, 4–5 rounds): 20 000 rows
+  — graph patch nodes **10.0–16.7 → 5.6–6.4 ms** (medians ~12.7 → ~6.0), cell deps **6.0–10.5 →
+  3.4–3.8 ms** (~6.5 → ~3.6), the whole graph patch **16–29 → 9–10 ms** (~19.5 → ~9.8), the command
+  **46.6–56.0 → 40.1–42.6 ms** (~48.3 → ~40.6); 10 000 rows — graph patch 18–23 → 5 ms, command
+  25.5–27.8 → 20.1–24.8 ms. The column move moved only with the host (1–2 ms patch).
+- **Correctness.** Calc case `a_row_line_edit_moves_node_rows_and_precedent_blocks_in_place` (insert,
+  single delete and multi-area delete; cross-sheet readers and spans, a deleted precedent `#REF!`, all
+  values equal a whole recalculation; old generic row-map counter at 0, new row-line counters above 0);
+  `a_multi_area_delete_and_a_column_move_follow_the_graph` asserts the row-line path and stays green
+  with the `.xlsx` commit as third voice; calc/model/engine (1524 + 245), adapter conformance (75) and
+  sequence fuzz green.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps passed, 6 684 tests run,
+6 684 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `9d1b49a57` (0 behind); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched. Pushed to `fork:collab/integration`.
