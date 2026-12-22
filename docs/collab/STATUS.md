@@ -3046,3 +3046,26 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 passed, 0 failed, 5 skipped. `origin/main` `0c0490b28` (0 behind); `#5230` (`c67cb589`) and `#5216`
 (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched. Pushed to
 `fork:collab/integration`.
+
+## 144. Acceptance map refreshed on truth `a44b22c50` (2026-12-22)
+
+- **Docs hygiene.** `docs/collab/acceptance.md` was dated 2026-12-21 against truth `be62f7de`
+  (before increments 85–86); re-checked against the current truth `a44b22c50` (0 behind
+  `origin/main` `0c0490b28`) and corrected in place. Documentation only — no code, test, pin
+  (`craft-live`/`craft-crdt` `83724dbd`), relay or `.github` change.
+- **Corrected facts.** TASK.md criteria sit at lines 111–121 (were 109–121; row labels shifted);
+  truth is `a44b22c50` and the map now names the browser room (inc 84), the volatile-formula stamp
+  (inc 85) and the band delete (inc 86); `conformance.rs` has **75** cases (was 74),
+  `crates/collab-server/tests/it` **55** (was 54), `STATUS.md` has **109** dated sections; the last
+  green gate is 10/10 steps, **6 676** tests, 0 failed, 5 skipped (STATUS §143, was 5 876 in §107);
+  `#5230` head `c67cb589` and `#5216` head `a2cd8d78` kept `mergeable=true` (API, 2026-12-22).
+- **Verified in the tree.** Every case named in the table exists under `crates/`; the `collab`
+  feature stays `default = []` in `apps/gridcraft`, `apps/gridcraft-web` and `crates/ui-egui`;
+  `apps/gridcraft-web/src/room.rs` keeps the shared `Replica`, `collab::refuse_viewer_edit` and the
+  `Pending::Submit` recalc stamp; `room_acceptance.{sh,mjs}` and the relay binary are present.
+- **Honest gaps (unchanged).** The browser room stays an opt-in script run (headless Chromium,
+  recorded 2026-12-21 in §141; not re-run by `cargo xtask ci` and not re-run here); the cabinet
+  half of §6 (`409` / "save a copy", version creation) is external integration; a commit's `.xlsx`
+  alone does not carry formula caches.
+- **Next.** Remaining RFC-0020 residuals (the 80 000-formula column-move command's undo snapshot
+  band copy and row fit) and the external re-pin on the merged `craft-libs` (`#8139`/`#8201`).
