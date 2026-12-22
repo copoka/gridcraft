@@ -2213,18 +2213,26 @@ impl CellStore {
             let (at, count) = spans.get(i).copied().unwrap_or_default();
             if v - at < count { None } else { Some(v - before.get(i).copied().unwrap_or_default()) }
         };
-        let keys: Vec<CellRef> = if rows {
-            let r = RangeRef::new(CellRef::new(first, 0), CellRef::new(gridcraft_core::MAX_ROWS - 1, gridcraft_core::MAX_COLS - 1));
-            self.iter_range(r).map(|(c, _)| c).collect()
+        if rows {
+            // Moves whole rows (the part of each row inside the grid, as the cell walk visited)
+            // from the first deleted line on: `take_rows` splits only the bands it touches, so
+            // snapshots keep sharing the rest, and `put_rows` stores each row once at its new place.
+            let moved = self.take_rows(first..=gridcraft_core::MAX_ROWS - 1, 0..=gridcraft_core::MAX_COLS - 1);
+            self.put_rows(moved.into_iter().filter_map(|(row, cols)| Some((map(row)?, cols))));
         } else {
-            self.iter().filter(|(c, _)| c.col >= first).map(|(c, _)| c).collect()
-        };
-        let moved: Vec<(CellRef, Cell)> = keys.into_iter().filter_map(|c| self.remove(c).map(|cell| (c, cell))).collect();
-        for (c, cell) in moved {
-            let to = if rows { map(c.row).map(|r| CellRef::new(r, c.col)) } else { map(c.col).map(|x| CellRef::new(c.row, x)) };
-            if let Some(to) = to {
-                self.set(to, cell);
-            }
+            // Same for columns: take every row's cells at or right of the first deleted column
+            // (off-grid rows and columns included, as the cell walk took them), remap each column
+            // and put the row parts back.
+            let moved = self.take_rows(0..=u32::MAX, first..=u32::MAX);
+            self.put_rows(moved.into_iter().map(|(row, cols)| {
+                let mut out = RowCols::new();
+                for (col, cell) in cols {
+                    if let Some(c) = map(col) {
+                        out.insert(c, cell);
+                    }
+                }
+                (row, out)
+            }));
         }
     }
     /// Shifts cells within rows `r0..=r1` and columns `>= from` horizontally (Insert/Delete Cells
@@ -2576,6 +2584,36 @@ mod tests {
             let moved = take_range(s, RangeRef::new(CellRef::new(from, c0), CellRef::new(MAX_ROWS - 1, c1)));
             reset(s, moved, row_by(delta));
         }
+        /// The cell-by-cell delete the store used before it moved whole rows: every cell from
+        /// the first deleted line on is removed and stored at its mapped place.
+        pub fn delete_lines(s: &mut CellStore, spans: &[(u32, u32)], rows: bool) {
+            let Some(&(first, _)) = spans.first() else { return };
+            let mut before = Vec::with_capacity(spans.len());
+            let mut total = 0u32;
+            for &(_, count) in spans {
+                total = total.saturating_add(count);
+                before.push(total);
+            }
+            let map = |v: u32| -> Option<u32> {
+                let i = spans.partition_point(|&(at, _)| at <= v);
+                let Some(i) = i.checked_sub(1) else { return Some(v) };
+                let (at, count) = spans.get(i).copied().unwrap_or_default();
+                if v - at < count { None } else { Some(v - before.get(i).copied().unwrap_or_default()) }
+            };
+            let keys: Vec<CellRef> = if rows {
+                let r = RangeRef::new(CellRef::new(first, 0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1));
+                s.iter_range(r).map(|(c, _)| c).collect()
+            } else {
+                s.iter().filter(|(c, _)| c.col >= first).map(|(c, _)| c).collect()
+            };
+            let moved: Vec<(CellRef, Cell)> = keys.into_iter().filter_map(|c| s.remove(c).map(|cell| (c, cell))).collect();
+            for (c, cell) in moved {
+                let to = if rows { map(c.row).map(|r| CellRef::new(r, c.col)) } else { map(c.col).map(|x| CellRef::new(c.row, x)) };
+                if let Some(to) = to {
+                    s.set(to, cell);
+                }
+            }
+        }
     }
 
     struct Lcg(u64);
@@ -2688,6 +2726,66 @@ mod tests {
                 base = new;
             }
         }
+    }
+
+    #[test]
+    fn structured_line_deletes_match_per_cell_deletes_on_random_stores() {
+        let mut rng = Lcg(0x5eed_de1e);
+        for trial in 0..600 {
+            let max_r = [200, 5000, MAX_ROWS][trial % 3];
+            let max_c = [30, MAX_COLS][trial / 3 % 2];
+            for rows in [true, false] {
+                let base = random_store(&mut rng, max_r, max_c);
+                let snapshot = base.clone();
+                let limit = if rows { max_r } else { max_c };
+                let edge = [0, 1, 63, 64, 65, 127, 128, limit.saturating_sub(2), limit.saturating_sub(1)];
+                let n = 1 + rng.below(3) as usize;
+                let mut starts: Vec<u32> =
+                    (0..n).map(|_| if rng.below(2) == 0 { rng.pick(&edge) } else { rng.below(u64::from(limit).max(1)) as u32 }).collect();
+                starts.sort_unstable();
+                starts.dedup();
+                let mut spans = Vec::new();
+                let mut previous_end = 0u32;
+                for at in starts {
+                    let at = at.max(previous_end);
+                    let count = 1 + rng.below(4) as u32;
+                    spans.push((at, count));
+                    previous_end = at.saturating_add(count).saturating_add(1 + rng.below(3) as u32);
+                }
+                let (mut new, mut old) = (base.clone(), base.clone());
+                if rows {
+                    new.delete_rows(&spans);
+                } else {
+                    new.delete_cols(&spans);
+                }
+                per_cell::delete_lines(&mut old, &spans, rows);
+                let what = format!("trial {trial} rows {rows} spans {spans:?}");
+                assert_same(&new, &old, &base, &snapshot, &what);
+                assert_eq!(
+                    (new.python_cells(), new.array_formulas(), new.styled_cells()),
+                    (old.python_cells(), old.array_formulas(), old.styled_cells()),
+                    "{what}: derived counts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_deletes_move_whole_rows_through_take_and_put() {
+        let mut s = CellStore::new();
+        for row in 0..300 {
+            for col in 0..4 {
+                s.set(c(row, col), Cell::value(Value::Number((row * 10 + col) as f64)));
+            }
+        }
+        reset_rows_moved();
+        s.delete_rows(&[(70, 2), (180, 1)]);
+        assert!(rows_taken_cells() > 0, "a row delete takes whole rows through `take_rows`");
+        assert!(rows_put_cells() > 0, "and stores them once through `put_rows`");
+        reset_rows_moved();
+        s.delete_cols(&[(1, 1)]);
+        assert!(rows_taken_cells() > 0, "a column delete takes every row's moved part through `take_rows`");
+        assert!(rows_put_cells() > 0, "and puts it back through `put_rows`");
     }
 
     #[test]

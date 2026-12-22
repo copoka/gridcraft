@@ -45,7 +45,8 @@ pub use store::{
     cell_update_calls, hinted_band_copies, hinted_pool_jobs, hinted_rewrite_cells, hinted_row_lookups, move_cols_copied_bands, move_cols_fused_rows,
     move_cols_in_place_rows, move_cols_pair_slack, move_cols_parallel_chunks, move_cols_reinserted_cells, parallel_hint_chunks,
     reset_cell_update_calls, reset_hinted_band_copies, reset_hinted_pool_jobs, reset_hinted_rewrite_cells, reset_hinted_row_lookups,
-    reset_move_cols_counters, reset_parallel_hint_chunks, reset_retained_charge_workers, retained_charge_workers,
+    reset_move_cols_counters, reset_parallel_hint_chunks, reset_retained_charge_workers, reset_rows_moved, retained_charge_workers, rows_put_cells,
+    rows_taken_cells,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use workbook::{

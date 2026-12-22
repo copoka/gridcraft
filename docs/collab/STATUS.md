@@ -3025,15 +3025,24 @@ tests run, 6627 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `22f1
   vendored hayro patches (#5621). `.github` matches the first parent; `craft-live`/`craft-crdt` stay `83724dbd`;
   `Cargo.toml`/`Cargo.lock` gained only upstream's hayro patch entries.
 - **The gap.** Measured (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 20 000 rows / 80 000
-  formulas): the multi-area delete (`home.deleteRows`) command 41.3 ms (wholesale 211.3 ms, whole recalculation
-  150.4 ms; graph patch 10 ms, its edit phase 28.9 ms), while the column move is 8.0 ms. `CellStore::delete_lines`
-  (both axes) lists every cell from the first deleted line on (`iter_range`), removes each one with `remove` and
-  stores it back with `set`, cell by cell; `shift_rows`/`shift_cols` already move whole rows through
-  `take_rows`/`put_rows`.
-- **Plan.** Rewrite `CellStore::delete_lines` to take the rows/row-parts from the first deleted line through
-  `take_rows` and put them back remapped through `put_rows` (row keys or column keys per span), keeping off-grid
-  and blank-cell behaviour and snapshot band sharing exactly. Tests: a model oracle against the old per-cell loop
-  on random stores (rows/columns, band edges, several spans, blanks, off-grid, snapshots), test-support
-  `rows_taken_cells`/`rows_put_cells` (the cell-by-cell path leaves both at 0), the engine conformance/`.xlsx`
-  commit/sequence fuzz, and the measurement before/after. Gate: `cargo xtask ci` on `agents`; pin/relay/`.github`
-  untouched.
+  formulas): the multi-area delete (`home.deleteRows`) command 41.8-43.6 ms (its edit phase 29.8-31.3 ms, graph
+  patch 9-11 ms), while the column move was 8.0 ms. `CellStore::delete_lines` (both axes) listed every cell from
+  the first deleted line on (`iter_range`), removed each one with `remove` and stored it back with `set`, cell
+  by cell; `shift_rows`/`shift_cols` already move whole rows through `take_rows`/`put_rows`.
+- **The fix.** `CellStore::delete_lines` takes the rows/row-parts from the first deleted line through `take_rows`
+  and puts them back remapped through `put_rows` (row keys for rows, column keys per span for columns), keeping
+  off-grid and blank-cell behaviour and snapshot band sharing exactly.
+- **Measured** (before/after binaries interleaved on one host, same cases): the multi-area delete command
+  **41.8-43.6 -> 27.0-27.6 ms** at 80 000 formulas (edit phase **29.8-31.3 -> 14.5-14.8 ms**; 40k: 18.9-19.1
+  -> 14.6-15.5; 20k: 10.2-10.7 -> 6.9-7.0; 10k: 5.1-5.2 -> 3.3-3.5); graph patch and whole recalculation
+  stayed in range and the column move moved only with the host (7.8-8.3 ms).
+- **Correctness.** Model oracle `structured_line_deletes_match_per_cell_deletes_on_random_stores` (600 random
+  stores, rows and columns, band edges, several spans, blanks and off-grid cells, snapshots stay shared) and
+  `line_deletes_move_whole_rows_through_take_and_put` (the old path leaves `rows_taken_cells`/`rows_put_cells`
+  at 0); engine `a_multi_area_delete_and_a_column_move_follow_the_graph` and the measurement assert the row
+  path; conformance, `.xlsx` commit, sequence fuzz and the model/calc suites are green.
+Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`): 10/10 steps passed
+(i18n-report, fmt, clippy, test, doctest, assets, layers, wasm, parity 282/296, keytips), 6676 tests run, 6676
+passed, 0 failed, 5 skipped. `origin/main` `0c0490b28` (0 behind); `#5230` (`c67cb589`) and `#5216`
+(`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and `.github` untouched. Pushed to
+`fork:collab/integration`.

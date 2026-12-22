@@ -311,7 +311,10 @@ fn a_multi_area_delete_and_a_column_move_follow_the_graph() {
     let total = formulas(&ws);
     let rows = Axis::Rows;
     // Two areas deleted in one command, the last area first as the command applies them.
+    gridcraft_model::reset_rows_moved();
     let (deleted, evaluated) = app_recalc(&ws, "home.deleteRows", "3:3,7:8");
+    assert!(gridcraft_model::rows_taken_cells() > 0, "the delete takes whole rows through `take_rows`");
+    assert!(gridcraft_model::rows_put_cells() > 0, "and stores them back through `put_rows`");
     let whole = wholesale(&ws, 0, rows, &[(6, 2), (2, 1)], false);
     assert_eq!(cells(&deleted), cells(&whole), "the multi-area delete leaves the wholesale path's document");
     assert!(evaluated < total, "the multi-area delete evaluated {evaluated} of {total} formulas");
@@ -546,9 +549,14 @@ fn paid(workbook: &Workbook, rows: u32, kind: Structural) -> Paid {
         gridcraft_model::reset_hinted_pool_jobs();
         gridcraft_model::reset_move_cols_counters();
         gridcraft_model::reset_retained_charge_workers();
+        gridcraft_model::reset_rows_moved();
         let started = Instant::now();
         s.execute(command, args).expect("the command");
         let read = gridcraft_model::rewrite_formulas_read();
+        if matches!(kind, Structural::Areas) {
+            assert!(gridcraft_model::rows_taken_cells() > 0, "the multi-area delete moves whole rows through `take_rows`");
+            assert!(gridcraft_model::rows_put_cells() > 0, "and stores them back through `put_rows`");
+        }
         if matches!(kind, Structural::MoveColumns) {
             assert_eq!(
                 gridcraft_model::rewrite_formulas_in_place(),
