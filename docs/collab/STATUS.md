@@ -2990,3 +2990,22 @@ Gate: `cargo xtask ci` on `agents` (pins, `umask 022`, `-j 4`, `CRAFT_FONTS_DIR`
 tests run, 6627 passed, 0 failed, 5 skipped, parity 282/296. `origin/main` `22f129173` (0 behind);
 `#5230` (`c67cb589`) and `#5216` (`a2cd8d78`) are `mergeable=true` (API); pin `83724dbd`, relay and
 `.github` untouched. Pushed to `fork:collab/integration`.
+
+## 142. Volatile formula results travel in the ordered set; drift `origin/main` `43b24aee4` merged (2026-12-22)
+
+- **Drift.** Merge `43b24aee4` into `collab/integration` as `62a1ef58a` (`git merge --no-ff`, merge-tree clean, no
+  conflicts): `+22` after `22f129173` — #4005/#3979/#4244/#4121/#4119, paste notes/link/cut
+  #3886/#3867, YIELDMAT #4094, undo redo #3865, protected-sheet conditional formatting and hyperlink
+  permission #3908/#3906, nested HTML tables #4328, #3901/#4472; 17 upstream files +776/-69 on the
+  base. Pins (`craft-live`/`craft-crdt` `83724dbd`), `Cargo.lock` and `.github` untouched.
+- **The gap.** TASK §2/:111 and `docs/collab/acceptance.md` ("What this map does not cover"): volatile
+  formulas (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`) evaluate separately on every replica
+  from its own clock and RNG, so author, relay and peer disagree on their values and on anything that
+  reads them (including `RANDARRAY` spills).
+- **Plan.** Carry a per-set `Recalc { seed, now }` stamp in `Proposal`/`ChangeSet`; `Document::apply_ops`
+  seeds `Calc` with it (author, relay and receivers compute the same pass from the same pre-state).
+  Mark volatile formula nodes in the graph (`precedents` walk) and have the adapter's wholesale pass
+  keep cached volatile values (and spills) through snapshots/commits/structural sets. Extend the
+  browser room's pending submit with the stamp. Tests: two replicas + relay agree on `NOW`/`RAND`/
+  `RANDBETWEEN`/`RANDARRAY` and dependents, commit/snapshot preserve them, and a zero-spill sheet keeps
+  the structural path fast. Pulse: `cargo xtask ci` on `agents`.
