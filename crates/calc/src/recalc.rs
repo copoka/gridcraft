@@ -1838,6 +1838,117 @@ pub(crate) mod tests {
         );
     }
 
+    /// A row line edit moves the node table's rows and each precedent column's row map whole: an
+    /// insertion, a single deletion and a multi-area deletion all leave the graph answering what a
+    /// whole recalculation gives, a reader on another sheet follows the shifted rows, and a formula
+    /// whose precedent row was deleted is `#REF!` (resolved again from the workbook).
+    #[test]
+    fn a_row_line_edit_moves_node_rows_and_precedent_blocks_in_place() {
+        use super::Edit;
+        use gridcraft_formula::adjust::Axis;
+        use gridcraft_model::Sheet;
+        let at = |a1: &str| CellRef::parse(a1).expect("a cell");
+        let mut wb = Workbook::new();
+        wb.sheets[0] = std::sync::Arc::new(Sheet::new("Data"));
+        wb.sheets.push(std::sync::Arc::new(Sheet::new("Totals")));
+        {
+            let sheet = wb.sheet_mut(0).expect("Data");
+            for row in 1..=30u32 {
+                sheet.cells.set(CellRef::new(row - 1, 0), Cell::value(Value::Number(f64::from(row))));
+                sheet.cells.set(CellRef::new(row - 1, 1), Cell::value(Value::Number(f64::from(row * 2))));
+                sheet.cells.set(CellRef::new(row - 1, 2), Cell::formula(Formula::new(&format!("=A{row}+B{row}"))));
+            }
+            sheet.cells.set(at("D1"), Cell::formula(Formula::new("=SUM(A2:A12)")));
+            sheet.cells.set(at("D2"), Cell::formula(Formula::new("=A15*10")));
+        }
+        {
+            let sheet = wb.sheet_mut(1).expect("Totals");
+            sheet.cells.set(at("A1"), Cell::formula(Formula::new("=Data!A10")));
+            sheet.cells.set(at("A2"), Cell::formula(Formula::new("=SUM(Data!C1:C30)")));
+        }
+        let mut calc = Calc::new();
+        calc.recalc_all(&mut wb);
+        let check = |wb: &Workbook, what: &str| {
+            let mut whole = wb.clone();
+            Calc::new().recalc_all(&mut whole);
+            assert_eq!(all_values(wb), all_values(&whole), "{what}: the patch leaves what a whole recalculation gives");
+        };
+
+        // One row inserted inside the range: the graph follows with the node rows and row maps
+        // moved whole, never through the generic per-row rebuild.
+        let mut inserted = with_lines(&wb, 8, 1, true);
+        rewrite_other_sheets(&mut inserted, "Data", 8, 1, true);
+        super::graph::take_cell_rows_mapped();
+        super::graph::take_remap_sets();
+        super::graph::take_row_line_rows();
+        super::graph::take_row_line_dep_maps();
+        assert!(calc.restructure(&mut inserted, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 8, count: 1, insert: true }));
+        assert_eq!(super::graph::take_remap_sets(), 0, "an insertion does not walk the generic dependent-set remap");
+        assert_row_line_path();
+        check(&inserted, "insertion");
+        assert_eq!(inserted.sheet(0).map(|s| s.value(at("D1"))), Some(Value::Number(77.0)), "the grown range spans the blank inserted row");
+        assert_eq!(inserted.sheet(0).map(|s| s.value(at("D2"))), Some(Value::Number(150.0)), "=A15*10 followed its cell to A16");
+        assert_eq!(inserted.sheet(1).map(|s| s.value(at("A1"))), Some(Value::Number(10.0)), "the cross-sheet reader moved with Data!A10");
+        assert_eq!(inserted.sheet(1).map(|s| s.value(at("A2"))), Some(Value::Number(1395.0)), "the cross-sheet range spans the inserted row");
+
+        // One deletion takes the precedent row of `=A16*10` and the formula resolves to `#REF!`;
+        // the cross-sheet reader keeps following.
+        let mut deleted = with_lines(&inserted, 15, 1, false);
+        rewrite_other_sheets(&mut deleted, "Data", 15, 1, false);
+        super::graph::take_cell_rows_mapped();
+        super::graph::take_remap_sets();
+        super::graph::take_row_line_rows();
+        super::graph::take_row_line_dep_maps();
+        assert!(calc.restructure(&mut deleted, Edit::Lines { sheet: 0, axis: Axis::Rows, at: 15, count: 1, insert: false }));
+        assert_eq!(super::graph::take_remap_sets(), 0, "a deletion does not walk the generic dependent-set remap");
+        assert_row_line_path();
+        check(&deleted, "deletion");
+        assert_eq!(deleted.sheet(0).map(|s| s.value(at("D2"))), Some(Value::Error(gridcraft_core::CellError::Ref)), "the deleted cell is #REF!");
+        assert_eq!(
+            deleted.sheet(1).map(|s| s.value(at("A1"))),
+            Some(Value::Number(10.0)),
+            "the cross-sheet reader above the deletion keeps its cell"
+        );
+
+        // A multi-area delete (two areas, the last first as the command applies them) keeps the
+        // same path and the state a whole recalculation gives.
+        let areas = [(20u32, 2u32), (11, 1)];
+        let mut multi = with_lines_many(&deleted, &areas);
+        super::graph::take_cell_rows_mapped();
+        super::graph::take_row_line_rows();
+        super::graph::take_row_line_dep_maps();
+        assert!(calc.restructure(&mut multi, Edit::LineAreas { sheet: 0, axis: Axis::Rows, areas: areas.to_vec(), insert: false }));
+        assert_row_line_path();
+        check(&multi, "multi-area delete");
+    }
+
+    /// The row-line patch moved the edited sheet's node rows whole and shifted each precedent
+    /// column's row map in place: the generic per-row rebuild and the generic set remap are not used.
+    fn assert_row_line_path() {
+        assert_eq!(super::graph::take_cell_rows_mapped(), 0, "the patch does not map each precedent row into a rebuilt map");
+        assert!(super::graph::take_row_line_rows() > 0, "the edited sheet's node rows move whole to their mapped row");
+        assert!(super::graph::take_row_line_dep_maps() > 0, "each precedent column's row map shifts in place");
+    }
+
+    /// A workbook whose sheet 0 has the deleted `areas` (command order, last first) taken out of
+    /// its cells and features and every formula in the workbook rewritten for them.
+    fn with_lines_many(wb: &Workbook, areas: &[(u32, u32)]) -> Workbook {
+        use gridcraft_formula::adjust::{Axis, Edit as Rewrite};
+        let mut edited = wb.clone();
+        let name = edited.sheet(0).map(|s| s.name.clone()).unwrap_or_default();
+        let mut ascending = areas.to_vec();
+        ascending.sort_unstable();
+        if let Some(sheet) = edited.sheet_mut(0) {
+            sheet.cells.delete_rows(&ascending);
+            for &(at, count) in &ascending {
+                sheet.shift_features(Axis::Rows, at, count, false);
+            }
+        }
+        let edits: Vec<Rewrite> = areas.iter().map(|&(at, count)| Rewrite::Delete { axis: Axis::Rows, at, count }).collect();
+        edited.rewrite_refs_many(&name, &edits).expect("the rewrite");
+        edited
+    }
+
     /// Every value of every sheet, for comparing two documents cell for cell.
     fn all_values(wb: &Workbook) -> Vec<(usize, CellRef, Value)> {
         let mut out = Vec::new();
@@ -1991,12 +2102,13 @@ pub(crate) mod tests {
         let edits: Vec<Rewrite> = areas.iter().map(|&(line, count)| Rewrite::Delete { axis: Axis::Rows, at: line, count }).collect();
         edited.rewrite_refs_many("Data", &edits).expect("the rewrite");
         super::graph::take_cell_rows_mapped();
+        super::graph::take_row_line_rows();
+        super::graph::take_row_line_dep_maps();
         assert!(
             calc.restructure(&mut edited, Edit::LineAreas { sheet: 0, axis: Axis::Rows, areas: areas.to_vec(), insert: false }),
             "the graph follows a multi-area delete"
         );
-        // Rows moved, so the row maps were rebuilt row by row: the counter sees that path.
-        assert!(super::graph::take_cell_rows_mapped() > 0, "a row delete maps the precedent rows one by one");
+        assert_row_line_path();
         let mut whole = edited.clone();
         Calc::new().recalc_all(&mut whole);
         assert_eq!(all_values(&edited), all_values(&whole), "the multi-area delete leaves what a whole recalculation gives");

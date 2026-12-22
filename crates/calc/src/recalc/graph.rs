@@ -58,6 +58,8 @@ thread_local! {
     static BLOCK_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INLINE_ROW_COLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_ROW_ROTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_LINE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_LINE_DEP_MAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -201,6 +203,31 @@ fn note_inline_row_cols() {
 #[cfg(test)]
 fn note_block_row_rotation() {
     BLOCK_ROW_ROTATIONS.with(|rows| rows.set(rows.get() + 1));
+}
+
+/// Counts the edited sheet's formula rows a row line edit moved whole to their mapped row in the
+/// chunked node table (instead of taking every node out and inserting it again). Test-only: the
+/// old per-node path never incremented it.
+#[cfg(test)]
+pub(super) fn take_row_line_rows() -> usize {
+    ROW_LINE_ROWS.with(|rows| rows.replace(0))
+}
+
+#[cfg(test)]
+fn note_row_line_row() {
+    ROW_LINE_ROWS.with(|rows| rows.set(rows.get() + 1));
+}
+
+/// Counts the precedent column row maps a row line edit shifted in place block by block (instead
+/// of rebuilding the column's map row by row). Test-only.
+#[cfg(test)]
+pub(super) fn take_row_line_dep_maps() -> usize {
+    ROW_LINE_DEP_MAPS.with(|maps| maps.replace(0))
+}
+
+#[cfg(test)]
+fn note_row_line_dep_map() {
+    ROW_LINE_DEP_MAPS.with(|maps| maps.set(maps.get() + 1));
 }
 
 /// Precedent areas a formula usually keeps in hand: most formulas read one or two cells or ranges,
@@ -1105,6 +1132,75 @@ impl Deps {
             Deps::Many(set) => remap_set(set, shift, dropped, scratch),
         }
     }
+
+    /// [`Deps::remap`] for a row line edit of `edited`: a key on the edited sheet moves its row
+    /// through the areas, a key on another sheet keeps its place, and a key resolved again is
+    /// dropped. No shift dispatch or sheet match per key.
+    fn remap_row_lines(&mut self, edited: usize, areas: &[(u32, u32)], insert: bool, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+        let drop_any = !dropped.is_empty();
+        let moved = |k: Key| -> Option<Key> {
+            if drop_any && dropped.contains(&k) {
+                return None;
+            }
+            if k.0 != edited {
+                return Some(k);
+            }
+            map_lines(k.1.row, areas, insert, MAX_ROWS).map(|row| (edited, CellRef::new(row, k.1.col)))
+        };
+        match self {
+            Deps::None => {}
+            Deps::One(k) => match moved(*k) {
+                Some(next) => *k = next,
+                None => *self = Deps::None,
+            },
+            Deps::Two(a, b) => {
+                let first = moved(*a);
+                let second = moved(*b);
+                *self = match (first, second) {
+                    (Some(x), Some(y)) if x == y => Deps::One(x),
+                    (Some(x), Some(y)) => Deps::Two(x, y),
+                    (Some(x), None) | (None, Some(x)) => Deps::One(x),
+                    (None, None) => Deps::None,
+                };
+            }
+            Deps::Many(set) => remap_set_row_lines(set, edited, areas, insert, dropped, scratch),
+        }
+    }
+
+    /// Whether any dependent key of this row moves or drops under the row line edit.
+    #[inline]
+    fn row_line_changes(&self, edited: usize, areas: &[(u32, u32)], insert: bool, dropped: &HashSet<Key>) -> bool {
+        let drop_any = !dropped.is_empty();
+        self.iter().any(|k| (drop_any && dropped.contains(k)) || row_line_key_changes(*k, edited, areas, insert))
+    }
+}
+
+/// Moves one index set's dependent keys with a row line edit of `edited` and drops the ones
+/// resolved again; a set whose keys all keep their seat is left alone.
+fn remap_set_row_lines(set: &mut HashSet<Key>, edited: usize, areas: &[(u32, u32)], insert: bool, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+    let drop_any = !dropped.is_empty();
+    if !set.iter().any(|k| (drop_any && dropped.contains(k)) || row_line_key_changes(*k, edited, areas, insert)) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend(set.drain());
+    for &k in scratch.iter() {
+        if drop_any && dropped.contains(&k) {
+            continue;
+        }
+        if k.0 != edited {
+            set.insert(k);
+        } else if let Some(row) = map_lines(k.1.row, areas, insert, MAX_ROWS) {
+            set.insert((edited, CellRef::new(row, k.1.col)));
+        }
+    }
+}
+
+/// Whether a dependent key moves with a row line edit of `edited`: only keys on that sheet whose
+/// row a surviving area moves (a row deleted returns `None` from the mapping and counts too).
+#[inline]
+fn row_line_key_changes(k: Key, edited: usize, areas: &[(u32, u32)], insert: bool) -> bool {
+    k.0 == edited && map_lines(k.1.row, areas, insert, MAX_ROWS) != Some(k.1.row)
 }
 
 /// Ordered rows of single-cell dependents: `row → Deps` in blocks of up to [`ROW_BLOCK`] sorted
@@ -1216,6 +1312,33 @@ impl RowMap {
         self.blocks[start..].iter().take_while(move |block| block.first().is_some_and(|&(row, _)| row <= hi)).flat_map(move |block| {
             block.iter().map(|(row, deps)| (*row, deps)).skip_while(move |&(row, _)| row < lo).take_while(move |&(row, _)| row <= hi)
         })
+    }
+
+    /// Shifts the rows of a precedent column on the edited sheet in place for a row line edit:
+    /// rows map monotonically to their new row (a deleted row drops its entry), each set's keys
+    /// follow the same shift and a set that empties drops its row. The blocks stay sorted and no
+    /// tree node or lookup is allocated per row.
+    fn remap_row_lines(&mut self, edited: usize, areas: &[(u32, u32)], insert: bool, dropped: &HashSet<Key>, scratch: &mut Vec<Key>) {
+        #[cfg(test)]
+        note_row_line_dep_map();
+        let mut removed = 0usize;
+        for block in &mut self.blocks {
+            let before = block.len();
+            block.retain_mut(|(row, deps)| {
+                let Some(mapped) = map_lines(*row, areas, insert, MAX_ROWS) else { return false };
+                if deps.row_line_changes(edited, areas, insert, dropped) {
+                    deps.remap_row_lines(edited, areas, insert, dropped, scratch);
+                    if deps.is_empty() {
+                        return false;
+                    }
+                }
+                *row = mapped;
+                true
+            });
+            removed += before - block.len();
+        }
+        self.len -= removed;
+        self.blocks.retain(|block| !block.is_empty());
     }
 
     /// Moves every dependent key of this column through a block column move in one pass over its
@@ -2146,6 +2269,32 @@ fn key_changes(shift: &Shift, k: Key) -> bool {
     }
 }
 
+/// Maps one precedent area through a row line edit of `edited`: a range on that sheet moves its
+/// rows through `areas` (columns stay), another sheet keeps its area. `Some(changed)` when the
+/// area stays (whether the edit can change its value), `None` when a deleted area removed the
+/// whole range. Also raises the furthest end the patch leaves on the edited sheet.
+#[inline]
+fn map_row_line_area(area: &mut Area, edited: usize, areas: &[(u32, u32)], insert: bool, edited_end: &mut Option<(u32, u32)>) -> Option<bool> {
+    if area.sheet != edited {
+        return Some(false);
+    }
+    let (start, end) = (area.range.start.row, area.range.end.row);
+    let (lo, hi, changed) = if start == end {
+        // A single-cell precedent moves with its row (or goes with a deleted one) and its value
+        // never changes for the edit itself.
+        let row = map_lines(start, areas, insert, MAX_ROWS)?;
+        (row, row, false)
+    } else {
+        map_span_areas(start, end, areas, insert, MAX_ROWS)?
+    };
+    area.range.start.row = lo;
+    area.range.end.row = hi;
+    let slot = edited_end.get_or_insert((0, 0));
+    slot.0 = slot.0.max(hi);
+    slot.1 = slot.1.max(area.range.end.col);
+    Some(changed)
+}
+
 /// Where the row of a single-cell precedent moved; the column axis and other sheets leave it alone.
 fn map_row(shift: &Shift, sheet: usize, row: u32) -> Option<u32> {
     match shift {
@@ -2418,6 +2567,10 @@ impl Graph {
             let end = self.restructure_block_nodes(sheet, from, count, to, &mut moved, &mut dropped);
             return (moved, dropped, end, ends);
         }
+        if let Shift::Lines { sheet: edited, axis: Axis::Rows, areas, insert } = shift {
+            let end = self.restructure_row_line_nodes(*edited, areas, *insert, &mut moved, &mut dropped);
+            return (moved, dropped, end, ends);
+        }
         let moving: Vec<(Key, Node)> = match shift {
             Shift::Lines { .. } => self.nodes.take_where(|k| key_changes(shift, k)),
             Shift::Sheets(_) => std::mem::take(&mut self.nodes).into_entries(),
@@ -2512,6 +2665,122 @@ impl Graph {
             self.nodes.insert(key, node);
         }
         (moved, dropped, edited_end, ends)
+    }
+
+    /// [`Graph::restructure_nodes`] for a row line edit of `edited`: rows below an area move to
+    /// their new row, so the edited sheet's chunked rows are walked once in order and each
+    /// surviving row's `RowCols` moves whole to its mapped row; nodes' precedent areas are mapped
+    /// in place through the row span rule. A node whose area is deleted whole goes back for
+    /// resolution under its new key and its old key joins `dropped`; a row deleted with its lines
+    /// drops its nodes. Nodes on other sheets keep their rows and map only the areas that read the
+    /// edited sheet, through the same pre-check the generic loop uses.
+    fn restructure_row_line_nodes(
+        &mut self,
+        edited: usize,
+        areas: &[(u32, u32)],
+        insert: bool,
+        moved: &mut Moved,
+        dropped: &mut HashSet<Key>,
+    ) -> Option<(u32, u32)> {
+        let mut edited_end: Option<(u32, u32)> = None;
+        let mut removed = 0usize;
+        if let Some(sheet_rows) = self.nodes.sheets.get_mut(edited) {
+            let old = std::mem::take(sheet_rows);
+            let mut out = SheetRows::default();
+            let mut bad_cols: Vec<u32> = Vec::new();
+            for (chunk_at, chunk) in old.chunks.into_iter().enumerate() {
+                let Some(chunk) = chunk else { continue };
+                for (offset, mut cols) in chunk.into_vec().into_iter().enumerate() {
+                    if cols.is_empty() {
+                        continue;
+                    }
+                    let old_row = (chunk_at * ROW_CHUNK + offset) as u32;
+                    let Some(new_row) = map_lines(old_row, areas, insert, MAX_ROWS) else {
+                        for &(col, _) in cols.iter() {
+                            dropped.insert((edited, CellRef::new(old_row, col)));
+                        }
+                        removed += cols.len();
+                        continue;
+                    };
+                    #[cfg(test)]
+                    note_row_line_row();
+                    bad_cols.clear();
+                    let n = cols.len();
+                    for i in 0..n {
+                        let col = cols[i].0;
+                        let node = &mut cols[i].1;
+                        let mut again = false;
+                        let mut eval = false;
+                        node.areas.retain_mut(|area| match map_row_line_area(area, edited, areas, insert, &mut edited_end) {
+                            Some(changed) => {
+                                eval |= changed;
+                                true
+                            }
+                            None => {
+                                again = true;
+                                false
+                            }
+                        });
+                        if again {
+                            dropped.insert((edited, CellRef::new(old_row, col)));
+                            moved.rederive.push((edited, CellRef::new(new_row, col)));
+                            bad_cols.push(col);
+                        } else if eval {
+                            moved.eval.push((edited, CellRef::new(new_row, col)));
+                        }
+                    }
+                    if !bad_cols.is_empty() {
+                        for col in bad_cols.iter() {
+                            cols.remove_col(*col);
+                        }
+                        removed += bad_cols.len();
+                        if cols.is_empty() {
+                            continue;
+                        }
+                    }
+                    let dst = out.slot(new_row);
+                    *dst = cols;
+                }
+            }
+            *sheet_rows = out;
+        }
+        self.nodes.len -= removed;
+        // Nodes on the other sheets keep their rows; only an area reading the edited sheet moves.
+        let mut again: Vec<Key> = Vec::new();
+        for (sheet, rows) in self.nodes.sheets.iter_mut().enumerate() {
+            if sheet == edited {
+                continue;
+            }
+            for (row, cols) in rows.rows_mut() {
+                for (col, node) in cols.iter_mut() {
+                    if !node.areas.iter().any(|area| area.sheet == edited) {
+                        continue;
+                    }
+                    let bad = node.areas.iter().any(|area| {
+                        area.sheet == edited && map_span_areas(area.range.start.row, area.range.end.row, areas, insert, MAX_ROWS).is_none()
+                    });
+                    let key = (sheet, CellRef::new(row, *col));
+                    if bad {
+                        again.push(key);
+                        continue;
+                    }
+                    let mut eval = false;
+                    for area in node.areas.iter_mut() {
+                        if let Some(changed) = map_row_line_area(area, edited, areas, insert, &mut edited_end) {
+                            eval |= changed;
+                        }
+                    }
+                    if eval {
+                        moved.eval.push(key);
+                    }
+                }
+            }
+        }
+        for k in again {
+            self.remove(k);
+            moved.rederive.push(k);
+        }
+        edited_end
     }
 
     /// [`Graph::restructure_nodes`] for a block column move: the columns of one sheet permute and
@@ -2683,6 +2952,26 @@ impl Graph {
                     self.cell_deps.insert((new_sheet, new_col), rows);
                 }
             }
+            return;
+        }
+        if let Shift::Lines { sheet: edited, axis: Axis::Rows, areas, insert } = shift {
+            // A row line edit moves the rows of each precedent column on the edited sheet
+            // monotonically in place; every column's dependent sets follow the same row shift and
+            // columns on other sheets keep their rows. No map is taken apart or re-inserted per row.
+            let edited = *edited;
+            for (&(sheet, _), rows) in self.cell_deps.iter_mut() {
+                if sheet == edited {
+                    rows.remap_row_lines(edited, areas, *insert, dropped, scratch);
+                } else {
+                    rows.retain(|_, set| {
+                        if set.row_line_changes(edited, areas, *insert, dropped) {
+                            set.remap_row_lines(edited, areas, *insert, dropped, scratch);
+                        }
+                        !set.is_empty()
+                    });
+                }
+            }
+            self.cell_deps.retain(|_, rows| !rows.is_empty());
             return;
         }
         let cell_deps = std::mem::take(&mut self.cell_deps);
