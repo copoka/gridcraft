@@ -3069,3 +3069,21 @@ passed, 0 failed, 5 skipped. `origin/main` `0c0490b28` (0 behind); `#5230` (`c67
   alone does not carry formula caches.
 - **Next.** Remaining RFC-0020 residuals (the 80 000-formula column-move command's undo snapshot
   band copy and row fit) and the external re-pin on the merged `craft-libs` (`#8139`/`#8201`).
+
+## 145. A column move reads a row's edges instead of its keys, and skips row fit on plain sheets (2026-12-22)
+
+- **The gap.** Measured (`app_line_rewrite.rs`, `CRAFT_BIG_APP=1`, `GRIDCRAFT_PROFILE=1`, 20 000 rows /
+  80 000 formulas, `sheet.moveColumns B:C before H`): the command 13–16 ms (plan 1.4, edit 5.6–6.8,
+  recalculation 1.2–1.8, rows 0.33–0.52, undo-history charge 2.0–4.2) against ~400 ms wholesale. Of
+  §144's named residuals the undo snapshot band copy is already the copy-on-write floor after §138's
+  568-byte packed row: 313 bands copied, 0.14 ms per worker chunk (~0.3 ms wall, `move_cols_copied_bands`);
+  row fit is still 0.33–0.52 ms, because `commit` pushes all 80 000 `changed` cells into `fit_rows`,
+  sorts and dedups them, and `fit_row_heights` then returns at once on a plain sheet. The larger measured
+  term sits before the plan: `Sheet::used_range()` walks every row of the sheet and builds two column-key
+  iterators per row (1.8 ms of 15.9 at 80 000 formulas) just to ask whether the move would push data off
+  the last column.
+- **The plan.** Read a packed row's first and last column in O(1) (`RowCols::first_col`/`last_col`:
+  the ends of the inline prefix, or the tree's keys) inside `CellStore::used_range`; collect fitted rows
+  from `changed` only for sheets whose `fit_row_heights` would not return at once (styled cells, stored
+  line heights, or a non-plain default style). Tests: model oracle for `used_range` across row forms and
+  moves, engine unit test of the fit-eligibility rule, conformance, `.xlsx` commit and the measurement.
